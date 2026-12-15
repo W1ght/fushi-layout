@@ -60,12 +60,13 @@ pub fn parse_name(raw: &str) -> Option<String> {
         let inner = &raw[1..raw.len() - 1];
         return (!inner.is_empty()).then(|| inner.to_owned());
     }
-    let valid = !raw.is_empty()
-        && !raw.bytes().next().is_some_and(|b| b.is_ascii_digit())
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80)
-        && !(raw.starts_with('-') && raw.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+    // 非空且不以数字开头；只含标识符字符；不以「- 数字」开头。
+    let starts_ok = raw.bytes().next().is_some_and(|b| !b.is_ascii_digit());
+    let ident_chars = raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80);
+    let dash_digit = raw.starts_with('-') && raw.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+    let valid = starts_ok && ident_chars && !dash_digit;
     let lower = raw.to_ascii_lowercase();
     if !valid
         || matches!(

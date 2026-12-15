@@ -643,9 +643,9 @@ fn token_shape(tok: &str, colorish: bool) -> String {
     if first.is_ascii_digit()
         || ((first == b'-' || first == b'+' || first == b'.')
             && tok
-                .bytes()
-                .nth(1)
-                .is_some_and(|b| b.is_ascii_digit() || b == b'.'))
+                .as_bytes()
+                .get(1)
+                .is_some_and(|&b| b.is_ascii_digit() || b == b'.'))
     {
         return "N".into();
     }

@@ -9,10 +9,14 @@
 /// 阶跃函数的跳变位置（CSS Easing 2 §3.1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepPosition {
-    JumpStart,
-    JumpEnd,
-    JumpNone,
-    JumpBoth,
+    /// `jump-start`（`start`）。
+    Start,
+    /// `jump-end`（`end`，缺省）。
+    End,
+    /// `jump-none`。
+    None,
+    /// `jump-both`。
+    Both,
 }
 
 /// 已解析的缓动函数。
@@ -54,13 +58,13 @@ impl Easing {
             "step-start" => {
                 return Some(Self::Steps {
                     count: 1,
-                    position: StepPosition::JumpStart,
+                    position: StepPosition::Start,
                 })
             }
             "step-end" => {
                 return Some(Self::Steps {
                     count: 1,
-                    position: StepPosition::JumpEnd,
+                    position: StepPosition::End,
                 })
             }
             _ => {}
@@ -90,21 +94,17 @@ impl Easing {
                 let mut parts = inner.split(',').map(str::trim);
                 let count_raw = parts.next()?;
                 let position = match parts.next() {
-                    None | Some("end" | "jump-end") => StepPosition::JumpEnd,
-                    Some("start" | "jump-start") => StepPosition::JumpStart,
-                    Some("jump-none") => StepPosition::JumpNone,
-                    Some("jump-both") => StepPosition::JumpBoth,
+                    None | Some("end" | "jump-end") => StepPosition::End,
+                    Some("start" | "jump-start") => StepPosition::Start,
+                    Some("jump-none") => StepPosition::None,
+                    Some("jump-both") => StepPosition::Both,
                     Some(_) => return None,
                 };
                 if parts.next().is_some() {
                     return None;
                 }
                 let count = parse_integer(count_raw)?;
-                let min = if position == StepPosition::JumpNone {
-                    2
-                } else {
-                    1
-                };
+                let min = if position == StepPosition::None { 2 } else { 1 };
                 (count >= min).then_some(Self::Steps { count, position })
             }
             "linear" => parse_linear_points(inner).map(Self::Points),
@@ -127,7 +127,7 @@ impl Easing {
 fn steps(count: u32, position: StepPosition, input: f64, before_flag: bool) -> f64 {
     let steps = f64::from(count);
     let mut current = (input * steps).floor();
-    if matches!(position, StepPosition::JumpStart | StepPosition::JumpBoth) {
+    if matches!(position, StepPosition::Start | StepPosition::Both) {
         current += 1.0;
     }
     let scaled = input * steps;
@@ -138,9 +138,9 @@ fn steps(count: u32, position: StepPosition, input: f64, before_flag: bool) -> f
         current = 0.0;
     }
     let jumps = match position {
-        StepPosition::JumpBoth => steps + 1.0,
-        StepPosition::JumpNone => steps - 1.0,
-        StepPosition::JumpStart | StepPosition::JumpEnd => steps,
+        StepPosition::Both => steps + 1.0,
+        StepPosition::None => steps - 1.0,
+        StepPosition::Start | StepPosition::End => steps,
     };
     if input <= 1.0 && current > jumps {
         current = jumps;

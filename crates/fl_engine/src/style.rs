@@ -1081,6 +1081,9 @@ const BAND_UA_IMPORTANT: u8 = 6;
 /// 过渡来源：高于所有来源（CSS Cascade 5 §6.1 的 Transition declarations）。
 const BAND_TRANSITION: u8 = 7;
 
+/// 级联声明的排序键：`(来源段, 层序, 特异性, 出现顺序, 声明序号)`，升序即优先级升序。
+type DeclKey = (u8, u32, (u32, u32, u32), usize, usize);
+
 /// 呈现提示（SVG 呈现属性、HTML 表格与 `<img align>` 属性）的层序：作者来源里最低的层，
 /// 与特异性 0、出现顺序 0 一起排在所有作者规则之前（CSS Cascade 5 §6.4.1「presentational hints」）。
 const PRESENTATIONAL_HINT_LAYER: u32 = 0;
@@ -1652,7 +1655,6 @@ impl StyleEngine {
         // CSS Cascade 5 §6：每条声明独立按 (priority_band, layer_rank, specificity, order, decl_idx) 排序。
         // priority_band 见 BAND_* 常量：UA 普通 < 作者普通 < 行内普通 < 动画 < 作者 !important
         // < 行内 !important < UA !important < 过渡。
-        type DeclKey = (u8, u32, (u32, u32, u32), usize, usize);
         // SVG 呈现属性：作者层、最低层级、特异性 0，排在所有作者规则之前（CSS Cascade 5 §6.4.1）。
         // 先于样式表规则入流，稳定排序保证与同键规则相等时仍在前面。
         let svg_hints = if pseudo.is_none() {
@@ -2196,7 +2198,7 @@ impl StyleEngine {
         (vw, vh): (f64, f64),
         id: NodeId,
         pseudo: Option<Pseudo>,
-        decl_stream: &[((u8, u32, (u32, u32, u32), usize, usize), &str, &str)],
+        decl_stream: &[(DeclKey, &str, &str)],
         style: &ComputedStyle,
         parent: &ComputedStyle,
     ) -> Vec<(u8, String, String)> {
