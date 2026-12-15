@@ -114,6 +114,13 @@ container-type: size; container-name: probe; color-scheme: dark; appearance: non
 /// 返回 `None` 表示不认领，交给扰动比较。`lower` 已小写，`raw` 保留原大小写（特性标签区分大小写）。
 fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
     Some(match name {
+        // 这些属性在级联第一遍求值，不经过 apply_declaration 的通用分派。
+        "font-size" => {
+            super::font_size::Keyword::parse(raw).is_some()
+                || super::parse_font_size(raw, INITIAL_FONT_SIZE_PX, probe_ctx()).is_some()
+        }
+        "writing-mode" => crate::writing_modes::parse_writing_mode(raw).is_some(),
+        "direction" => matches!(lower, "rtl" | "ltr"),
         "color" | "background-color" | "border-color" => super::css_colors::is_color(lower),
         "accent-color" => lower == "auto" || super::css_colors::is_color(lower),
         "color-scheme" => super::color_scheme::parse(lower).is_some(),
@@ -141,7 +148,7 @@ fn claimed(name: &str, raw: &str, lower: &str) -> Option<bool> {
 }
 
 /// 声明能否被本引擎解析。
-fn declaration_supported(name: &str, raw_value: &str) -> bool {
+pub(super) fn declaration_supported(name: &str, raw_value: &str) -> bool {
     if name.starts_with("--") {
         return true;
     }
@@ -203,6 +210,10 @@ mod tests {
 
     #[test]
     fn conditions() {
+        assert!(enabled(
+            "(font-size: 16px) and (direction: rtl) and (writing-mode: vertical-rl)"
+        ));
+        assert!(!enabled("(font-size: impossible)"));
         assert!(enabled("(display: flex) and (not (color: not-a-color))"));
         assert!(enabled("(display: grid) and (display: inline-grid)"));
         assert!(enabled("(display: grid) or (font-kerning: auto)"));

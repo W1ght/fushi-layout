@@ -489,6 +489,9 @@ impl StyleEngine {
             Item::Decl(_) => {}
             Item::Statement(s) => {
                 let (name, rest) = at_name(s);
+                if ctx.origin == Origin::Author && at_rule(&name).is_none() {
+                    super::unsupported::at_rule(&name);
+                }
                 if at_rule(&name) == Some(AtRule::Layer) {
                     self.layer_statement(rest, ctx.layer);
                 }
@@ -521,6 +524,9 @@ impl StyleEngine {
         let (name, rest) = at_name(prelude);
         let nested = matches!(mode, Mode::Nested(_));
         let Some(kind) = at_rule(&name) else {
+            if ctx.origin == Origin::Author {
+                super::unsupported::at_rule(&name);
+            }
             // 本引擎不认识的 at 规则（`@starting-style`、`@position-try` 等）：整条忽略。
             return;
         };

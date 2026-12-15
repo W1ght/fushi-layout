@@ -131,6 +131,8 @@ mod pseudo_style;
 pub(crate) use pseudo_style::InitialLetter;
 #[path = "supports.rs"]
 mod supports;
+#[path = "unsupported.rs"]
+pub mod unsupported;
 // 样式表结构与条件规则：嵌套、@media / @supports / @container / @layer / @import / @scope /
 // @property 与 var() 计算期语义。
 #[path = "cascade_fixup.rs"]
@@ -1806,6 +1808,7 @@ impl StyleEngine {
                 ));
             }
         }
+        unsupported::matched(&decl_stream);
         decl_stream.sort_by_key(|&(key, _, _)| key);
         // Blink `ValidPropertyFilter`：::first-line / ::first-letter / ::marker / ::selection
         // 规则只保留各自可用的属性子集（pseudo_style.rs）。

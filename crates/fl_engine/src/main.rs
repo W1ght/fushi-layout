@@ -2,7 +2,7 @@
 //! 或运行 `line-breaks` 子命令批量导出断行点供探针与 Chromium 比对。
 //!
 //! ```text
-//! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
+//! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--unsupported-out <统计.json>] [--scripts [--step N | --step-count]]
 //!           [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
 //!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype]
 //! fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
@@ -83,7 +83,7 @@ fn select_painter(name: &str) -> Result<(FrameBuilder, Painter), String> {
 }
 
 const USAGE: &str = "用法：
-  fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
+  fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--unsupported-out <统计.json>] [--scripts [--step N | --step-count]]
             [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
             [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype] [--resource-root <目录>]
   fl-engine --batch-jsonl  (标准输入逐行传入渲染 argv 数组，须带 --out 或 --step-count)
@@ -160,6 +160,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let mut scripts = false;
     let mut step: Option<usize> = None;
     let mut count_steps = false;
+    let mut unsupported_path: Option<&str> = None;
     let mut frame_path: Option<&str> = None;
     let mut painter_name = None;
     let mut png_path: Option<&str> = None;
@@ -194,6 +195,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
             "--scripts" => scripts = true,
             "--step" => step = Some(next(&mut i)?.parse().map_err(|_| "脚本步号非法")?),
             "--step-count" => count_steps = true,
+            "--unsupported-out" => unsupported_path = Some(next(&mut i)?),
             "--frame-out" => frame_path = Some(next(&mut i)?),
             "--painter" => painter_name = Some(next(&mut i)?),
             "--png-out" => png_path = Some(next(&mut i)?),
@@ -257,6 +259,9 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         i += 1;
     }
 
+    if count_steps && unsupported_path.is_some() {
+        return Err("--step-count 不进行渲染，无法收集样式诊断".into());
+    }
     if painter_name.is_some() && (png_path.is_none() || count_steps) {
         return Err("--painter 只用于 --png-out".into());
     }
@@ -315,34 +320,54 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     if let Some(paths) = row_groups {
         host_rows::restore(&mut dom.dom, paths)?;
     }
-    let mut output = if png_path.is_some() || frame_path.is_some() {
-        // 主文档按文件路径渲染：子框架自引用判定把主文档计入祖先链。
-        let (output, fonts, frame) = build_frame(dom, path, &opts, &axes, frames)?;
-        if let Some(path) = frame_path {
-            if let Some(dir) = Path::new(path)
-                .parent()
-                .filter(|d| !d.as_os_str().is_empty())
-            {
-                fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let render = || -> Result<fl_engine::layout::LayoutOutput, String> {
+        Ok(if png_path.is_some() || frame_path.is_some() {
+            // 主文档按文件路径渲染：子框架自引用判定把主文档计入祖先链。
+            let (output, fonts, frame) = build_frame(dom, path, &opts, &axes, frames)?;
+            if let Some(path) = frame_path {
+                if let Some(dir) = Path::new(path)
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                {
+                    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                }
+                fs::write(path, serde_json::to_vec(&frame).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
             }
-            fs::write(path, serde_json::to_vec(&frame).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(p) = png_path {
-            let image = draw(&frame, &fonts)?;
-            if let Some(parent) = Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()) {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            if let Some(p) = png_path {
+                let image = draw(&frame, &fonts)?;
+                if let Some(parent) = Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                image.save_png(p).map_err(|e| format!("写不了 {p}：{e}"))?;
             }
-            image.save_png(p).map_err(|e| format!("写不了 {p}：{e}"))?;
+            output
+        } else {
+            match frames {
+                Some(frames) => {
+                    pipeline::render_parsed_dom_with_frames(dom, base, &opts, &axes, frames)?.0
+                }
+                None => pipeline::render_parsed_file(dom, path, &opts, &axes)?.0,
+            }
+        })
+    };
+    let mut output = if let Some(file) = unsupported_path {
+        let (result, report) = fl_engine::style::unsupported::collect(render);
+        let output = result?;
+        if let Some(dir) = Path::new(file)
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+        {
+            fs::create_dir_all(dir).map_err(|e| format!("创建统计目录失败：{e}"))?;
         }
+        fs::write(
+            file,
+            serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("写不了 {file}：{e}"))?;
         output
     } else {
-        match frames {
-            Some(frames) => {
-                pipeline::render_parsed_dom_with_frames(dom, base, &opts, &axes, frames)?.0
-            }
-            None => pipeline::render_parsed_file(dom, path, &opts, &axes)?.0,
-        }
+        render()?
     };
     if let Some(n) = step.filter(|&n| n > 0) {
         output

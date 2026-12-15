@@ -168,3 +168,9 @@ node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
 - [#59](https://github.com/hajisensai/fushi-layout/issues/59) 的断行和正交排版整合自 W1ght 的 [5b0afcb](https://github.com/W1ght/fushi-layout/commit/5b0afcb)，随后补充词典前瞻、混合文字、跨行簇和排版探针。
 - [#60](https://github.com/hajisensai/fushi-layout/issues/60) 的层叠、字体容器、弹窗布局整合自 W1ght 的 [ac49fe8](https://github.com/W1ght/fushi-layout/commit/ac49fe8)，矩阵实现共用本仓库配置。
 - 词典脚本和阅读器工具分别见 [脚本说明](../fl_script/README.md) 和 [阅读器宿主](../../conformance/hosts/reader/README.md)。脚本引擎以主线正式合入版本为基础。其余早期分支基于主仓库变更许可证前的版本。合并或发布前应单独核对贡献授权，不能直接从主仓库的许可证推断。
+
+## 本机 CSS 诊断
+
+`fl-engine page.html --out target/tree.json --unsupported-out target/css.local.json` 在主渲染期间统计作者规则。按匹配到的不同属性和值组合去重，未知属性进入 `unknown_properties`，现有支持性探针未接受的值按属性汇总到 `unsupported_values`。未知 at 规则按解析次数记录到 `unknown_at_rules`。仅作缺口线索，未匹配选择器、未执行的分支及变量求值后的合法性无法由此证明。原始键名可能来自私有页面，报告限本机使用。脚本 API 覆盖尚未测量，`dom_calls` 为 null。
+
+与 Windows Chromium 对照时显式传 `--glyph-metrics directwrite`。默认 FreeType 用于 Linux 参考。诊断不改变布局判定和差异容差。
