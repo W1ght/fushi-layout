@@ -1266,6 +1266,43 @@ pub fn apply_overflow_cluster_floor(text: &str, breaks: &mut BTreeSet<usize>) {
 }
 
 #[cfg(test)]
+mod shape_context_tests {
+    use super::*;
+
+    #[test]
+    fn shaping_context_keeps_only_what_harfbuzz_sees() {
+        assert_eq!(context_tail("abcdefg"), "cdefg");
+        assert_eq!(context_tail("ab"), "ab");
+        assert_eq!(context_head("abcdefg"), "abcde");
+        assert_eq!(context_head("αβγδεζη"), "αβγδε");
+        // 拼接两段时只复制可见的末尾 / 开头，不拼整段。
+        assert_eq!(context_before("0123456789", "ab"), "789ab");
+        assert_eq!(context_before("0123", "abcdefgh"), "defgh");
+        assert_eq!(context_before("", ""), "");
+        assert_eq!(context_after("ab", "0123456789"), "ab012");
+        assert_eq!(context_after("abcdefgh", "0123"), "abcde");
+        assert_eq!(context_after("ا", "بتثجحخ"), "ابتثج");
+    }
+
+    #[test]
+    fn open_ended_case_features_stay_open_ended() {
+        let tag = rustybuzz::ttf_parser::Tag::from_bytes(b"halt");
+        let all = Feature::new(tag, 1, ..);
+        assert_eq!(all.end, u32::MAX);
+        // 恒等映射表：(映射后偏移, 原偏移)。
+        let table: Vec<(usize, usize)> = (0..=4).map(|i| (i, i)).collect();
+        let f = map_case_feature(&all, 4..8, &table, 4).expect("与本段相交");
+        assert_eq!((f.start, f.end), (0, u32::MAX));
+        // 有限区间 [5, 6]（含端点）换到本段 [1, 2]。
+        let part = Feature::new(tag, 1, 5..7);
+        let f = map_case_feature(&part, 4..8, &table, 4).expect("与本段相交");
+        assert_eq!((f.start, f.end), (1, 2));
+        // 不相交。
+        assert!(map_case_feature(&Feature::new(tag, 1, 0..2), 4..8, &table, 4).is_none());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::break_all_pair_breaks;
 
@@ -2069,6 +2106,15 @@ pub struct ShapedRun {
     pub glyphs: Vec<ShapedGlyph>,
 }
 
+impl ShapedRun {
+    /// 结构体本身加字形数组与族名的字节数估计（整形缓存按字节封顶用）。
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.font_family.len()
+            + self.glyphs.len() * std::mem::size_of::<ShapedGlyph>()
+    }
+}
+
 /// `shape_run` 参数集合。
 #[derive(Debug, Clone, Copy)]
 pub struct ShapeOptions<'a> {
@@ -2379,8 +2425,8 @@ pub(crate) fn shape_context_run_within(
         }
         local.extra_features = &features;
         // 文字系统分段的前后文接上段外上下文，与整段文本里的位置一致。
-        let pre_context = [before, &text[..range.start]].concat();
-        let post_context = [&text[range.end..], after].concat();
+        let pre_context = context_before(before, &text[..range.start]);
+        let post_context = context_after(&text[range.end..], after);
         let run = shape_with_caps(
             &text[range.clone()],
             font,
@@ -2480,6 +2526,83 @@ fn mark_fraction(
 
 /// 按 Blink `HarfBuzzShaper::ShapeSegment` 处理 `font-variant-caps`：字体完整支持时直接叠加
 /// 大小写特性；否则按 `SmallCapsIterator` 切分大小写段，按需转换大小写并以 0.7 倍字号合成。
+/// 把整段上的特性区间换到大小写分段 `range` 经大小写映射后的字节偏移；与本段无交集时为
+/// `None`。rustybuzz 的 `Feature::end` 含端点。
+///
+/// `u32::MAX` 是「到缓冲区末尾」（全区间特性如 halt / vhal），原样保留：32 位目标上 `usize`
+/// 与 `u32` 同宽，再 `+ 1` 会溢出，使 32 / 64 位输出不同。
+fn map_case_feature(
+    feat: &Feature,
+    range: std::ops::Range<usize>,
+    table: &[(usize, usize)],
+    mapped_len: usize,
+) -> Option<Feature> {
+    use crate::font_features::to_mapped;
+    let (first, last) = (feat.start as usize, feat.end as usize);
+    if last < range.start || first >= range.end {
+        return None;
+    }
+    let mut f = *feat;
+    f.start = to_mapped(table, first.saturating_sub(range.start), mapped_len) as u32;
+    f.end = if feat.end == u32::MAX || last.saturating_add(1) >= range.end {
+        u32::MAX
+    } else {
+        to_mapped(table, last + 1 - range.start, mapped_len).saturating_sub(1) as u32
+    };
+    Some(f)
+}
+
+/// HarfBuzz 缓冲区前后文各最多保留的字符数（`hb_buffer_t::CONTEXT_LENGTH`，rustybuzz
+/// `CONTEXT_LENGTH`）。更远的字符对整形没有影响。
+pub(crate) const SHAPE_CONTEXT_CHARS: usize = 5;
+
+/// `s` 末尾最多 [`SHAPE_CONTEXT_CHARS`] 个字符（前文）。
+fn context_tail(s: &str) -> &str {
+    let start = s
+        .char_indices()
+        .rev()
+        .nth(SHAPE_CONTEXT_CHARS - 1)
+        .map_or(0, |(i, _)| i);
+    &s[start..]
+}
+
+/// `s` 开头最多 [`SHAPE_CONTEXT_CHARS`] 个字符（后文）。
+fn context_head(s: &str) -> &str {
+    let end = s
+        .char_indices()
+        .nth(SHAPE_CONTEXT_CHARS)
+        .map_or(s.len(), |(i, _)| i);
+    &s[..end]
+}
+
+/// 拼接 `outer + near` 后的前文，只取末尾可见的部分，不复制整段前缀。
+fn context_before(outer: &str, near: &str) -> String {
+    let near = context_tail(near);
+    let missing = SHAPE_CONTEXT_CHARS - near.chars().count();
+    let outer_start = outer
+        .char_indices()
+        .rev()
+        .nth(missing.saturating_sub(1))
+        .map_or(0, |(i, _)| i);
+    let outer = if missing == 0 {
+        ""
+    } else {
+        &outer[outer_start..]
+    };
+    [outer, near].concat()
+}
+
+/// 拼接 `near + outer` 后的后文，只取开头可见的部分。
+fn context_after(near: &str, outer: &str) -> String {
+    let near = context_head(near);
+    let missing = SHAPE_CONTEXT_CHARS - near.chars().count();
+    let outer_end = outer
+        .char_indices()
+        .nth(missing)
+        .map_or(outer.len(), |(i, _)| i);
+    [near, &outer[..outer_end]].concat()
+}
+
 fn shape_with_caps(
     text: &str,
     font: &LoadedFont,
@@ -2489,8 +2612,8 @@ fn shape_with_caps(
     after: &str,
 ) -> ShapedRun {
     use crate::font_features::{
-        case_map_with_clusters, small_caps_runs, synthetic_small_caps_size, to_mapped, to_original,
-        Caps, CapsSupport,
+        case_map_with_clusters, small_caps_runs, synthetic_small_caps_size, to_original, Caps,
+        CapsSupport,
     };
     let variant = opts.font.variant;
     if variant.caps == Caps::Normal || text.is_empty() {
@@ -2531,24 +2654,14 @@ fn shape_with_caps(
             local.next_char = text[range.end..].chars().next();
         }
         let mut features = Vec::new();
-        // rustybuzz 的 `Feature::end` 含端点；区间先换到本段，再换到映射后的字节偏移。
-        for feat in opts.extra_features {
-            let (first, last) = (feat.start as usize, feat.end as usize);
-            if last < range.start || first >= range.end {
-                continue;
-            }
-            let mut f = *feat;
-            f.start = to_mapped(&table, first.saturating_sub(range.start), mapped.len()) as u32;
-            f.end = if last + 1 >= range.end {
-                u32::MAX
-            } else {
-                to_mapped(&table, last + 1 - range.start, mapped.len()).saturating_sub(1) as u32
-            };
-            features.push(f);
-        }
+        features.extend(
+            opts.extra_features
+                .iter()
+                .filter_map(|feat| map_case_feature(feat, range.clone(), &table, mapped.len())),
+        );
         local.extra_features = &features;
-        let pre = format!("{before}{}", &text[..range.start]);
-        let post = format!("{}{after}", &text[range.end..]);
+        let pre = context_before(before, &text[..range.start]);
+        let post = context_after(&text[range.end..], after);
         let run = shape_script(
             &mapped,
             font,
@@ -2604,6 +2717,20 @@ pub(crate) struct ShapeKey {
     freetype: bool,
 }
 
+impl ShapeKey {
+    /// 键本身加各字符串与特性数组的字节数估计（整形缓存按字节封顶用）。
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.text.len()
+            + self.before.len()
+            + self.after.len()
+            + self.lang.as_ref().map_or(0, String::len)
+            + self.language_override.as_ref().map_or(0, String::len)
+            + self.instance.as_ref().map_or(0, |i| i.0.len() * 8)
+            + self.features.len() * std::mem::size_of::<(u32, u32, u32, u32)>()
+    }
+}
+
 fn shape_script(
     text: &str,
     font: &LoadedFont,
@@ -2623,6 +2750,10 @@ fn shape_script(
         features.extend(compute_han_kerning_features(text, font, opts));
     }
     features.extend_from_slice(opts.extra_features);
+    // HarfBuzz 只看前后各 `SHAPE_CONTEXT_CHARS` 个字符：截到同一上限再建键，缓存键不随整段
+    // 前后文增长，前后文不同但可见部分相同的整形也能命中。
+    let before = context_tail(before);
+    let after = context_head(after);
     let key = ShapeKey {
         text: text.to_owned(),
         before: before.to_owned(),
@@ -2781,6 +2912,11 @@ fn shape_script_uncached(
                 rtl: opts.rtl,
                 vertical: opts.vertical,
                 lang: opts.lang.map(str::to_owned),
+                language_override: opts
+                    .font
+                    .variant
+                    .override_language()
+                    .map(|l| l.as_str().to_owned()),
                 features: features
                     .iter()
                     .map(|f| (f.tag.0, f.value, f.start, f.end))

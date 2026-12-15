@@ -14319,8 +14319,8 @@ fn next_line_char(items: &[InlineItem], next_idx: usize) -> Option<char> {
     items.get(next_idx)?.shaped_text.chars().next()
 }
 
-/// HarfBuzz 缓冲区前后文各最多保留 5 个字符（`hb_buffer_t::CONTEXT_LENGTH`）。
-const SHAPE_CONTEXT_CHARS: usize = 5;
+// HarfBuzz 缓冲区前后文各最多保留的字符数，与整形缓存键的截断共用一个上限。
+use crate::text::SHAPE_CONTEXT_CHARS;
 
 /// 非文本项在 Blink 文本内容里的占位字符：`<br>` 为换行，其余原子项为 U+FFFC。
 fn context_placeholder(item: &InlineItem) -> char {

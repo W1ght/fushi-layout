@@ -66,6 +66,16 @@ pub struct LoadedFont {
 
 /// 整形缓存的容量上限：超过即整表清空（同 Blink `ShapeCache::kMaxSize` 的处理）。
 const SHAPE_CACHE_MAX_ENTRIES: usize = 10_000;
+/// 整形缓存按字节的上限（键与结果的堆内存估计之和）。条目数有界还不够：单条可以是整段
+/// 长文本，进程级共享的缓存要另按字节封顶，超过同样整表清空。
+const SHAPE_CACHE_MAX_BYTES: usize = 64 << 20;
+
+/// 一张字体的整形缓存与其占用字节数的估计。
+#[derive(Debug, Default)]
+struct ShapeCache {
+    map: HashMap<crate::text::ShapeKey, crate::text::ShapedRun>,
+    bytes: usize,
+}
 
 /// 只依赖字体文件字节的派生数据。
 ///
@@ -85,7 +95,7 @@ struct FaceCaches {
     decompositions: Mutex<BTreeMap<char, bool>>,
     /// 整形结果（`ShapedRun::font_family` 取用时按注册名改写）。键含实例的轴坐标，
     /// 同一文件的不同匹配实例共用这张表而互不串用（见 [`crate::text::ShapeKey`]）。
-    shapes: Mutex<HashMap<crate::text::ShapeKey, crate::text::ShapedRun>>,
+    shapes: Mutex<ShapeCache>,
 }
 
 /// 进程内已读入的字体文件：同一路径、同一长度与修改时间只读取、解码一次。
@@ -180,6 +190,8 @@ pub(crate) struct AdvanceProbeKey {
     pub rtl: bool,
     pub vertical: bool,
     pub lang: Option<String>,
+    /// `font-language-override` 给出的 OpenType 语言系统（影响 `locl` 等查找，与 `lang` 分开）。
+    pub language_override: Option<String>,
     /// 每个 OpenType 特性的 (tag, value, start, end)。
     pub features: Vec<(u32, u32, u32, u32)>,
 }
@@ -810,22 +822,32 @@ impl LoadedFont {
             .shapes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut run = shapes.get(key)?.clone();
+        let mut run = shapes.map.get(key)?.clone();
         run.font_family.clone_from(&self.family);
         Some(run)
     }
 
-    /// 记下整形结果；条目数到上限时先整表清空。
+    /// 记下整形结果；条目数或字节数到上限时先整表清空。单条超过字节上限的不缓存。
     pub(crate) fn store_shape(&self, key: crate::text::ShapeKey, run: &crate::text::ShapedRun) {
+        let bytes = key.heap_bytes() + run.heap_bytes();
+        if bytes > SHAPE_CACHE_MAX_BYTES {
+            return;
+        }
         let mut shapes = self
             .caches
             .shapes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if shapes.len() >= SHAPE_CACHE_MAX_ENTRIES {
-            shapes.clear();
+        if shapes.map.len() >= SHAPE_CACHE_MAX_ENTRIES
+            || shapes.bytes + bytes > SHAPE_CACHE_MAX_BYTES
+        {
+            shapes.map.clear();
+            shapes.bytes = 0;
         }
-        shapes.insert(key, run.clone());
+        if let Some(old) = shapes.map.insert(key, run.clone()) {
+            shapes.bytes = shapes.bytes.saturating_sub(old.heap_bytes());
+        }
+        shapes.bytes += bytes;
     }
 
     /// 字符 `ch` 的 cmap 字形是否为彩色字形：`COLR` 图层或绘制图、`SVG ` 文档、
