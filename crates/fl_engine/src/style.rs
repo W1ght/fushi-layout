@@ -152,6 +152,7 @@ use fl_selectors::Complex;
 use generated::Pseudo;
 pub use media::MediaEnv;
 use selector_match::{matches_selector, MatchEnv};
+pub use stylesheet::snapshot_at_rules;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Display {

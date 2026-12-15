@@ -109,21 +109,6 @@ pub(crate) fn validate_path(path: &Path) -> Result<(), String> {
 #[path = "css_comments.rs"]
 mod css_comments;
 
-/// 快照内联样式允许的 at-rule（`@font-face` 另按锁定字体逐条校验）。这些规则只组织或条件化
-/// 样式（媒体 / 容器 / 特性查询、级联层与作用域、动画关键帧（含 `-webkit-` 别名）、自定义属性注册、计数器样式），
-/// 本身不引入外部资源；只放宽规则种类，规则内的 `url()` 仍按下面的锁定字体清单校验。
-const SNAPSHOT_AT_RULES: [&str; 9] = [
-    "media",
-    "keyframes",
-    "-webkit-keyframes",
-    "container",
-    "scope",
-    "layer",
-    "property",
-    "supports",
-    "counter-style",
-];
-
 /// 快照允许为锁定字体注册别名和码位分段。先与样式解析器按同一规则移除注释，
 /// 再检查所有候选，不能只验证第一个 src，也不接受脚本给出的任意相对路径。
 fn check_inline_css(css: &str, path: &Path) -> Result<(), String> {
@@ -142,10 +127,14 @@ fn check_inline_css(css: &str, path: &Path) -> Result<(), String> {
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
                 .collect();
-            if !SNAPSHOT_AT_RULES.contains(&name.as_str()) {
+            // 允许的 at 规则与级联认识的 at 规则同表登记（style 的 `AT_RULES`）。
+            if !fl_engine::style::snapshot_at_rules().any(|r| r == name) {
                 return Err(format!(
                     "对照快照的内联样式只允许 {} 与锁定的 @font-face",
-                    SNAPSHOT_AT_RULES.map(|r| format!("@{r}")).join("、")
+                    fl_engine::style::snapshot_at_rules()
+                        .map(|r| format!("@{r}"))
+                        .collect::<Vec<_>>()
+                        .join("、")
                 ));
             }
         }

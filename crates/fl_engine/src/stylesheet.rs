@@ -30,6 +30,65 @@ use crate::data_url::{is_data_url, is_remote_or_unsupported_scheme, parse_data_u
 use crate::dom::NodeId;
 use crate::fonts::FontRegistry;
 
+/// 本引擎认识的 at 规则。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AtRule {
+    Charset,
+    Import,
+    Namespace,
+    Layer,
+    Media,
+    Supports,
+    Container,
+    Scope,
+    FontFace,
+    Property,
+    Page,
+    Keyframes,
+    CounterStyle,
+    FontFeatureValues,
+}
+
+/// at 规则的唯一登记表：`(小写名, 种类, 对照快照的内联样式是否允许)`。
+///
+/// 级联按这张表分派；脚本快照（scripted.rs）的白名单取其中允许的项。快照只允许组织或
+/// 条件化样式、本身不引入外部资源的规则（`@import` 会加载外部样式表，`@font-face` 另按锁定
+/// 字体逐条校验）；规则内的 `url()` 仍由快照校验按锁定字体清单检查。
+pub(crate) const AT_RULES: [(&str, AtRule, bool); 15] = [
+    ("charset", AtRule::Charset, false),
+    ("import", AtRule::Import, false),
+    ("namespace", AtRule::Namespace, false),
+    ("layer", AtRule::Layer, true),
+    ("media", AtRule::Media, true),
+    ("supports", AtRule::Supports, true),
+    ("container", AtRule::Container, true),
+    ("scope", AtRule::Scope, true),
+    ("font-face", AtRule::FontFace, false),
+    ("property", AtRule::Property, true),
+    ("page", AtRule::Page, false),
+    // CSS Animations 1 §4：`@keyframes` 与 `-webkit-` 别名。
+    ("keyframes", AtRule::Keyframes, true),
+    ("-webkit-keyframes", AtRule::Keyframes, true),
+    ("counter-style", AtRule::CounterStyle, true),
+    ("font-feature-values", AtRule::FontFeatureValues, false),
+];
+
+/// 按小写名查 at 规则；不认识的返回 `None`（整条规则忽略）。
+pub(crate) fn at_rule(name: &str) -> Option<AtRule> {
+    AT_RULES
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .map(|&(_, kind, _)| kind)
+}
+
+/// 对照快照的内联样式允许的 at 规则名（不含 `@`）。
+pub fn snapshot_at_rules() -> impl Iterator<Item = &'static str> {
+    AT_RULES
+        .iter()
+        .filter(|(_, _, snapshot)| *snapshot)
+        .map(|&(name, _, _)| name)
+}
+
 /// `@import` 的最大嵌套层数（防止循环或过深的导入）。
 const MAX_IMPORT_DEPTH: usize = 16;
 /// 规则块最大嵌套层数。
@@ -289,20 +348,20 @@ impl StyleEngine {
         for item in items(&cleaned, false) {
             if let Item::Statement(s) = item {
                 let (name, rest) = at_name(s);
-                match name.as_str() {
-                    "charset" => continue,
-                    "import" => {
+                match at_rule(&name) {
+                    Some(AtRule::Charset) => continue,
+                    Some(AtRule::Import) => {
                         if imports_allowed {
                             self.import(rest, ctx, fonts);
                         }
                         continue;
                     }
-                    "layer" => {
+                    Some(AtRule::Layer) => {
                         self.layer_statement(rest, ctx.layer);
                         continue;
                     }
                     // `@namespace` 只能在 `@import` 之后、其它规则之前；本引擎只有 HTML 命名空间。
-                    "namespace" => {
+                    Some(AtRule::Namespace) => {
                         continue;
                     }
                     _ => {}
@@ -398,7 +457,7 @@ impl StyleEngine {
             Item::Decl(_) => {}
             Item::Statement(s) => {
                 let (name, rest) = at_name(s);
-                if name == "layer" {
+                if at_rule(&name) == Some(AtRule::Layer) {
                     self.layer_statement(rest, ctx.layer);
                 }
             }
@@ -429,19 +488,23 @@ impl StyleEngine {
     ) {
         let (name, rest) = at_name(prelude);
         let nested = matches!(mode, Mode::Nested(_));
-        match name.as_str() {
-            "media" => {
+        let Some(kind) = at_rule(&name) else {
+            // 本引擎不认识的 at 规则（`@starting-style`、`@position-try` 等）：整条忽略。
+            return;
+        };
+        match kind {
+            AtRule::Media => {
                 let mut sub = Self::deeper(ctx);
                 sub.conds
                     .push(self.add_condition(RuleCondition::Media(MediaQueryList::parse(rest))));
                 self.body(body, mode, &sub, fonts);
             }
-            "supports" => {
+            AtRule::Supports => {
                 if supports::enabled(rest) {
                     self.body(body, mode, &Self::deeper(ctx), fonts);
                 }
             }
-            "container" => {
+            AtRule::Container => {
                 let Some(q) = ContainerQuery::parse(rest) else {
                     return;
                 };
@@ -450,7 +513,7 @@ impl StyleEngine {
                     .push(self.add_condition(RuleCondition::Container(q)));
                 self.body(body, mode, &sub, fonts);
             }
-            "layer" => {
+            AtRule::Layer => {
                 if rest.contains(',') {
                     return;
                 }
@@ -466,7 +529,7 @@ impl StyleEngine {
                 sub.layer = id;
                 self.body(body, mode, &sub, fonts);
             }
-            "scope" => {
+            AtRule::Scope => {
                 let parent_sel = match mode {
                     Mode::Nested(p) => Some(p),
                     _ => None,
@@ -481,20 +544,19 @@ impl StyleEngine {
                 sub.scope = Some(self.scopes.len() - 1);
                 self.body(body, Mode::Scoped, &sub, fonts);
             }
-            "font-face" if !nested => load_font_face_rule(body, ctx.css_dir, fonts),
-            "property" if !nested => self.registry.register(rest, body),
-            "font-feature-values" if !nested => fonts.add_feature_values(rest, body),
-            "counter-style" if !nested => self.counter_style_rule(rest, body, ctx),
-            "page" if !nested => self.page_rule(rest, body, ctx),
-            "keyframes" | "-webkit-keyframes" if !nested => {
+            AtRule::FontFace if !nested => load_font_face_rule(body, ctx.css_dir, fonts),
+            AtRule::Property if !nested => self.registry.register(rest, body),
+            AtRule::FontFeatureValues if !nested => fonts.add_feature_values(rest, body),
+            AtRule::CounterStyle if !nested => self.counter_style_rule(rest, body, ctx),
+            AtRule::Page if !nested => self.page_rule(rest, body, ctx),
+            AtRule::Keyframes if !nested => {
                 // CSS Animations 1 §4：名字非法的整条忽略。外层条件随规则记下，级联时判定。
                 if let Some(name) = keyframes::parse_name(rest) {
                     self.keyframes
                         .push(keyframes::parse_body(name, ctx.conds.clone(), body));
                 }
             }
-            // 嵌套样式规则里不允许的规则、只能以语句形式出现的规则，以及本引擎不认识的规则
-            // （`@starting-style`、`@position-try` 等）：整条忽略。
+            // 嵌套样式规则里不允许的规则，以及只能以语句形式出现的规则。
             _ => {}
         }
     }
