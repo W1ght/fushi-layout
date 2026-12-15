@@ -62,6 +62,12 @@ test('清单必须在指定根内，拒绝越界、目录和非本机清单', t 
   const good = join(root, 'ok.local.json');
   writeFileSync(good, '{}');
   assert.ok(manifestPath(good, root).endsWith('ok.local.json'));
+  const subdir = join(root, 'child');
+  mkdirSync(subdir);
+  const nested = join(subdir, 'nested.local.json');
+  writeFileSync(nested, '{}');
+  assert.throws(() => manifestPath(nested, root));
+  assert.ok(manifestPath(nested, subdir).endsWith('nested.local.json'));
   const other = join(dir, 'other.local.json');
   writeFileSync(other, '{}');
   const folder = join(root, 'folder.local.json');

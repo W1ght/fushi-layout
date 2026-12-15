@@ -1,7 +1,7 @@
 // 按文档汇总静态快照。真实正文、文件名和属性名只在本机使用。
 // 复用与 hosts/reader、hosts/fushi 相同的 fl-tree/2 与 Rust 比对器。
 import { spawnSync } from 'node:child_process';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -39,8 +39,19 @@ function inside(root, path) {
 function file(root, name) {
   requireValid(typeof name === 'string' && name.endsWith('.json') &&
     !isAbsolute(name) && !name.includes(':') && !name.split(/[\\/]/).includes('..'));
-  const path = realpathSync(resolve(root, name));
-  requireValid(inside(root, path) && path.endsWith('.json') && statSync(path).isFile());
+  // 逐层从目录条目中选取确实存在的普通文件，不把调用者提供的字符串拼入读取路径。
+  // 排除符号链接和 Windows 目录联接，不能通过目录别名离开授权根。
+  const parts = name.split(/[\\/]/);
+  let path = root;
+  for (const [i, part] of parts.entries()) {
+    const last = i === parts.length - 1;
+    const entry = readdirSync(path, { withFileTypes: true }).find(item =>
+      item.name === part && (last ? item.isFile() : item.isDirectory()));
+    requireValid(entry);
+    path = realpathSync(resolve(path, entry.name));
+    requireValid(inside(root, path));
+  }
+  requireValid(path.endsWith('.json') && statSync(path).isFile());
   return path;
 }
 
@@ -51,8 +62,11 @@ export function manifestPath(name, configured = process.env.FL_CORPUS_ROOT) {
   const root = realpathSync(dir);
   const resolved = resolve(name);
   requireValid(inside(root, resolved));
-  const path = file(root, relative(root, resolved));
-  requireValid(path.endsWith('.local.json'));
+  const allowed = readdirSync(root, { withFileTypes: true })
+    .filter(item => item.isFile() && item.name.endsWith('.local.json'))
+    .map(item => resolve(root, item.name));
+  const path = allowed.find(candidate => candidate === resolved);
+  requireValid(path && inside(root, realpathSync(path)));
   return path;
 }
 
