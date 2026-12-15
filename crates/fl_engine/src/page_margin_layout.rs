@@ -115,6 +115,8 @@ pub(super) fn paint_margin_boxes(
         styles: &styles,
         root: 1,
         source_len: dom.nodes.len(),
+        // 页边距盒的小文档没有 ::first-letter 拆分。
+        letter_splits: &[],
         ..*env
     };
     let mut ctx = LayoutContext::new(&margin_env, [first.width, first.height], false);

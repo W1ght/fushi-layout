@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>var() 计算期语义：成环无效、计算期无效按 unset、空值、!important 自定义属性、关键字、回退值里的逗号与嵌套</title>
+<style>
+body { margin: 0; --inh: 33px; }
+div { height: 8px; margin-bottom: 2px; background: #888; }
+/* 成环：--a 与 --b 都无效（回退值打不破环），width 取回退 10px；引用环外的 --c 用自身回退。 */
+.v1 { --a: var(--b, 1px); --b: var(--a, 2px); width: var(--a, 10px); }
+.v2 { --a: var(--b); --b: var(--a); --c: var(--a, 20px); width: var(--c); }
+/* 计算期无效按 unset：不回到同元素上更早的 width: 999px，而是 width 的初始值 auto
+   （弹性项目按内容收缩为 0）。 */
+.v3 { width: 999px; width: var(--missing); }
+.v3w { display: flex; height: auto; background: none; }
+/* 未注册的自定义属性计算期无效时为 guaranteed-invalid，不再继承父值 33px。 */
+.v4 { --inh: var(--nope); width: var(--inh, 40px); }
+/* 空值合法，替换为空；回退值可以含逗号与嵌套 var()。 */
+.v5 { --empty:; width: calc(50px var(--empty)); }
+.v6 { --list: var(--nope, 60px, 70px); width: max(var(--list)); }
+.v7 { width: var(--nope, var(--nope2, var(--inh))); }
+/* !important 自定义属性胜过之后更高特异性的普通声明。 */
+.v8 { --imp: 80px !important; }
+div.v8.v8 { --imp: 999px; width: var(--imp); }
+/* 关键字：inherit 取父值，initial 为 guaranteed-invalid。 */
+.v9 { --inh: inherit; width: var(--inh); }
+.v10 { --inh: initial; width: var(--inh, 100px); }
+/* 简写里的 var()。 */
+.v11 { --m: 0 0 0 110px; margin: var(--m); width: 10px; }
+</style>
+</head>
+<body>
+<div class="v1"></div><div class="v2"></div>
+<div class="v3w"><div class="v3"></div></div>
+<div class="v4"></div><div class="v5"></div><div class="v6"></div><div class="v7"></div>
+<div class="v8"></div><div class="v9"></div><div class="v10"></div><div class="v11"></div>
+</body>
+</html>

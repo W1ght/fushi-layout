@@ -198,12 +198,10 @@ impl StyleEngine {
         viewport_h: f64,
     ) -> Vec<(String, String)> {
         let mut stream: Vec<(PageDeclKey, &Declaration)> = Vec::new();
+        let media_ok = self.media_results(&self.media_env(viewport_w, viewport_h));
+        let ranks = self.layers.ranks();
         for rule in &self.page_rules {
-            if !rule
-                .media
-                .iter()
-                .all(|q| super::media::matches(q, viewport_w, viewport_h))
-            {
+            if !rule.conds.iter().all(|&c| media_ok[c]) {
                 continue;
             }
             let Some(specificity) = rule
@@ -225,7 +223,8 @@ impl StyleEngine {
                     .collect(),
             };
             for (i, d) in decls.into_iter().enumerate() {
-                let (band, layer_rank) = super::rule_band(rule.origin, d.important, rule.layer);
+                let rank = super::cascade_layers::LayerTree::rank_of(&ranks, rule.layer);
+                let (band, layer_rank) = super::rule_band(rule.origin, d.important, rank);
                 stream.push(((band, layer_rank, specificity, rule.order, i), d));
             }
         }

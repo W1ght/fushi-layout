@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>::first-line：只作用于首个格式化行，首行按首行样式（字号、字距、大小写）断行，行内后代从首行继承，首行盒背景与装饰线，祖先块的首行落到首个块子盒</title>
+<link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
+<style>
+@font-face { font-family: "Ahem"; src: url("assets/ahem.woff") format("woff"); }
+body { margin: 0; font: 10px/14px "Ahem"; }
+p, div { margin: 0 0 6px; width: 200px; }
+/* 首行字号加大：同一段文字首行容纳的词比后续行少。 */
+.big::first-line { font-size: 16px; line-height: 20px; color: #a00; }
+.spaced::first-line { letter-spacing: 4px; word-spacing: 6px; }
+.upper { text-transform: none; }
+.upper::first-line { text-transform: uppercase; }
+.bg::first-line { background: #ff0; text-decoration: underline; }
+/* 不适用于 ::first-line 的属性必须被丢弃。 */
+.ignored::first-line { margin-left: 50px; padding: 10px; border: 3px solid red; float: right; }
+.outer::first-line { font-size: 14px; }
+span.em { font-size: 0.5em; }
+</style>
+</head>
+<body>
+<p class="big">First line words are larger so fewer of them fit before the break here.</p>
+<p class="spaced">Spaced first line letters push the break earlier than normal lines.</p>
+<p class="upper">mixed case words become upper on line one only</p>
+<p class="big">Inline <span class="em">half em</span> child inherits from the first line style.</p>
+<p class="bg">Background and underline belong to the first line box only.</p>
+<p class="ignored">Ignored box properties leave the first line in place.</p>
+<div class="outer"><p>Nested block takes the outer first line style.</p></div>
+<div class="outer"><p></p><p>Empty first child means no first formatted line.</p></div>
+<p class="big" style="text-indent:20px">Indented first line keeps its indent with first line style applied.</p>
+</body>
+</html>

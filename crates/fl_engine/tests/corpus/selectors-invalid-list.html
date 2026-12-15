@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>选择器列表任一项非法则整条规则失效；未知 ::-webkit- 伪元素合法；未声明命名空间前缀非法</title>
+<style>
+body { margin: 0; }
+div { height: 8px; width: 10px; background: #888; margin-bottom: 2px; }
+.a, .a:bogus-pseudo { width: 200px; }
+.b, ::-webkit-made-up-thing { width: 40px; }
+.c, ns|div { width: 200px; }
+.d, *|div.d { height: 12px; }
+.e, |div { width: 60px; }
+.f::before { content: ""; display: block; width: 4px; height: 4px; background: #c33; }
+.f::before:hover { width: 200px; }
+</style>
+</head>
+<body>
+<div class="a"></div>
+<div class="b"></div>
+<div class="c"></div>
+<div class="d"></div>
+<div class="e"></div>
+<div class="f"></div>
+</body>
+</html>

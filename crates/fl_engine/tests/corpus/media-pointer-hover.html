@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>媒体查询的指针与悬停特性跟随参考端无头环境（无输入设备）</title>
+<style>
+body { margin: 0; }
+div { height: 8px; margin-bottom: 2px; width: 1px; background: #888; }
+@media (hover: hover) { .h1 { width: 10px; } }
+@media (hover: none) { .h2 { width: 20px; } }
+@media (pointer: fine) { .p1 { width: 30px; } }
+@media (pointer: none) { .p2 { width: 40px; } }
+@media (any-pointer: coarse) { .p3 { width: 50px; } }
+@media (any-hover: hover) { .p4 { width: 60px; } }
+</style>
+</head>
+<body>
+<div class="h1"></div><div class="h2"></div><div class="p1"></div><div class="p2"></div><div class="p3"></div><div class="p4"></div>
+</body>
+</html>

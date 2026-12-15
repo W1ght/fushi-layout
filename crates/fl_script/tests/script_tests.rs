@@ -728,7 +728,9 @@ fn c2_invalid_selector_inside_not_throws() {
             "#,
         )
         .unwrap();
-    assert_eq!(out, "SyntaxError,SyntaxError,SyntaxError,1,1,SyntaxError");
+    // `:hover` 是 Chrome 认识的标准伪类（静态 DOM 里恒不匹配），`li:not(:hover)` 合法并匹配全部 li；
+    // jQuery 扩展 `:visible` 仍是 SyntaxError（含在 `:not()` 里时）。
+    assert_eq!(out, "SyntaxError,SyntaxError,2,1,1,SyntaxError");
 }
 
 // ---------- C3：getComputedStyle 按特异性 / !important 级联 ----------

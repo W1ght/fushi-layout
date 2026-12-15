@@ -9,7 +9,10 @@ use crate::{
     hyphenation::HyphenationRegistry,
     layout::{layout_scene_paged, LayoutConfig, LayoutOutput},
     paged::{Page, PageModel, PageOptions, PagedOutput},
-    style::{load_document_styles, AdoptedSheet, ComputedStyle, MatrixInjection},
+    style::{
+        load_document_styles, measure_containers, AdoptedSheet, ComputedStyle, ContainerSizes,
+        MatrixInjection, StyleEngine,
+    },
     RenderOptions,
 };
 use html5ever::interface::QuirksMode;
@@ -520,6 +523,8 @@ impl<'a> FrameEnv<'a> {
             load_document_styles(&dom, base_dir, adopted.as_ref(), &mut font_registry)?;
         style_engine.quirks = mode == QuirksMode::Quirks;
         style_engine.scripting = scripting;
+        // 媒体查询的 `resolution` 取参考端的 DPR（见 MediaEnv::reference）。
+        style_engine.device_pixel_ratio = opts.device_pixel_ratio;
         // 分页时视口是首页的页面区域（css-page-3 §3.2；Blink 的初始包含块按首页求）。各页的页盒与
         // 页边距由页面选择器决定，先用调用方视口求一次样式，得到根元素样式、用到的页名与首页页名。
         let mut styles = style_engine.compute_tree_with_viewport(
@@ -554,14 +559,76 @@ impl<'a> FrameEnv<'a> {
         if viewport != [opts.viewport_width, opts.viewport_height] {
             styles = style_engine.compute_tree_with_viewport(&dom, viewport[0], viewport[1]);
         }
-        Ok(Styled {
+        let mut styled = Styled {
             dom,
             styles,
             fonts: font_registry,
             mode,
             viewport,
             page_model,
-        })
+        };
+        self.settle_containers(&style_engine, &mut styled, opts)?;
+        Ok(styled)
+    }
+
+    /// 容器查询与容器单位（css-conditional-5 §2、§6）要用容器的排版尺寸：排版一遍，量出各容器
+    /// 内容盒，带着尺寸重新级联，直到尺寸不再变化。尺寸包含让容器尺寸只取决于祖先，每轮至少确定
+    /// 一层嵌套容器。轮数上限为 [`MAX_CONTAINER_PASSES`]，达到上限时以最后一轮的样式为准。
+    ///
+    /// 量尺寸的各遍不嵌入子框架：iframe 的尺寸只由父文档的样式决定，子文档内容不影响容器尺寸，
+    /// 也就不必消耗子框架预算（`subframe::MAX_FRAMES`）。最终排版由 [`Self::layout_styled`] 完成。
+    fn settle_containers(
+        &self,
+        engine: &StyleEngine,
+        styled: &mut Styled,
+        opts: &RenderOptions,
+    ) -> Result<(), String> {
+        let env = engine.media_env(styled.viewport[0], styled.viewport[1]);
+        let mut sizes = ContainerSizes::new();
+        for _ in 0..MAX_CONTAINER_PASSES {
+            if !engine.container_dependent() {
+                break;
+            }
+            let mut bound = styled.styles.clone();
+            crate::fonts::font_match::bind_styles(&mut bound, &mut styled.fonts);
+            let cfg = self.layout_config(opts, styled.viewport, styled.mode);
+            let (output, _, _) = layout_scene_paged(
+                &styled.dom,
+                &bound,
+                &styled.fonts,
+                &self.hyphenation,
+                &cfg,
+                self.raster,
+                &mut |_| Ok(None),
+                styled.page_model.as_ref(),
+            )?;
+            let measured =
+                measure_containers(&styled.dom, &styled.styles, &output.layout_dump.root);
+            if measured == sizes {
+                break;
+            }
+            sizes = measured;
+            styled.styles = engine.compute_tree_with_env(&styled.dom, &env, &sizes);
+        }
+        Ok(())
+    }
+
+    /// 排版参数：排版视口与文档模式随文档，其余取渲染参数与矩阵轴。
+    fn layout_config(
+        &self,
+        opts: &RenderOptions,
+        viewport: [f64; 2],
+        mode: QuirksMode,
+    ) -> LayoutConfig {
+        LayoutConfig {
+            case_id: opts.case_id.clone(),
+            variant: self.axes.id(opts),
+            viewport_width: viewport[0],
+            viewport_height: viewport[1],
+            device_pixel_ratio: opts.device_pixel_ratio,
+            scrollbar_theme: Default::default(),
+            mode: mode.into(),
+        }
     }
 
     /// 排版层叠好的文档；子框架按 `frames` 嵌入。
@@ -572,7 +639,6 @@ impl<'a> FrameEnv<'a> {
         opts: &RenderOptions,
         frames: &Frames<'_>,
     ) -> Result<(LayoutOutput, Scene, Vec<Page>), String> {
-        let axes = self.axes;
         let Styled {
             dom,
             styles,
@@ -585,15 +651,7 @@ impl<'a> FrameEnv<'a> {
         // CSS Fonts 4 §5.2：按描述符选面并登记可变轴 / 合成实例，族栈改写为实例族。
         // 子文档有自己的注册表，在各自的样式上绑定。
         crate::fonts::font_match::bind_styles(styles, font_registry);
-        let cfg = LayoutConfig {
-            case_id: opts.case_id.clone(),
-            variant: axes.id(opts),
-            viewport_width: viewport[0],
-            viewport_height: viewport[1],
-            device_pixel_ratio: opts.device_pixel_ratio,
-            scrollbar_theme: Default::default(),
-            mode: mode.into(),
-        };
+        let cfg = self.layout_config(opts, *viewport, mode);
         let (output, mut scene, pages) = {
             let registry = &*font_registry;
             let mut embed = |request: FrameRequest<'_>| {
@@ -761,3 +819,6 @@ impl<'a> FrameEnv<'a> {
         }))
     }
 }
+
+/// 容器查询的最多重排轮数（嵌套容器每层一轮；超过时以最后一轮为准）。
+const MAX_CONTAINER_PASSES: usize = 8;

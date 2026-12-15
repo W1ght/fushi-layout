@@ -89,6 +89,10 @@ mod flex_layout;
 mod floats;
 #[path = "grid.rs"]
 mod grid;
+#[path = "initial_letter.rs"]
+mod initial_letter;
+#[path = "inline_lines.rs"]
+mod inline_lines;
 #[path = "line_height_quirk.rs"]
 mod line_height_quirk;
 #[path = "marker.rs"]
@@ -452,6 +456,8 @@ struct LayoutContext<'a> {
     vertical_flow_base: f64,
     /// 原生分页的续排状态（page_reflow.rs）：首段记下兄弟块的排版摘要，续排段只排窗口内的块。
     reflow: Option<page_reflow::Reflow>,
+    /// 首行样式替换、逐行浮动避让与首字下沉（inline_lines.rs）。
+    lines: inline_lines::LineState,
 }
 
 /// 外边距折叠量（CSS 2.1 §8.3.1：相邻外边距中正值取最大、负值取最小，二者相加）。
@@ -844,7 +850,7 @@ fn layout_scene_pass(
     let generated = crate::style::generated::expand(source_dom, source_styles);
     let (dom, styles) = generated
         .as_ref()
-        .map_or((source_dom, source_styles), |(d, s)| (d, s));
+        .map_or((source_dom, source_styles), |(d, s, _)| (d, s));
     // 匿名表格对象同样只进排版树（CSS 2.2 §17.2.1）。
     let anonymous = table_anon::expand(dom, styles);
     let (dom, styles) = anonymous.as_ref().map_or((dom, styles), |(d, s)| (d, s));
@@ -859,6 +865,9 @@ fn layout_scene_pass(
         mode,
         root: root_id,
         source_len: source_dom.nodes.len(),
+        letter_splits: generated
+            .as_ref()
+            .map_or(&[], |(_, _, splits)| splits.as_slice()),
     };
     if let Some(model) = page {
         // 各页行内尺寸不同时逐段重排后拼接（Blink 每页按自己的页面区域排版）。
@@ -916,6 +925,8 @@ pub(super) struct RunEnv<'e> {
     root: NodeId,
     /// 源 DOM 的节点数：生成内容节点接在其后编号，脚本几何只保留源 DOM 的节点。
     source_len: usize,
+    /// `::first-letter` 从源文本节点拆出的片段（排版后并回源节点的字素簇）。
+    letter_splits: &'e [crate::style::first_letter::Split],
 }
 
 /// 一次排版（分页时可能是从某一页起的接续排版）的产物。
@@ -1074,6 +1085,12 @@ fn layout_run(
         viewport_scroll: scroll.viewport_offset,
         viewport_scroll_range: scroll.viewport_range,
     };
+    // 首字母拆出的片段并回源文本节点，导出仍按原文逐簇对应。
+    crate::style::first_letter::merge_clusters(
+        &mut ctx.text_clusters,
+        env.letter_splits,
+        env.source_len,
+    );
     let cut = ctx.reflow.as_ref().is_some_and(|r| r.cut);
     Ok(Some(RunOutput {
         cut,
@@ -1163,11 +1180,16 @@ impl<'a> LayoutContext<'a> {
             vertical_exclusions: floats::ExclusionSpace::default(),
             vertical_flow_base: 0.,
             reflow: None,
+            lines: Default::default(),
         }
     }
 
     fn style(&self, id: NodeId) -> &ComputedStyle {
-        &self.styles[&id]
+        // 排版首行时，首行上的节点换用首行样式（inline_lines.rs）。
+        self.lines
+            .overlay
+            .get(&id)
+            .unwrap_or_else(|| &self.styles[&id])
     }
 
     /// 按树序逐个处理 `<iframe>`：Blink `LayoutEmbeddedContent::UpdateGeometry` 把子框架的
@@ -2874,7 +2896,20 @@ impl<'a> LayoutContext<'a> {
                     } else {
                         cursor + strut.value()
                     };
-                    self.place_float(child, content_x, content_width, temp_origin_y + y);
+                    let top = temp_origin_y + y;
+                    // ::first-letter 的首字下沉盒按 Blink initial letter 算法放置，登记在本 BFC 的
+                    // 排除区里（initial_letter.rs）；不适用时按普通浮动放置。
+                    if !(self.style(child).initial_letter().is_some()
+                        && self.place_initial_letter(
+                            child,
+                            container_id,
+                            content_x,
+                            content_width,
+                            top,
+                        ))
+                    {
+                        self.place_float(child, content_x, content_width, top);
+                    }
                     placed_nodes.push(child);
                     continue;
                 }
@@ -2951,6 +2986,9 @@ impl<'a> LayoutContext<'a> {
             let prev_annot_end = std::mem::take(&mut self.horizontal_annotation_end);
             let anonymous = matches!(entry, FlowEntry::Anonymous(_));
             self.anonymous_after_sibling = anonymous && !leading;
+            // 首字下沉的块向下移只交给紧随其后的行内内容（initial_letter.rs）；先取到这里，
+            // 本条目重排时再次交给它，其余条目不受影响。
+            let letter = std::mem::take(&mut self.lines.initial_letter);
             // 排版起点：有浮动时按预期的最终位置排（行盒要在那里与浮动求交）；
             // 没有浮动时沿用临时位置，事后平移。
             let start_guess = match forced_rel {
@@ -3011,7 +3049,7 @@ impl<'a> LayoutContext<'a> {
                     child_x,
                     start_guess,
                     child_width,
-                    marker,
+                    (marker, letter),
                 );
                 let mut rel_y = entry_rel_y(
                     forced_rel,
@@ -3034,7 +3072,7 @@ impl<'a> LayoutContext<'a> {
                         child_x,
                         start_guess + dy,
                         child_width,
-                        marker,
+                        (marker, letter),
                     );
                     rel_y = entry_rel_y(
                         forced_rel,
@@ -3170,6 +3208,12 @@ impl<'a> LayoutContext<'a> {
             }
         };
 
+        // 首字下沉盒总要被其后的内容越过（Blink `ClearanceOffsetIncludingInitialLetter`）：
+        // 这里让段落自身的高度包含本盒内放下的首字下沉盒。
+        let content_height = match self.exclusions.initial_letter_bottom(outer_floats) {
+            Some(bottom) if !leading => content_height.max(bottom - temp_origin_y),
+            _ => content_height,
+        };
         // 建立 BFC 的盒子在自动高度中包含本格式化上下文内全部浮动的外边距盒。
         let content_height = if is_bfc_root || self.establishes_independent_fc(container_id) {
             content_height.max(
@@ -3210,6 +3254,7 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 排版一个流内条目，返回结果与其边框盒（匿名块为行盒）实际的顶边。
+    /// `lead`：交给匿名块首行的（列表标记宽度，首字下沉的块向下移）。
     fn layout_flow_entry(
         &mut self,
         container_id: NodeId,
@@ -3217,7 +3262,7 @@ impl<'a> LayoutContext<'a> {
         x: f64,
         y: f64,
         width: f64,
-        marker: Option<f64>,
+        (marker, letter): (Option<f64>, Option<f64>),
     ) -> (BlockResult, f64) {
         match entry {
             FlowEntry::Block(child) => {
@@ -3226,6 +3271,7 @@ impl<'a> LayoutContext<'a> {
                 (r, top)
             }
             FlowEntry::Anonymous(nodes) => {
+                self.lines.initial_letter = letter;
                 let r = self.layout_anonymous_block_with_marker(
                     container_id,
                     nodes,
@@ -3234,6 +3280,8 @@ impl<'a> LayoutContext<'a> {
                     width,
                     marker,
                 );
+                // 行内内容为空时规划没有取走：作废，不留给后面的条目。
+                self.lines.initial_letter = None;
                 (r, y)
             }
         }
@@ -6047,65 +6095,39 @@ impl<'a> LayoutContext<'a> {
         max_width: f64,
         marker_width: Option<f64>,
     ) -> InlineResult {
+        // 块流里放下的首字下沉（initial_letter.rs）只交给紧随其后的这一个行内格式化上下文。
+        let letter = self.lines.initial_letter.take();
+        let first_line = self.first_line_for(container_id, children);
+        self.layout_inline_lines(
+            container_id,
+            children,
+            (origin_x, origin_y, max_width),
+            marker_width,
+            first_line,
+            letter,
+        )
+    }
+
+    /// 行内格式化上下文本体。`first_line` 为首个格式化行换用的首行样式（`::first-line`），
+    /// `letter` 为块流里已放下的首字下沉使首行下移的量。
+    fn layout_inline_lines(
+        &mut self,
+        container_id: NodeId,
+        children: &[NodeId],
+        (origin_x, origin_y, max_width): (f64, f64, f64),
+        marker_width: Option<f64>,
+        first_line: Option<inline_lines::FirstLine>,
+        letter: Option<f64>,
+    ) -> InlineResult {
         // 只属于这一层行内内容；须在原子行内盒等嵌套排版之前取走。
         let anonymous_after_sibling = std::mem::take(&mut self.anonymous_after_sibling);
-        let container_style = self.style(container_id).clone();
-        let mut items: Vec<InlineItem> = Vec::new();
-        let mut logical_buf = String::new();
-        let mut prev_was_space = true; // CSS Text 3：块首空白折叠。
-
-        if let Some(mw) = marker_width {
-            let buf_start = logical_buf.len();
-            logical_buf.push('\u{FFFC}');
-            items.push(InlineItem {
-                edges: Vec::new(),
-                owner_elem: container_id,
-                shaped_text: "\u{FFFC}".to_owned(),
-                buf_start,
-                buf_end: logical_buf.len(),
-                payload: InlinePayload::ListMarker { width: mw },
-            });
-        }
-
-        let saved_log = self.collapse_log.replace(Vec::new());
-        let children_with_oof = self.with_adjacent_oof(children);
-        let saved_anchors = self.inline_float_anchors.replace(Vec::new());
-        self.collect_inline_children(
-            container_id,
-            &children_with_oof,
-            false,
-            &mut items,
-            &mut logical_buf,
-            &mut prev_was_space,
-        );
-        let mut float_anchors =
-            std::mem::replace(&mut self.inline_float_anchors, saved_anchors).unwrap_or_default();
-        let mut collapsed =
-            std::mem::replace(&mut self.collapse_log, saved_log).unwrap_or_default();
-
-        // 块尾空白折叠。
-        while items.last().is_some_and(InlineItem::is_space) {
-            if let Some(popped) = items.pop() {
-                logical_buf.truncate(popped.buf_start);
-                if let InlinePayload::Text {
-                    text_node_id,
-                    cluster_idx,
-                    ..
-                } = popped.payload
-                {
-                    collapsed.push(CollapsedMark::Space {
-                        text_node: text_node_id,
-                        cluster_idx,
-                        owner: popped.owner_elem,
-                        after_item: items.len().checked_sub(1),
-                    });
-                }
-            }
-        }
-        // 块尾空白折叠后，锚点不能越过最后一个行内项。
-        for anchor in &mut float_anchors {
-            anchor.1 = anchor.1.min(items.len());
-        }
+        let mut container_style = self.style(container_id).clone();
+        let inline_lines::Collected {
+            mut items,
+            buf: logical_buf,
+            mut collapsed,
+            anchors: mut float_anchors,
+        } = self.collect_line_items(container_id, children, marker_width);
         if items.is_empty() {
             // 没有行盒：段内浮动都是前导浮动，放在本段的起点（Blink `PositionLeadingFloats`）。
             for &(f, _) in &float_anchors {
@@ -6149,21 +6171,74 @@ impl<'a> LayoutContext<'a> {
             };
         }
 
+        // 首字下沉（Blink `InlineLayoutAlgorithm::PositionLeadingFloats` 对 initial letter box
+        // 的处理）：行首的 ::first-letter 下沉盒先于各行放置，登记排除区（floats.rs），首行
+        // 按它的块向调整下移；首行起始处已由下沉盒占据，容器的 text-indent 不再计入
+        // （缩进含在下沉盒的位置里）。
+        let mut letter = letter;
+        if letter.is_none() {
+            let lead = items
+                .iter()
+                .take_while(|it| matches!(it.payload, InlinePayload::ListMarker { .. }))
+                .count();
+            if let Some(&(f, at)) = float_anchors.first() {
+                if at <= lead
+                    && self.style(f).initial_letter().is_some()
+                    && self.place_initial_letter(f, container_id, origin_x, max_width, origin_y)
+                {
+                    float_anchors.remove(0);
+                    letter = self.lines.initial_letter.take();
+                }
+            }
+        }
+        let mut first_line = first_line;
+        let letter_overlay = letter.map(|_| {
+            container_style.text_indent = crate::style::LengthPercentage::Px(0.);
+            if let Some(c) = first_line
+                .as_mut()
+                .and_then(|line| line.overlay.get_mut(&container_id))
+            {
+                c.text_indent = crate::style::LengthPercentage::Px(0.);
+            }
+            let mut overlay = self.lines.overlay.clone();
+            overlay.insert(container_id, container_style.clone());
+            std::mem::replace(&mut self.lines.overlay, overlay)
+        });
+        let lines_y = origin_y + letter.unwrap_or(0.);
+
         self.measure_atomics(&items, max_width);
-        // 与 BFC 内的浮动相交时逐行求可用区间（Blink `LineLayoutOpportunity`），否则整段同宽。
-        let (lines, slots) = if max_width.is_finite()
+        // 段内带浮动时首行样式不另行断行（段内浮动要随行重放，见 floats.rs）。
+        let mut first_line = first_line.filter(|_| float_anchors.is_empty());
+        // 首行样式：首行用首行样式重新收集、整形并断行，其余各行从首行断点续断
+        // （inline_lines.rs）；逐行可用区间同样取本 BFC 的排除区。
+        let planned = first_line.take().and_then(|line| {
+            self.plan_first_line(
+                container_id,
+                children,
+                marker_width,
+                (&items, &logical_buf, &collapsed),
+                (origin_x, lines_y, max_width),
+                line,
+            )
+        });
+        let (lines, slots) = if let Some(plan) = planned {
+            items = plan.collected.items;
+            collapsed = plan.collected.collapsed;
+            first_line = Some(plan.first_line);
+            (plan.lines, plan.slots)
+        } else if max_width.is_finite()
             && (!float_anchors.is_empty()
                 || self
                     .exclusions
                     .max_bottom()
-                    .is_some_and(|bottom| bottom > origin_y))
+                    .is_some_and(|bottom| bottom > lines_y))
         {
             self.break_lines_around_floats(
                 container_id,
                 &mut items,
                 &logical_buf,
                 origin_x,
-                origin_y,
+                lines_y,
                 max_width,
                 &mut collapsed,
                 marker_width,
@@ -6189,10 +6264,11 @@ impl<'a> LayoutContext<'a> {
             &container_style,
             &lines,
             &items,
-            origin_y,
+            lines_y,
             marker_width,
             anonymous_after_sibling,
             &slots,
+            first_line.as_ref(),
         );
         self.horizontal_annotation_end = annot_end;
 
@@ -6222,18 +6298,24 @@ impl<'a> LayoutContext<'a> {
                 line_edges.push((origin_x, origin_x));
                 continue;
             }
+            // 首行：换用首行样式放置，先画首行盒背景，装饰线加入首行盒一层（inline_lines.rs）。
+            let line_style = first_line.clone().filter(|_| line_idx == 0);
+            let first_style = line_style
+                .as_ref()
+                .and_then(|f| f.overlay.get(&container_id).cloned());
+            let base_style = first_style.as_ref().unwrap_or(&container_style);
             // `unicode-bidi: plaintext`：每段按首个强字符决定本行的基础方向，
             // text-align 的 start / end 与缩进随之翻转（Blink `LineInfo::BaseDirection`）。
             let line_style_owned;
             let container_style =
-                match self.plaintext_line_direction(&items, line.range.start, &container_style) {
-                    Some(dir) if dir != container_style.direction => {
-                        let mut flipped = container_style.clone();
+                match self.plaintext_line_direction(&items, line.range.start, base_style) {
+                    Some(dir) if dir != base_style.direction => {
+                        let mut flipped = base_style.clone();
                         flipped.direction = dir;
                         line_style_owned = flipped;
                         &line_style_owned
                     }
-                    _ => &container_style,
+                    _ => base_style,
                 };
             let indent = line_indent(container_style, max_width, line_idx == 0);
             // 浮动逐行排除区：本行在自己的可用区间内对齐与两端对齐。
@@ -6250,6 +6332,21 @@ impl<'a> LayoutContext<'a> {
             };
             let max_width = (max_width - indent).max(0.);
             let mut inline_elem_bounds = BTreeMap::new();
+            let saved_overlay = line_style
+                .as_ref()
+                .map(|f| std::mem::replace(&mut self.lines.overlay, f.overlay.clone()));
+            if let Some(f) = &line_style {
+                self.lines.paint = Some((container_id, f.pseudo.clone()));
+                if let Some(first) = line_items.first() {
+                    self.paint_first_line_box(
+                        f,
+                        first.paint_owner(),
+                        content_left,
+                        content_right - content_left,
+                        geoms[line_idx].baseline,
+                    );
+                }
+            }
             let line_paint_start = self.display_items.len();
             let mut line_frags = client_rects::LineFragments::default();
             let has_ruby = line_items
@@ -6285,6 +6382,10 @@ impl<'a> LayoutContext<'a> {
                     &mut line_frags,
                 )
             };
+            if let Some(saved) = saved_overlay {
+                self.lines.overlay = saved;
+                self.lines.paint = None;
+            }
             if line_idx == 0 && marker_width.is_some() {
                 let delta = if container_style.direction == Direction::Rtl {
                     edges.1 - content_right
@@ -6396,6 +6497,15 @@ impl<'a> LayoutContext<'a> {
         }
         self.emit_collapsed_marks(&items, &collapsed, &lines, container_style.direction);
         self.place_inline_oof_marks(&items, &collapsed, &lines, &geoms, &container_style);
+        if let Some(saved) = letter_overlay {
+            self.lines.overlay = saved;
+        }
+        // 首字下沉盒总要被其后的内容越过（Blink `InitialLetterClearanceOffset`）：
+        // 段落自身的高度包含它。
+        let y = match letter.and_then(|_| self.exclusions.initial_letter_bottom(0)) {
+            Some(bottom) => y.max(bottom),
+            None => y,
+        };
 
         InlineResult {
             height: y - origin_y,
@@ -6406,10 +6516,11 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// 逐行求行盒高度与基线（CSS 2.1 §10.8）。`slots` 非空时各行先按浮动排除区下移。
+    /// `first_line` 为首行样式时首行按首行样式求行高（支柱也取首行样式）。
     /// 返回各行几何、末行之后的块向位置与留给后继兄弟的注解空白。
     #[allow(clippy::too_many_arguments)]
     fn line_geoms(
-        &self,
+        &mut self,
         container: NodeId,
         container_style: &ComputedStyle,
         lines: &[LineInfo],
@@ -6418,6 +6529,7 @@ impl<'a> LayoutContext<'a> {
         marker_width: Option<f64>,
         anonymous_after_sibling: bool,
         slots: &[floats::LineSlot],
+        first_line: Option<&inline_lines::FirstLine>,
     ) -> (Vec<LineGeom>, f64, f64) {
         let mut geoms: Vec<LineGeom> = Vec::with_capacity(lines.len());
         let (annotations, annot_end) = self.line_annotations(
@@ -6437,8 +6549,19 @@ impl<'a> LayoutContext<'a> {
             let merged = rejoin_cluster_fragments(&items[line.range.start..trim_end]);
             let line_items = merged.as_ref();
             // 注音行同样需要合并祖先行内盒。基文可以继承与段落不同的字号。
-            let mut ext =
-                self.line_extent(line_items, container, container_style, line.hyphen_owner);
+            let mut ext = match first_line.filter(|_| idx == 0) {
+                Some(line_style) => {
+                    let strut = line_style
+                        .overlay
+                        .get(&container)
+                        .cloned()
+                        .unwrap_or_else(|| container_style.clone());
+                    self.with_overlay(line_style.overlay.clone(), |ctx| {
+                        ctx.line_extent(line_items, container, &strut, line.hyphen_owner)
+                    })
+                }
+                None => self.line_extent(line_items, container, container_style, line.hyphen_owner),
+            };
             // 行内标记参与首行行盒。外置标记仅在自身基线更低时向下推开内容，
             // 标记基线以下的部分不扩大列表项的首行行距。
             if idx == 0 && container_style.display == Display::ListItem {
@@ -11742,8 +11865,8 @@ impl<'a> LayoutContext<'a> {
             let mut decorations = decoration_paint::Lines::default();
             // 装饰由发起元素决定，后代声明 none 不会取消祖先的线；传播规则见 decoration_scope。
             // 由外到内绘制。分别保留每层的颜色、粗细和装饰盒，不能直接把样式并入最内层。
-            let boxes =
-                decoration_scope::decorating_boxes(self.dom, self.styles, owner, container_id);
+            // 首行上在容器（及其祖先）各层之后、行内后代之前插入首行盒一层（inline_lines.rs）。
+            let boxes = self.decoration_layers(owner, container_id);
             if !boxes.is_empty() {
                 // 避让墨迹取目标文字自己的 text-decoration-skip-ink（Blink 用 TargetStyle）。
                 // 只过滤参与求交的字形，完整文字绘制与 DOM 几何不变。
@@ -11772,9 +11895,8 @@ impl<'a> LayoutContext<'a> {
                 };
                 // 上划线与删除线相对文字片段的顶边，下划线相对装饰盒的顶边。
                 let target_top = baseline_y - self.resolve_font_metrics(target).ascent;
-                for decorating in boxes {
-                    let source = self.style(decorating.source);
-                    let frame = self.style(decorating.frame);
+                for &(source, frame_id) in &boxes {
+                    let frame = self.style(frame_id);
                     let metrics = self.resolve_font_metrics(frame);
                     let font = decoration_geometry::FontFrame::new(
                         self.fonts.primary_font(&frame.font_family),
@@ -11783,8 +11905,7 @@ impl<'a> LayoutContext<'a> {
                         metrics,
                     );
                     let box_top = snap_layout_unit(
-                        geom.baseline
-                            - self.inline_shift(decorating.frame, container_id, Some(geom)),
+                        geom.baseline - self.inline_shift(frame_id, container_id, Some(geom)),
                     ) - metrics.ascent;
                     let lines = decoration_geometry::compute_lines(
                         &decoration_geometry::LineInput {

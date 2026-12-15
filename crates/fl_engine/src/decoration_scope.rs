@@ -29,7 +29,7 @@ fn stops_propagation(style: &ComputedStyle) -> bool {
         || style.position.out_of_flow()
 }
 
-fn decorates(style: &ComputedStyle) -> bool {
+pub(crate) fn decorates(style: &ComputedStyle) -> bool {
     style.text_underline || style.text_overline || style.text_line_through
 }
 

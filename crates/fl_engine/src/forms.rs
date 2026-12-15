@@ -14,7 +14,7 @@
 //! 影子树一致），绘制则只看到影子内容。
 use super::{
     button, ComputedStyle, Direction, Display, DomTree, LengthOrAuto, LineHeight, NodeId, NodeKind,
-    OverflowWrap, WhiteSpace,
+    OverflowWrap, Pseudo, WhiteSpace,
 };
 use crate::dom::DomNode;
 use crate::fonts::{FontMetrics, FontRegistry};
@@ -773,7 +773,20 @@ pub(crate) fn inner_line_height(host: &ComputedStyle) -> LineHeight {
 }
 
 fn inner_style(host: &ComputedStyle, control: Control, placeholder: bool) -> ComputedStyle {
-    let mut s = ComputedStyle::inherit_from(host);
+    // 占位文字是影子树里的 `::placeholder` 元素（Blink `HTMLInputElement::UpdatePlaceholderText`），
+    // 以控件为继承来源独立级联（UA 规则与作者规则，见 pseudo_style.rs）；没有级联结果时按
+    // html.css 的 UA 规则取值。
+    let cascaded = placeholder
+        .then(|| {
+            host.generated
+                .iter()
+                .find(|(kind, _, s)| *kind == Pseudo::Placeholder && s.display != Display::None)
+        })
+        .flatten();
+    let mut s = match cascaded {
+        Some((_, _, style)) => style.clone(),
+        None => ComputedStyle::inherit_from(host),
+    };
     s.display = Display::Block;
     match control.kind {
         Kind::Text | Kind::Number | Kind::Password => {
@@ -797,8 +810,10 @@ fn inner_style(host: &ComputedStyle, control: Control, placeholder: bool) -> Com
         _ => {}
     }
     if placeholder {
-        // html.css `::-webkit-input-placeholder`：颜色 #757575，行高 initial。
-        s.color = [0x75, 0x75, 0x75, 255];
+        // html.css `::-webkit-input-placeholder`：颜色 #757575（已由级联给出时以级联为准），行高 initial。
+        if cascaded.is_none() {
+            s.color = [0x75, 0x75, 0x75, 255];
+        }
         s.line_height = LineHeight::Normal;
     }
     s

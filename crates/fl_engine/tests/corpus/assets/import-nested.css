@@ -1,0 +1,3 @@
+/* 嵌套导入：落在 base.inner 子层，排在 base 自身规则之前。 */
+.i1 { width: 999px; }
+.i5 { width: 50px; }

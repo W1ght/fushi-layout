@@ -43,6 +43,9 @@ pub(super) struct Exclusion {
     top: f64,
     bottom: f64,
     shape: Option<ShapeExclusion>,
+    /// 首字下沉盒（Blink `ExclusionArea::kInitialLetterBox`）：行盒同样让开它，但它不是浮动，
+    /// 不参与 `clear` 与规则 5（Blink 的 `ClearanceOffset` / `last_float_block_start_` 只看浮动）。
+    initial_letter: bool,
 }
 
 impl Exclusion {
@@ -134,14 +137,16 @@ impl ExclusionSpace {
         self.list
             .get(range)?
             .iter()
+            .filter(|a| !a.initial_letter)
             .filter(|a| side == FloatSide::Both || a.side == side)
             .map(|a| a.bottom)
             .reduce(f64::max)
     }
 
     /// 所有浮动外边距盒的最低底边（BFC 根的自动高度要包含它）。
+    /// 首字下沉盒同样计入（Blink `ClearanceOffsetIncludingInitialLetter`），逐行区间也要外推到它之下。
     pub(super) fn max_bottom(&self) -> Option<f64> {
-        self.clearance_offset(FloatSide::Both)
+        self.list.iter().map(|a| a.bottom).reduce(f64::max)
     }
 
     /// 登记一个没有形状的矩形排除区：`inline` 为行内向 [起, 止)，`block` 为块向 [起, 止)。
@@ -161,12 +166,42 @@ impl ExclusionSpace {
             top: block.0,
             bottom: block.1.max(block.0),
             shape: None,
+            initial_letter: false,
         });
+    }
+
+    /// 登记首字下沉盒的外边距盒（Blink `CreateExclusionSpaceForInitialLetterBox`）：
+    /// `inline` 为行内向 [起, 止)，`block` 为块向 [起, 止)。
+    pub(super) fn push_initial_letter(
+        &mut self,
+        node: NodeId,
+        side: FloatSide,
+        inline: (f64, f64),
+        block: (f64, f64),
+    ) {
+        self.push_box(node, side, inline, block);
+        if let Some(last) = self.list.last_mut() {
+            last.initial_letter = true;
+        }
+    }
+
+    /// 下标 `from` 起登记的首字下沉盒的最低底边（Blink `InitialLetterClearanceOffset`）。
+    pub(super) fn initial_letter_bottom(&self, from: usize) -> Option<f64> {
+        self.list
+            .get(from..)?
+            .iter()
+            .filter(|a| a.initial_letter)
+            .map(|a| a.bottom)
+            .reduce(f64::max)
     }
 
     /// CSS 2.1 §9.5.1 规则 5：浮动的顶边不能高于此前任何浮动的顶边。
     pub(super) fn last_float_top(&self) -> Option<f64> {
-        self.list.iter().map(|a| a.top).reduce(f64::max)
+        self.list
+            .iter()
+            .filter(|a| !a.initial_letter)
+            .map(|a| a.top)
+            .reduce(f64::max)
     }
 
     /// 前 `count` 个浮动中是否有底边低于 `y` 的。为真时，在 `y` 之下排好的内容若事后
@@ -249,7 +284,7 @@ impl ExclusionSpace {
     }
 
     /// 行盒的可用区间（考虑 shape-outside）。
-    fn line_band(&self, top: f64, bottom: f64, left: f64, right: f64) -> (f64, f64) {
+    pub(super) fn line_band(&self, top: f64, bottom: f64, left: f64, right: f64) -> (f64, f64) {
         let (mut l, mut r) = (left, right);
         for a in &self.list {
             let Some(edge) = a.line_edge(top, bottom) else {
@@ -447,6 +482,7 @@ impl LayoutContext<'_> {
                 top: opp.top,
                 bottom: opp.top + height,
                 shape,
+                initial_letter: false,
             });
             return;
         }
@@ -608,6 +644,7 @@ impl LayoutContext<'_> {
                 marker_width,
                 after_sibling,
                 &slots,
+                None,
             );
             let first_ends = self.first_segment_ends(container, items, text, &style, false);
             // 撤销上一轮放下的段内浮动，按本轮的行重新放置。
@@ -895,7 +932,24 @@ mod tests {
             top,
             bottom,
             shape: None,
+            initial_letter: false,
         }
+    }
+
+    #[test]
+    fn initial_letter_boxes_narrow_lines_but_are_not_cleared() {
+        let mut space = ExclusionSpace::default();
+        space.push_initial_letter(NodeId::default(), FloatSide::Left, (0., 40.), (0., 36.));
+        // 行盒与首字下沉盒重叠时让开，越过底边恢复全宽。
+        let slot = space.line_slot(0., 18., 0., 100., None);
+        assert_eq!((slot.offset, slot.width), (40., 60.));
+        let below = space.line_slot(36., 18., 0., 100., None);
+        assert_eq!((below.offset, below.width), (0., 100.));
+        // 它不是浮动：clear 与规则 5 不看它，段落按 InitialLetterClearanceOffset 包含它。
+        assert_eq!(space.clearance_offset(FloatSide::Both), None);
+        assert_eq!(space.last_float_top(), None);
+        assert_eq!(space.initial_letter_bottom(0), Some(36.));
+        assert_eq!(space.initial_letter_bottom(1), None);
     }
 
     #[test]

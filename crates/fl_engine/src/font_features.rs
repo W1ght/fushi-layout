@@ -1149,13 +1149,12 @@ pub(crate) fn apply(
 /// `@supports (prop: value)`：本模块的属性返回 `Some(是否合法)`，其他属性返回 `None`。
 pub(crate) fn supports(key: &str, value: &str) -> Option<bool> {
     let lower = value.trim().to_ascii_lowercase();
-    if matches!(
+    // 全局关键字只对本模块认领的属性成立；不认识的属性名交给调用方（返回 `None`）。
+    let global = matches!(
         lower.as_str(),
         "inherit" | "unset" | "revert" | "revert-layer" | "initial"
-    ) {
-        return Some(true);
-    }
-    Some(match key {
+    );
+    let ok = match key {
         "font-kerning" => parse_kerning(&lower).is_some(),
         "font-variant-ligatures" => parse_ligatures(&lower).is_some(),
         "font-variant-caps" => parse_caps(&lower).is_some(),
@@ -1169,7 +1168,8 @@ pub(crate) fn supports(key: &str, value: &str) -> Option<bool> {
         "text-rendering" => parse_text_rendering(&lower).is_some(),
         "font-synthesis-small-caps" => matches!(lower.as_str(), "auto" | "none"),
         _ => return None,
-    })
+    };
+    Some(global || ok)
 }
 
 fn parse_kerning(v: &str) -> Option<Kerning> {

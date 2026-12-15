@@ -1,0 +1,4 @@
+/* 由 import-layer-media.html 以 @import … layer(base) 引入。 */
+@import url("import-nested.css") layer(inner);
+.i1 { width: 10px; }
+.i4 { width: 999px; }

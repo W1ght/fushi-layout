@@ -9,7 +9,7 @@ use super::{
     ceil_layout_unit, floor_layout_unit, pick_font_for_cluster, shape_run, ComputedStyle,
     Direction, Display, DisplayItem, LayoutContext, LineHeight, ListStylePosition, ListStyleType,
     LoadedFont, NodeId, PaintRuns, PositionedGlyph, Rect, Scene, ShapeOptions, VExtent,
-    WritingMode,
+    WritingMode, IDENTITY,
 };
 use crate::text::ShapedRun;
 
@@ -54,6 +54,19 @@ impl LayoutContext<'_> {
     fn marker_shape(&self, id: NodeId, style: &ComputedStyle, text: &str) -> Option<MarkerRuns> {
         let lang = self.dom.effective_lang(id);
         let rtl = style.direction == Direction::Rtl;
+        // ::marker 可用 text-transform（UA marker.css 设为 none，作者规则可覆盖）。
+        let transformed;
+        let text = if style.text_transform == crate::style::TextTransform::None {
+            text
+        } else {
+            transformed = crate::case_map::transform_text_node(
+                &crate::text::segment_graphemes(text),
+                style.text_transform,
+                lang.as_deref(),
+            )
+            .concat();
+            transformed.as_str()
+        };
         let mut runs: Vec<ShapedRun> = self
             .marker_segments(style, text)
             .into_iter()
@@ -90,6 +103,18 @@ impl LayoutContext<'_> {
             runs,
             total_advance,
         })
+    }
+
+    /// 各段字形的局部变换：合成斜体（::marker 的 font-style）与正文相同，按所选字体决定。
+    fn marker_linears(
+        &self,
+        style: &ComputedStyle,
+        runs: &MarkerRuns,
+    ) -> Vec<crate::frame::Linear> {
+        runs.runs
+            .iter()
+            .map(|run| self.glyph_transform(style, &run.font_family, IDENTITY))
+            .collect()
     }
 
     /// 标记文字（`::marker` 的 content 字符串或计数器表示 + 后缀）。
@@ -263,7 +288,8 @@ impl LayoutContext<'_> {
         if !implicit && (text.is_some() || style.marker_counter.is_some()) {
             if let Some(runs) = self.marker_run(id, style) {
                 let x = start(ceil_layout_unit(runs.total_advance));
-                paint_runs(id, marker, runs, x, baseline, scene);
+                let linears = self.marker_linears(marker, &runs);
+                paint_runs(id, marker, runs, x, baseline, linears, scene);
             }
             return;
         }
@@ -298,7 +324,8 @@ impl LayoutContext<'_> {
                         let gap = size + floor_layout_unit(marker.font_size * 0.4);
                         let x = start(ceil_layout_unit(runs.total_advance))
                             + if rtl { -gap } else { gap };
-                        paint_runs(id, marker, runs, x, baseline, scene);
+                        let linears = self.marker_linears(marker, &runs);
+                        paint_runs(id, marker, runs, x, baseline, linears, scene);
                     }
                 }
             }
@@ -346,6 +373,8 @@ fn paint_runs(
     shaped: MarkerRuns,
     mut x: f64,
     baseline: f64,
+    // 各段的字形变换（见 `marker_linears`）。
+    linears: Vec<crate::frame::Linear>,
     scene: &mut Scene,
 ) {
     // 与正文一致，先把行基线对齐到 CSS 像素，再应用字形偏移及视口 DPR。
@@ -353,7 +382,7 @@ fn paint_runs(
     let baseline = (baseline + 0.5).floor();
     let mut runs = PaintRuns::default();
     let mut any = false;
-    for run in shaped.runs {
+    for (run, linear) in shaped.runs.into_iter().zip(linears) {
         if run.glyphs.is_empty() {
             continue;
         }
@@ -372,8 +401,9 @@ fn paint_runs(
                 glyph
             })
             .collect();
-        runs.push((
+        runs.push_linear(
             id,
+            linear,
             DisplayItem::GlyphRun {
                 font_family: run.font_family,
                 font_size: style.font_size,
@@ -385,7 +415,7 @@ fn paint_runs(
                 source: crate::style::paint_color::PaintColor::from_color(style.current_color())
                     .source,
             },
-        ));
+        );
         any = true;
     }
     if !any {

@@ -122,7 +122,16 @@ impl DomTree {
     /// 按文档顺序收集样式来源（`<link rel="stylesheet">` 与 `<style>` 交错时保持原顺序，
     /// 这是 CSS 层叠「出现顺序」的依据）。
     pub fn stylesheet_sources(&self) -> Vec<StyleSource> {
-        let mut out: Vec<StyleSource> = Vec::new();
+        self.stylesheet_owners()
+            .into_iter()
+            .map(|(_, source)| source)
+            .collect()
+    }
+
+    /// 同 [`Self::stylesheet_sources`]，并给出所属元素（`<link>` / `<style>`）：读 `media`
+    /// 属性、求无前导 `@scope` 的作用域根用。
+    pub fn stylesheet_owners(&self) -> Vec<(NodeId, StyleSource)> {
+        let mut out: Vec<(NodeId, StyleSource)> = Vec::new();
         self.walk_elements(self.document, &mut |id| {
             let NodeKind::Element { tag, attrs } = &self.nodes[id].kind else {
                 return;
@@ -134,7 +143,7 @@ impl DomTree {
                 })
             {
                 if let Some(href) = attrs.get("href") {
-                    out.push(StyleSource::Link(href.clone()));
+                    out.push((id, StyleSource::Link(href.clone())));
                 }
             } else if tag == "style" {
                 let mut text = String::new();
@@ -143,7 +152,7 @@ impl DomTree {
                         text.push_str(t);
                     }
                 }
-                out.push(StyleSource::Inline(text));
+                out.push((id, StyleSource::Inline(text)));
             }
         });
         out

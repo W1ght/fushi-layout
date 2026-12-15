@@ -22,8 +22,8 @@ pub struct Keyframe {
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyframesRule {
     pub name: String,
-    /// 外层 `@media` 条件（小写，全部成立才生效）。
-    pub media: Vec<String>,
+    /// 外层条件编号（样式引擎的条件表，全部成立才生效）。
+    pub conds: Vec<usize>,
     /// 按偏移排序（稳定排序，保持同偏移的书写顺序）。
     pub frames: Vec<Keyframe>,
 }
@@ -80,7 +80,7 @@ pub fn parse_name(raw: &str) -> Option<String> {
 }
 
 /// 解析 `@keyframes` 块体。
-pub fn parse_body(name: String, media: Vec<String>, body: &str) -> KeyframesRule {
+pub fn parse_body(name: String, conds: Vec<usize>, body: &str) -> KeyframesRule {
     let mut frames: Vec<Keyframe> = Vec::new();
     let mut rest = body;
     while let Some(open) = rest.find('{') {
@@ -135,7 +135,7 @@ pub fn parse_body(name: String, media: Vec<String>, body: &str) -> KeyframesRule
     frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
     KeyframesRule {
         name,
-        media,
+        conds,
         frames,
     }
 }

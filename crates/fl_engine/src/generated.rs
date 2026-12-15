@@ -13,31 +13,39 @@ pub(super) enum Pseudo {
     /// `kPseudoIdFileSelectorButton`，影子元素的 pseudo id 为 `-webkit-file-upload-button`，
     /// 两个名字匹配同一个元素）。不生成内容，样式由 forms 影子展开使用。
     FileSelectorButton,
+    /// `::first-line`：块容器首个格式化行的样式（见 pseudo_style.rs）。
+    FirstLine,
+    /// `::first-letter`：块容器首个排版字母（见 first_letter.rs）。
+    FirstLetter,
+    /// `::placeholder` / `::-webkit-input-placeholder`：空表单文本控件的占位文字。
+    Placeholder,
+    /// `::selection`：静态渲染没有选区。规则合法、参与级联，但从不生成样式或绘制。
+    Selection,
+    /// 不是选择器能写出的伪元素，对应 Blink `kPseudoIdFirstLineInherited`：
+    /// 祖先有 `::first-line` 时，元素在首行上以首行样式为继承来源重新级联的结果。
+    FirstLineInherited,
 }
 
 impl Pseudo {
-    pub(super) fn split(selector: &str) -> (&str, Option<Self>) {
-        for (suffix, pseudo) in [
-            ("::marker", Self::Marker),
-            ("::before", Self::Before),
-            ("::after", Self::After),
-            (":before", Self::Before),
-            (":after", Self::After),
-            ("::file-selector-button", Self::FileSelectorButton),
-            ("::-webkit-file-upload-button", Self::FileSelectorButton),
-        ] {
-            let Some(at) = selector.len().checked_sub(suffix.len()) else {
-                continue;
-            };
-            if selector
-                .get(at..)
-                .is_some_and(|s| s.eq_ignore_ascii_case(suffix))
-            {
-                let base = &selector[..at];
-                return (if base.is_empty() { "*" } else { base }, Some(pseudo));
-            }
+    /// 共用解析器的伪元素映射到本引擎会生成样式的伪元素；其余返回 `None`。
+    pub(super) fn from_element(pe: &fl_selectors::PseudoElement) -> Option<Self> {
+        use fl_selectors::PseudoElement as E;
+        match pe {
+            E::Before => Some(Self::Before),
+            E::After => Some(Self::After),
+            E::Marker => Some(Self::Marker),
+            E::FirstLine => Some(Self::FirstLine),
+            E::FirstLetter => Some(Self::FirstLetter),
+            E::Placeholder => Some(Self::Placeholder),
+            E::Selection => Some(Self::Selection),
+            E::FileSelectorButton => Some(Self::FileSelectorButton),
+            _ => None,
         }
-        (selector, None)
+    }
+
+    /// 是否在排版树里生成独立的盒（`expand` 插入元素节点）。
+    fn generates_box(self) -> bool {
+        matches!(self, Self::Before | Self::After)
     }
 }
 
@@ -58,6 +66,11 @@ pub(super) enum Piece<'a> {
 }
 
 impl Text {
+    /// 拼接后的完整文字。
+    pub(super) fn value(&self) -> &str {
+        &self.value
+    }
+
     fn fragments(&self) -> Vec<&str> {
         let mut cuts: Vec<usize> = self.boundaries.clone();
         cuts.extend(self.images.iter().map(|(at, _)| *at));
@@ -419,17 +432,23 @@ fn parse_text(
 }
 
 pub(crate) fn is_generated(dom: &DomTree, id: NodeId) -> bool {
-    matches!(dom.tag_name(id), Some("::before" | "::after" | "::marker"))
+    matches!(
+        dom.tag_name(id),
+        Some("::before" | "::after" | "::marker" | "::first-letter" | "::placeholder")
+    )
 }
 
 type Styles = BTreeMap<NodeId, ComputedStyle>;
 
+/// 排版树：生成内容与首字母拆分后的 DOM、样式，以及需要并回源文本节点的拆分记录。
+pub(crate) type Expanded = (DomTree, Styles, Vec<super::first_letter::Split>);
+
 /// 只在命中生成内容时分配副本，避免改变源 DOM、:empty 和子节点索引。
-pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)> {
+pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<Expanded> {
     let pseudos = styles.values().any(|s| {
         s.generated
             .iter()
-            .any(|(kind, _, _)| matches!(kind, Pseudo::Before | Pseudo::After))
+            .any(|(kind, _, _)| kind.generates_box() || matches!(kind, Pseudo::FirstLetter))
     });
     if !pseudos && !super::forms::needs_shadow(styles) {
         return None;
@@ -438,13 +457,9 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
     let mut computed = styles.clone();
     for (&id, style) in styles {
         for (pseudo, text, child_style) in &style.generated {
-            // ::marker 在排版时解析；::file-selector-button 由表单影子展开（forms::expand）使用。
-            let tag = match pseudo {
-                Pseudo::Before => "::before",
-                Pseudo::After => "::after",
-                Pseudo::Marker | Pseudo::FileSelectorButton => continue,
-            };
-            if child_style.display == Display::None {
+            // ::marker 在排版时解析；::file-selector-button 与 ::placeholder 由表单影子展开
+            // （forms::expand）使用；::first-letter 在下面拆分。
+            if !pseudo.generates_box() || child_style.display == Display::None {
                 continue;
             }
             let elem = tree.nodes.len();
@@ -453,7 +468,12 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
                 parent: Some(id),
                 children: Vec::new(),
                 kind: NodeKind::Element {
-                    tag: tag.into(),
+                    tag: if *pseudo == Pseudo::Before {
+                        "::before"
+                    } else {
+                        "::after"
+                    }
+                    .into(),
                     attrs: BTreeMap::new(),
                 },
             });
@@ -463,7 +483,20 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
             } else {
                 children.push(elem);
             }
-            computed.insert(elem, child_style.clone());
+            let mut elem_style = child_style.clone();
+            // 宿主在首行上的派生样式里同样算过这个伪元素：首行上的生成内容以它为准。
+            if let Some(variant) = style
+                .first_line_inherited()
+                .or_else(|| style.first_line_style())
+                .and_then(|v| v.generated.iter().find(|(k, _, _)| k == pseudo))
+            {
+                elem_style.generated.push((
+                    Pseudo::FirstLineInherited,
+                    Text::default(),
+                    variant.2.clone(),
+                ));
+            }
+            computed.insert(elem, elem_style);
             for piece in text.pieces() {
                 let child = tree.nodes.len();
                 tree.nodes[elem].children.push(child);
@@ -491,7 +524,16 @@ pub(crate) fn expand(dom: &DomTree, styles: &Styles) -> Option<(DomTree, Styles)
     }
     // 表单控件的 UA 影子内容（内部编辑区、隐藏的真实子节点）。
     super::forms::expand(&mut tree, &mut computed, styles);
-    Some((tree, computed))
+    // ::first-letter 必须在 ::before / ::after 插入之后定位：生成内容的首字母同样参与。
+    let mut splits = Vec::new();
+    for (&id, style) in styles {
+        if let Some(letter) = style.first_letter_style() {
+            if let Some(split) = super::first_letter::split(&mut tree, &mut computed, id, letter) {
+                splits.push(split);
+            }
+        }
+    }
+    Some((tree, computed, splits))
 }
 
 impl ComputedStyle {

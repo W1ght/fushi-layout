@@ -153,7 +153,7 @@ pub(super) struct Output {
 /// 计算一个元素的动画 / 过渡声明。
 pub(super) fn compute(
     rules: &[KeyframesRule],
-    media_ok: &dyn Fn(&[String]) -> bool,
+    media_ok: &dyn Fn(&[usize]) -> bool,
     tree: &TreeState,
     el: &Element<'_>,
 ) -> Output {
@@ -185,7 +185,7 @@ pub(super) fn compute(
         let Some(rule) = rules
             .iter()
             .rev()
-            .find(|r| r.name == spec.name && media_ok(&r.media))
+            .find(|r| r.name == spec.name && media_ok(&r.conds))
         else {
             continue;
         };

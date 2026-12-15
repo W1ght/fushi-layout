@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>表单状态伪类：fieldset 禁用继承、:checked、:default、:indeterminate、:placeholder-shown、:required、:read-write、:out-of-range、:open</title>
+<style>
+body { margin: 0; }
+input, select, textarea, button, details { display: block; margin: 0 0 2px; padding: 0; border: 0; height: 8px; width: 10px; background: #888; appearance: none; font-size: 4px; }
+fieldset { margin: 0; padding: 0; border: 0; }
+legend { padding: 0; }
+:disabled { width: 30px; }
+:checked { height: 12px; }
+:default { background: #36c; }
+:indeterminate { width: 50px; }
+:placeholder-shown { width: 70px; }
+:required { border-left: 4px solid #c33; }
+textarea:read-write { height: 14px; }
+:out-of-range { width: 90px; }
+:in-range { width: 24px; }
+details:open { width: 110px; }
+option:checked { color: red; }
+</style>
+</head>
+<body>
+<fieldset disabled>
+<legend><input></legend>
+<input>
+</fieldset>
+<input type="checkbox" checked>
+<input type="radio" name="g">
+<input type="radio" name="g2" checked>
+<input placeholder="提示">
+<input placeholder="提示" value="有值">
+<input required>
+<textarea></textarea>
+<textarea readonly></textarea>
+<input type="number" min="1" max="5" value="9">
+<input type="number" min="1" max="5" value="3">
+<form><button></button><button></button></form>
+<details open><summary></summary></details>
+</body>
+</html>
