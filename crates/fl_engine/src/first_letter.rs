@@ -1,18 +1,16 @@
 //! CSS Pseudo 4 §2.3 `::first-letter`。
 //!
-//! 对齐 Blink `FirstLetterPseudoElement`（third_party/blink/renderer/core/dom/first_letter_pseudo_element.cc，
-//! 分支 refs/branch-heads/8127）：
-//! - `FirstLetterLength`：先跳过前导空白，再收前置标点（P* 全部类别；已见标点后允许 Zs 间隔），
-//!   取一个字素簇作为字母，最后收后随标点（P* 去掉 Ps / Pd；中间可夹非词分隔的 Zs）。
-//! - `FirstInFlowInlineDescendantForFirstLetter`：跳过浮动、绝对定位与列表标记，进入首个
-//!   流内块级子盒；遇到不能有首行的块（弹性、网格、表格、按钮、替换元素）或自身另有
-//!   `::first-letter` 的块即放弃（只采用最内层容器的规则）。
-//! - `FirstLetterTextLayoutObject`：从首个行内后代按先序遍历，遇到 `<br>`、原子行内盒即放弃；
-//!   只有标点的文本节点会把状态带到下一个文本节点，选中的是最先出现标点的那个文本节点。
-//! - `AttachFirstLetterTextLayoutObjects`：选中文本按全新状态重算长度，拆成首字母片段与剩余片段；
-//!   行内父盒里只含标点时整段都归首字母。
+//! 首字母的组成按规范（前置标点、一个字素簇、后随标点；标点类别与可夹的空格见下面各判定函数）；
+//! 规范没有规定的部分按 Chrome 158 的可观察行为（对照用例与实测）：
+//! - 找首字母的容器：跳过浮动、绝对定位与列表标记，进入首个流内块级子盒；遇到不能有首行的块
+//!   （弹性、网格、表格、按钮、替换元素）或自身另有 `::first-letter` 的块即放弃（只采用最内层
+//!   容器的规则）。
+//! - 找文本：从首个行内后代按先序遍历，遇到 `<br>`、原子行内盒即放弃；只有前置标点的文本节点
+//!   把进度带到下一个文本节点，首字母片段从最先出现标点的那个文本节点开始。
+//! - 拆分：选中文本按全新进度重算长度，拆成首字母片段与剩余片段；求不出字母而父盒是行内盒时
+//!   整段文本都归首字母。开头的可折叠空白随首字母片段拆出。
 //!
-//! 排版树里的拆分与 Blink 的 `LayoutTextFragment` 相同：剩余文字保留原文本节点编号，
+//! 排版树里的拆分方式：剩余文字保留原文本节点编号，
 //! 首字母放进新建的 `::first-letter` 元素。排版结束后把两段的字素簇矩形并回源文本节点，
 //! `fl-tree` 导出仍按原始文本逐簇对应。
 use super::{ComputedStyle, Display, DomTree, FloatSide, NodeId, NodeKind, WhiteSpace};
@@ -22,12 +20,15 @@ use icu_properties::{maps, GeneralCategory as Gc};
 use std::collections::BTreeMap;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Blink `LeadingPunctuationState`：跨文本节点累计的前置标点状态。
+/// 跨文本节点的首字母扫描进度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Leading {
-    NotStarted,
-    Started,
-    Finished,
+pub(crate) enum Scan {
+    /// 还没看到任何非空白字符。
+    Fresh,
+    /// 已收下前置标点，字母可能在后面的文本节点里。
+    Punctuation,
+    /// 已经越过前置标点（找到或确定找不到字母）。
+    Settled,
 }
 
 fn category(c: char) -> Gc {
@@ -94,66 +95,72 @@ fn is_space_or_newline(c: char) -> bool {
     }
 }
 
+/// 计算首字母时视为（可折叠）空白的字符：NBSP 一律算；保留换行时换行符不算，其余按
+/// [`is_space_or_newline`]。
 fn is_space_for_first_letter(c: char, preserve_breaks: bool) -> bool {
-    (if preserve_breaks {
-        !is_newline(c) && is_space_or_newline(c)
-    } else {
-        is_space_or_newline(c)
-    }) || c == '\u{A0}'
+    if c == '\u{A0}' {
+        return true;
+    }
+    if preserve_breaks && is_newline(c) {
+        return false;
+    }
+    is_space_or_newline(c)
 }
 
-/// Blink `FirstLetterLength`，返回 UTF-8 字节长度。
-pub(crate) fn first_letter_length(text: &str, preserve_breaks: bool, state: &mut Leading) -> usize {
-    let n = text.len();
-    if n == 0 {
+/// 在一个文本节点里求 `::first-letter` 的长度（UTF-8 字节），按 CSS Pseudo 4 §2.3：
+/// 前置标点（其间可夹空格）+ 一个字素簇 + 后随标点（其间可夹空格）。`scan` 在文本节点之间传递：
+/// 文本只含前置标点时整段计入并停在 [`Scan::Punctuation`]，由下一个文本节点接着找字母。
+/// 返回 0 表示这里没有首字母。开头会被折叠掉的空白算进返回长度（随首字母片段拆出），但不当作字母。
+pub(crate) fn first_letter_length(text: &str, preserve_breaks: bool, scan: &mut Scan) -> usize {
+    if text.is_empty() {
         return 0;
     }
-    let ch = |i: usize| text[i..].chars().next().unwrap_or(' ');
-    let cluster = |i: usize| text[i..].graphemes(true).next().map_or(1, str::len);
-    let mut len = 0;
-    // 模拟空白折叠：开头的空白不计入字母（但随首字母片段一起拆出）。
-    if *state == Leading::NotStarted {
-        while len < n && is_space_for_first_letter(ch(len), preserve_breaks) {
-            len += ch(len).len_utf8();
-        }
-        if len == n {
+    let char_at = |i: usize| text[i..].chars().next();
+    let unit_len = |i: usize| text[i..].graphemes(true).next().map_or(1, str::len);
+    let mut pos = 0;
+    if *scan == Scan::Fresh {
+        pos = text
+            .char_indices()
+            .find(|&(_, c)| !is_space_for_first_letter(c, preserve_breaks))
+            .map_or(text.len(), |(i, _)| i);
+        if pos == text.len() {
             return 0;
         }
     }
-    while len < n
-        && (is_preceding_punctuation(ch(len))
-            || (*state == Leading::Started && is_preceding_space(ch(len))))
-    {
-        len += cluster(len);
-        *state = Leading::Started;
-    }
-    if len == n && *state == Leading::Started {
-        // 文本以前置标点结束：后续文本节点继续寻找字母。
-        return len;
-    }
-    *state = Leading::Finished;
-    if len >= n {
-        return 0;
-    }
-    let c = ch(len);
-    if is_space_for_first_letter(c, preserve_breaks) || is_newline(c) {
-        return 0;
-    }
-    len += cluster(len);
-    // 同一文本节点内的后随标点与其间的空格；末尾悬空的空格不计入。
-    let mut uncommitted = len;
-    while uncommitted < n {
-        let c = ch(uncommitted);
-        if is_following_space(c) {
-            uncommitted += cluster(uncommitted);
-        } else if is_following_punctuation(c) {
-            uncommitted += cluster(uncommitted);
-            len = uncommitted;
-        } else {
+    // 前置标点；见过标点之后，标点之间的空格也一并计入。
+    while let Some(c) = char_at(pos) {
+        let in_punctuation = *scan == Scan::Punctuation;
+        if !(is_preceding_punctuation(c) || (in_punctuation && is_preceding_space(c))) {
             break;
         }
+        pos += unit_len(pos);
+        *scan = Scan::Punctuation;
     }
-    len
+    if pos == text.len() && *scan == Scan::Punctuation {
+        return pos;
+    }
+    *scan = Scan::Settled;
+    // 字母本身：标点之后紧跟空白或换行就没有首字母。
+    let Some(letter) = char_at(pos) else {
+        return 0;
+    };
+    if is_newline(letter) || is_space_for_first_letter(letter, preserve_breaks) {
+        return 0;
+    }
+    let mut end = pos + unit_len(pos);
+    // 后随标点：空格只有在其后还有标点时才计入。
+    let mut probe = end;
+    while let Some(c) = char_at(probe) {
+        let is_punct = is_following_punctuation(c);
+        if !is_punct && !is_following_space(c) {
+            break;
+        }
+        probe += unit_len(probe);
+        if is_punct {
+            end = probe;
+        }
+    }
+    end
 }
 
 /// Blink `ShouldPreserveBreaks`：`white-space-collapse` 为 preserve / preserve-breaks / break-spaces。
@@ -248,7 +255,7 @@ fn visit<T: Tree>(
     t: &T,
     parent: T::N,
     nodes: &[T::N],
-    state: &mut Leading,
+    state: &mut Scan,
     punctuation: &mut Option<(T::N, T::N)>,
 ) -> Step<T::N> {
     for &n in nodes {
@@ -258,17 +265,18 @@ fn visit<T: Tree>(
                 let preserve = t
                     .style(parent)
                     .is_some_and(|s| preserves_breaks(s.white_space));
-                if first_letter_length(text, preserve, state) > 0 {
-                    if *state == Leading::Started {
+                let found = first_letter_length(text, preserve, state) > 0;
+                match (*state, found) {
+                    // 只有前置标点：记下最先出现标点的文本节点，首字母片段从那里开始。
+                    (Scan::Punctuation, true) => {
                         punctuation.get_or_insert((n, parent));
-                    } else {
-                        return Step::Found(
-                            punctuation.map_or(n, |p| p.0),
-                            punctuation.map_or(parent, |p| p.1),
-                        );
                     }
-                } else if *state == Leading::Finished {
-                    return Step::Fail;
+                    (_, true) => {
+                        let (node, owner) = punctuation.unwrap_or((n, parent));
+                        return Step::Found(node, owner);
+                    }
+                    (Scan::Settled, false) => return Step::Fail,
+                    _ => {}
                 }
             }
             Item::Elem { style, tag, .. } => {
@@ -342,7 +350,7 @@ pub(crate) fn locate<T: Tree>(t: &T, block: T::N) -> Option<(T::N, T::N)> {
         }
         parent = next?;
     };
-    let mut state = Leading::NotStarted;
+    let mut state = Scan::Fresh;
     let mut punctuation = None;
     match visit(t, stay, &start, &mut state, &mut punctuation) {
         Step::Found(text, parent) => Some((text, parent)),
@@ -508,9 +516,9 @@ pub(crate) fn split(
     let full = full.clone();
     let parent_style = styles.get(&parent)?;
     let preserve = preserves_breaks(parent_style.white_space);
-    let mut state = Leading::NotStarted;
+    let mut state = Scan::Fresh;
     let mut len = first_letter_length(&full, preserve, &mut state);
-    // Blink：行内父盒里只含标点的文本整段归首字母。
+    // 选中的文本重新求不出字母（只有标点）而父盒是行内盒时，Chrome 把整段文本当作首字母。
     if len == 0 && parent != block && parent_style.display == Display::Inline {
         len = full.len();
     }
@@ -584,7 +592,7 @@ mod tests {
     use super::*;
 
     fn len(text: &str) -> usize {
-        first_letter_length(text, false, &mut Leading::NotStarted)
+        first_letter_length(text, false, &mut Scan::Fresh)
     }
 
     #[test]
@@ -611,22 +619,16 @@ mod tests {
 
     #[test]
     fn punctuation_only_text_carries_state() {
-        let mut state = Leading::NotStarted;
+        let mut state = Scan::Fresh;
         assert_eq!(first_letter_length("\u{300C}", false, &mut state), 3);
-        assert_eq!(state, Leading::Started);
+        assert_eq!(state, Scan::Punctuation);
         assert_eq!(first_letter_length("字", false, &mut state), 3);
-        assert_eq!(state, Leading::Finished);
+        assert_eq!(state, Scan::Settled);
     }
 
     #[test]
     fn preserved_newline_blocks_the_letter() {
-        assert_eq!(
-            first_letter_length("\nA", true, &mut Leading::NotStarted),
-            0
-        );
-        assert_eq!(
-            first_letter_length("\nA", false, &mut Leading::NotStarted),
-            2
-        );
+        assert_eq!(first_letter_length("\nA", true, &mut Scan::Fresh), 0);
+        assert_eq!(first_letter_length("\nA", false, &mut Scan::Fresh), 2);
     }
 }

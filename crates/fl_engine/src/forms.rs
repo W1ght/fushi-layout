@@ -1,4 +1,5 @@
-//! HTML 表单控件（HTML §15.5.x 的呈现规则），按 Chromium 158 Linux 的实现对齐：
+//! HTML 表单控件（HTML §15.5.x 的呈现规则），行为与 Chromium 158 Linux 一致。下列上游文件只用来确认
+//! 行为与可观察的默认值（其中 Blink 的 LGPL 文件不取代码、表或注释，取值以 Chrome 实测为准）：
 //! - UA 默认值：`third_party/blink/renderer/core/html/resources/html.css` 与 `linux.css`
 //!   （`AppearanceBase` 未启用，取 `@supports not blink-feature(AppearanceBase)` 分支）。
 //! - 主题调整：`core/layout/layout_theme.cc`（`AdjustStyle`、`IsControlStyled`）与
@@ -929,46 +930,51 @@ pub(crate) fn centers_content(style: &ComputedStyle) -> bool {
     style.control.is_some_and(|c| c.kind.centers_content())
 }
 
-/// 平均字宽与最大字宽（`layout_text_control::GetAvgCharWidth`、`HasValidAvgCharWidth` 与
-/// `SimpleFontData::PlatformInit`）。平均字宽取 OS/2 `xAvgCharWidth`；字体把它对齐到全角字
-/// （超过 `0` 字宽的 1.7 倍）或族名在 Blink 的黑名单里时，改用 `0` 的前进宽度且不加最大字宽。
+/// Chrome 在文本框宽度上不采用 OS/2 平均字宽的字体族名（多为 macOS 自带字体，其 `xAvgCharWidth`
+/// 不能代表拉丁字宽）。按字节序排列，便于二分查找；族名须与 `font-family` 首项完全相同。
+/// 这是可观察的 Chrome 行为：在装有这些字体的 macOS 上，`<input>` 的默认宽度按 `0` 的字宽而不是
+/// 平均字宽计算。
+const AVG_WIDTH_UNTRUSTED_FAMILIES: [&str; 34] = [
+    "#GungSeo",
+    "#HeadLineA",
+    "#PCMyungjo",
+    "#PilGi",
+    "American Typewriter",
+    "Apple Braille",
+    "Apple LiGothic",
+    "Apple LiSung",
+    "Apple Symbols",
+    "AppleGothic",
+    "AppleMyungjo",
+    "Arial Hebrew",
+    "Chalkboard",
+    "Cochin",
+    "Corsiva Hebrew",
+    "Courier",
+    "Euphemia UCAS",
+    "Geneva",
+    "Gill Sans",
+    "Hei",
+    "Helvetica",
+    "Hoefler Text",
+    "InaiMathi",
+    "Kai",
+    "Lucida Grande",
+    "Marker Felt",
+    "Monaco",
+    "Mshtakan",
+    "New Peninim MT",
+    "Osaka",
+    "Raanana",
+    "STHeiti",
+    "Symbol",
+    "Times",
+];
+
+/// 平均字宽与最大字宽，用来求文本框的固有宽度。平均字宽取 OS/2 `xAvgCharWidth`；以下情形 Chrome
+/// 不信任它，改用 `0` 的前进宽度且不再加最大字宽：没有该值、该值超过 `0` 字宽的 1.7 倍（这类字体
+/// 把平均字宽按全角字填写），或首选族名在 [`AVG_WIDTH_UNTRUSTED_FAMILIES`] 里。
 fn char_widths(fonts: &FontRegistry, style: &ComputedStyle) -> (f64, Option<f64>) {
-    const INVALID: [&str; 34] = [
-        "American Typewriter",
-        "Arial Hebrew",
-        "Chalkboard",
-        "Cochin",
-        "Corsiva Hebrew",
-        "Courier",
-        "Euphemia UCAS",
-        "Geneva",
-        "Gill Sans",
-        "Hei",
-        "Helvetica",
-        "Hoefler Text",
-        "InaiMathi",
-        "Kai",
-        "Lucida Grande",
-        "Marker Felt",
-        "Monaco",
-        "Mshtakan",
-        "New Peninim MT",
-        "Osaka",
-        "Raanana",
-        "STHeiti",
-        "Symbol",
-        "Times",
-        "Apple Braille",
-        "Apple LiGothic",
-        "Apple LiSung",
-        "Apple Symbols",
-        "AppleGothic",
-        "AppleMyungjo",
-        "#GungSeo",
-        "#HeadLineA",
-        "#PCMyungjo",
-        "#PilGi",
-    ];
     let Some(font) = fonts.primary_font(&style.font_family) else {
         return (style.font_size * 0.5, None);
     };
@@ -1005,13 +1011,15 @@ fn char_widths(fonts: &FontRegistry, style: &ComputedStyle) -> (f64, Option<f64>
             f32::from(i16::from_be_bytes([b[0], b[1]])) * size / upem
         });
     let family = style.font_family.first().map_or("", String::as_str);
-    // 平均字宽缺失、明显偏离 0 的宽度（超过 1.7 倍），或字体族在黑名单里时，退回 0 宽。
     let suspicious = zero > 0. && f64::from(avg) > zero * 1.7;
-    let invalid = avg <= 0. || suspicious || family.is_empty() || INVALID.contains(&family);
+    let invalid = avg <= 0.
+        || suspicious
+        || family.is_empty()
+        || AVG_WIDTH_UNTRUSTED_FAMILIES.binary_search(&family).is_ok();
     if invalid {
         return (zero, None);
     }
-    // 小数部分不小于 0.5 时向上取整，否则保留原值（Blink 的历史行为）。
+    // 观察到的 Chrome 取值：平均字宽只在小数部分 ≥ 0.5 时进位到整数，否则不取整。
     let avg = avg.max(avg.round());
     let bbox = face.global_bounding_box();
     let max = (f32::from(bbox.x_max) * size / upem - f32::from(bbox.x_min) * size / upem).round();
@@ -1725,7 +1733,7 @@ impl Control {
     }
 
     /// NativeThemeBase::PaintMenuList 的箭头：2 设备像素宽的 V 形折线，颜色取文字色。
-    /// 位置按 `ThemePainterDefault::SetupMenuListArrow` 在设备像素里取整。
+    /// 位置：边框内侧 15 DIP 宽的箭头区（行内末端，RTL 时在始端）里居中，在设备像素里取整（Chrome 实测）。
     fn menu_arrow(self, scene: &mut Scene, rect: Rect, style: &ComputedStyle) {
         let r = snap(rect);
         let [_, br, _, bl] = style.border_width;
@@ -1745,22 +1753,22 @@ impl Control {
                     (r.width * dpr).round(),
                     (r.height * dpr).round(),
                 );
-                let left = x + (bl * dpr).floor();
-                let right = x + w - (br * dpr).floor();
-                let middle = y + (h / 2.).floor();
+                let content_l = x + (bl * dpr).floor();
+                let content_r = x + w - (br * dpr).floor();
+                let mid_y = y + (h / 2.).floor();
                 // 箭头区宽 15 DIP（滚动条按钮宽度），箭头底宽 8 DIP、高为其一半。
                 let box_width = 15. * dpr;
                 let size = 8. * dpr;
                 let arrow_x = if rtl {
-                    left + (box_width - size) / 2.
+                    content_l + (box_width - size) / 2.
                 } else {
-                    right - (box_width + size) / 2.
+                    content_r - (box_width + size) / 2.
                 }
                 .trunc();
                 let arrow_w = size.trunc();
                 let arrow_h = (size / 2.).floor();
                 let mut ax = arrow_x;
-                let mut ay = middle - (arrow_h / 2.).floor();
+                let mut ay = mid_y - (arrow_h / 2.).floor();
                 let (mut aw, mut ah) = (arrow_w, arrow_h);
                 // 与绘制区求交；被裁时按 2:1 比例缩小并居中。
                 let (cl, ct) = (ax.max(x), ay.max(y));
@@ -1777,7 +1785,7 @@ impl Control {
                         ah = (iw / 2.).trunc();
                     }
                     ax = arrow_x + ((arrow_w - aw) / 2.).trunc();
-                    ay = middle - (ah / 2.).trunc();
+                    ay = mid_y - (ah / 2.).trunc();
                 }
                 let pts = vec![[ax, ay], [ax + (aw / 2.).trunc(), ay + ah], [ax + aw, ay]];
                 (pts, 2.)
@@ -1789,6 +1797,12 @@ impl Control {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn untrusted_avg_width_families_are_sorted() {
+        let list = super::AVG_WIDTH_UNTRUSTED_FAMILIES;
+        assert!(list.windows(2).all(|w| w[0] < w[1]));
+    }
+
     use super::*;
 
     fn dom(html: &str) -> DomTree {
