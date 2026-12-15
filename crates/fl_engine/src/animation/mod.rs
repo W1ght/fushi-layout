@@ -39,13 +39,47 @@ pub(crate) struct TreeState {
     pub index: BTreeMap<NodeId, usize>,
 }
 
+/// 快照标记 `<meta name="fushi-layout-animations">` 是 fl_script 序列化快照时插进 `<head>` 的传输载体，
+/// 不是文档内容：参考端的文档里没有它。解析后把它从树上摘下（节点留在 arena 里、父指针清空），
+/// 这样它不进 L1 转储、不参与选择器匹配与排版，[`TreeState::from_dom`] 仍能从 arena 里读到它。
+pub(crate) fn detach_marker(dom: &mut DomTree) {
+    let mut found = Vec::new();
+    let mut stack = vec![dom.document];
+    while let Some(id) = stack.pop() {
+        if dom.tag_name(id) == Some("meta") && dom.attr(id, "name") == Some(MARKER_NAME) {
+            found.push(id);
+        }
+        stack.extend(dom.node(id).children.iter().rev());
+    }
+    for id in found {
+        if let Some(parent) = dom.nodes[id].parent.take() {
+            dom.nodes[parent].children.retain(|&child| child != id);
+        }
+    }
+}
+
+/// 摘下的快照标记（[`detach_marker`]）：arena 里父指针为空的标记元素。
+fn detached_marker(dom: &DomTree) -> Option<&str> {
+    dom.nodes.iter().find_map(|node| match &node.kind {
+        NodeKind::Element { tag, attrs }
+            if node.parent.is_none()
+                && tag == "meta"
+                && attrs.get("name").map(String::as_str) == Some(MARKER_NAME) =>
+        {
+            attrs.get("content").map(String::as_str)
+        }
+        _ => None,
+    })
+}
+
 impl TreeState {
-    /// 从文档里找快照标记；找不到时返回空状态（虚拟时间 0）。
+    /// 从文档里找快照标记（已摘下的或仍在树上的）；找不到时返回空状态（虚拟时间 0）。
+    /// 元素序号按文档先序、不含标记本身，与 fl_script 写标记时的编号一致。
     pub fn from_dom(dom: &DomTree) -> Self {
         let Some(root) = dom.document_element() else {
             return Self::default();
         };
-        let mut marker = None;
+        let mut marker = detached_marker(dom).map(str::to_owned);
         let mut order = Vec::new();
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {

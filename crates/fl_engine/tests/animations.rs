@@ -156,6 +156,23 @@ fn script_animations_from_marker() {
     assert_eq!(s.opacity, 0.4);
     // 脚本取消了 CSS 动画（time 为 null）：不再起效。
     assert_eq!(s.width, LengthOrAuto::Auto);
+    // 标记只是快照的传输载体：解析后摘下，`<head>` 里只剩 `<style>`（参考端的文档里没有它，
+    // 留在树上会在 L1 转储里多出一个子元素）。
+    let dom = DomTree::parse(&html);
+    let head = dom
+        .node(dom.document_element().unwrap())
+        .children
+        .iter()
+        .copied()
+        .find(|&id| dom.tag_name(id) == Some("head"))
+        .unwrap();
+    let head_tags: Vec<_> = dom
+        .node(head)
+        .children
+        .iter()
+        .filter_map(|&id| dom.tag_name(id))
+        .collect();
+    assert_eq!(head_tags, ["style"]);
 }
 
 #[test]
