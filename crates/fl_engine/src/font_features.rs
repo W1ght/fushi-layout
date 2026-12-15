@@ -487,7 +487,7 @@ impl<'a> FontContext<'a> {
         let horizontal = !self.vertical_writing.unwrap_or(shaping_vertical);
         let values = self
             .values
-            .and_then(|map| map.get(family_key(&font.family)));
+            .and_then(|map| map.get(&crate::fonts::source_family_key(&font.family)));
         let mut out = self.variant.alternates.resolve(values);
         let skip = out.len();
         out.extend(caps_overlay(caps));
@@ -570,27 +570,12 @@ pub struct FeatureValues {
 /// 小写字族名 → 命名值。
 pub type FeatureValuesMap = BTreeMap<String, FeatureValues>;
 
-/// `LoadedFont::family` 可能带 `\0n` 后缀区分同族多个字体文件；取原始字族名小写。
-fn family_key(family: &str) -> &str {
-    family.split('\0').next().unwrap_or(family)
-}
-
-/// 规范化字族名：去引号、去空白、小写（与 `fonts::normalize_family` 一致）。
-pub(crate) fn normalize_family_name(family: &str) -> String {
-    family
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .trim()
-        .to_ascii_lowercase()
-}
-
 /// 解析 `@font-feature-values <family-name>#{ ... }` 并合并进 `map`。
 /// 同名值后出现者覆盖先出现者；值数量不符合各块要求的条目整条忽略。
 pub(crate) fn parse_feature_values_rule(prelude: &str, body: &str, map: &mut FeatureValuesMap) {
     let families: Vec<String> = split_commas(prelude)
         .into_iter()
-        .map(normalize_family_name)
+        .map(|f| crate::fonts::normalize_family(&f))
         .filter(|f| !f.is_empty())
         .collect();
     if families.is_empty() {

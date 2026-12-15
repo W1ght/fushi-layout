@@ -1056,13 +1056,22 @@ fn compute_han_kerning_font_data(
     }
 }
 
-fn normalize_family(family: &str) -> String {
-    family
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .trim()
-        .to_ascii_lowercase()
+/// 去掉字族名两侧的空白与引号，保留大小写（注册实例族名时用作显示部分）。
+pub(crate) fn unquote_family(family: &str) -> &str {
+    family.trim().trim_matches('"').trim_matches('\'').trim()
+}
+
+/// 字族名的规范形：去引号、去空白、ASCII 小写。注册表、`@font-feature-values` 等
+/// 按族查找的地方都用它。
+pub(crate) fn normalize_family(family: &str) -> String {
+    unquote_family(family).to_ascii_lowercase()
+}
+
+/// [`LoadedFont::family`] 对应的源字族名规范形：去掉同族多个字体文件的 `\0n` 后缀与
+/// 字体匹配实例的 `\u{1}N` 后缀（见 `font_match`），再规范化。
+pub(crate) fn source_family_key(family: &str) -> String {
+    let base = family.split(['\0', '\u{1}']).next().unwrap_or(family);
+    normalize_family(base)
 }
 
 /// Blink 允许的最大字号（`computed_style_constants.h` 的 `kMaximumAllowedFontSize`）：
@@ -1143,6 +1152,15 @@ mod tests {
         // 超大字号截到 Blink 上限，不溢出成无穷。
         assert_eq!(cached_font_size(1e36), 10000.0);
         assert_eq!(cached_font_size(f64::INFINITY), 10000.0);
+    }
+
+    #[test]
+    fn source_family_key_strips_instance_suffixes_and_case() {
+        assert_eq!(source_family_key("My Font"), "my font");
+        assert_eq!(source_family_key("\"My Font\""), "my font");
+        assert_eq!(source_family_key("My Font\u{1}12"), "my font");
+        assert_eq!(source_family_key("My Font\u{1}12\u{0}1"), "my font");
+        assert_eq!(source_family_key("My Font\u{0}3"), "my font");
     }
 
     /// 不同目录的文档以不同的相对路径引用同一字体文件时，必须命中同一份解码数据，
