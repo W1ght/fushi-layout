@@ -27,8 +27,8 @@ use crate::selector::MatchContext;
 /// 一次结算里「定时器 → 静止」最多重复的轮数（与参考端 `REST_MAX_ROUNDS` 一致）。
 pub const REST_MAX_ROUNDS: usize = 8;
 
-/// 快照标记 `<meta name=…>`（与 `fl_engine` 的 `MARKER_NAME` 一致）。
-pub(crate) const MARKER_NAME: &str = "fushi-layout-animations";
+/// 快照标记 `<meta name=…>` 的基础名（实际名字带随机后缀，见 [`crate::node_state::reserved_name`]）。
+pub(crate) const MARKER_NAME: &str = crate::node_state::ANIMATION_MARKER_NAME;
 
 /// 跨样式变更事件保存的状态。
 #[derive(Debug, Default)]
@@ -673,43 +673,31 @@ fn token_shape(tok: &str, colorish: bool) -> String {
     tok.to_owned()
 }
 
-/// 把标记 `<meta>` 插到 `<head>` 末尾（`<body>` 之前最后一个 `</head>` 前）；找不到就放在文档开头。
-pub(crate) fn insert_marker(html: &str, json: &str) -> String {
-    let mut escaped = String::with_capacity(json.len() + 16);
-    for c in json.chars() {
-        match c {
-            '&' => escaped.push_str("&amp;"),
-            '"' => escaped.push_str("&quot;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            _ => escaped.push(c),
-        }
-    }
-    let tag = format!("<meta name=\"{MARKER_NAME}\" content=\"{escaped}\">");
-    let body = html.find("<body").unwrap_or(html.len());
-    let at = html[..body].rfind("</head>").unwrap_or(0);
-    let mut out = String::with_capacity(html.len() + tag.len());
-    out.push_str(&html[..at]);
-    out.push_str(&tag);
-    out.push_str(&html[at..]);
-    out
+/// 快照标记元素：`<meta name="{保留名}" content="{JSON}">`。名字带进程级随机后缀
+/// （[`crate::node_state::reserved_name`]），页面写的同名 `<meta>` 不会被引擎当成标记。
+fn marker_tag(json: &str) -> String {
+    let mut tag = String::with_capacity(json.len() + 96);
+    tag.push_str("<meta name=\"");
+    tag.push_str(crate::node_state::reserved_name(MARKER_NAME));
+    tag.push_str("\" content=\"");
+    crate::dom::escape_html_attr(json, &mut tag);
+    tag.push_str("\">");
+    tag
 }
 
-/// 交给排版引擎的文档：序列化 HTML，有仍有效果的动画时在 `<head>` 末尾带上快照标记。
+/// 交给排版引擎的文档：序列化 HTML，有仍有效果的动画时在 `<head>` 末尾带上快照标记
+/// （序列化遍历到 `<head>` 的结束标签时写入，见 [`ScriptDom::serialize_document_with`]）。
 ///
 /// 渲染快照与脚本同步布局（[`crate::layout_bridge`]）共用这一个入口，动画状态只有垫片里的一份
 /// （`exported` 是 `anim_shim.js` 导出的当前状态，空串表示没有动画）：引擎在样式重算时把动画效果
 /// 算进计算样式（Blink `StyleResolver::ApplyAnimatedStyle`，见 `fl_engine::style::animation`），
 /// 快照与 `getComputedStyle` / 几何读取因此看到同一时刻的动画值。
 pub(crate) fn document_with_marker(dom: &ScriptDom, exported: &str) -> String {
-    let html = dom.serialize_document();
-    match (!exported.is_empty())
+    let marker = (!exported.is_empty())
         .then(|| marker_json(dom, exported))
         .flatten()
-    {
-        Some(json) => insert_marker(&html, &json),
-        None => html,
-    }
+        .map(|json| marker_tag(&json));
+    dom.serialize_document_with(marker.as_deref())
 }
 
 /// 把垫片导出的动画（`{"now", "animations": [{"h": 句柄, …}]}`）换成快照标记的 JSON：

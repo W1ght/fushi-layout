@@ -59,12 +59,13 @@ use crate::fragments::Rect;
 use crate::style::{ComputedStyle, Direction, Display, Overflow, Position, WritingMode};
 use crate::text::snap_layout_unit;
 
-/// 排版快照里携带元素滚动偏移的保留属性。须与 `fl_script::SCROLL_OFFSET_ATTR` 一致。
-pub const SCROLL_OFFSET_ATTR: &str = "data-fl-scroll-offset";
+/// 排版快照里携带元素滚动偏移的保留属性的基础名。须与 `fl_script::SCROLL_OFFSET_ATTR` 一致；实际属性名
+/// 带 fl_script 的进程级随机后缀（`fl_script::reserved_name`），页面自写的同名属性不起作用。
+pub const SCROLL_OFFSET_ATTR: &str = fl_script::SCROLL_OFFSET_ATTR;
 
-/// 排版快照里携带视口滚动偏移的保留属性（写在根元素上）。须与
+/// 排版快照里携带视口滚动偏移的保留属性（写在根元素上）的基础名，实际名字同样带随机后缀。须与
 /// `fl_script::VIEWPORT_SCROLL_ATTR` 一致。
-pub const VIEWPORT_SCROLL_ATTR: &str = "data-fl-viewport-scroll";
+pub const VIEWPORT_SCROLL_ATTR: &str = fl_script::VIEWPORT_SCROLL_ATTR;
 
 /// 每轴滚动位置的取值区间 `[[x_min, x_max], [y_min, y_max]]`（CSSOM 滚动位置，原点在右 / 下侧
 /// 的轴取非正值）。
@@ -254,7 +255,10 @@ impl LayoutContext<'_> {
             }
             // 没写过偏移的容器停在初始偏移 0 夹进区间后的位置（Blink 布局后
             // `ClampScrollOffset(GetScrollOffset())`）。
-            let requested = self.dom.attr(id, SCROLL_OFFSET_ATTR).and_then(parse_offset);
+            let requested = self
+                .dom
+                .attr(id, fl_script::reserved_name(SCROLL_OFFSET_ATTR))
+                .and_then(parse_offset);
             let offset = clamp_into(requested.unwrap_or([0.0, 0.0]), range);
             if requested.is_none() && offset == [0.0, 0.0] {
                 continue;
@@ -313,7 +317,7 @@ impl LayoutContext<'_> {
         out.viewport_range = range;
         let Some(requested) = self
             .dom
-            .attr(root, VIEWPORT_SCROLL_ATTR)
+            .attr(root, fl_script::reserved_name(VIEWPORT_SCROLL_ATTR))
             .and_then(parse_offset)
         else {
             return;

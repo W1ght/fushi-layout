@@ -1257,25 +1257,48 @@ impl ScriptDom {
     /// 就不写），使排版端重新解析快照时得到与原文档相同的文档模式；连入文档、
     /// 滚动偏移非零的元素带保留属性 [`crate::node_state::SCROLL_OFFSET_ATTR`]，视口滚动位置
     /// 非零时根元素带 [`crate::node_state::VIEWPORT_SCROLL_ATTR`]（脚本可见的 `innerHTML` /
-    /// `outerHTML` 不带）。
+    /// `outerHTML` 不带）。保留属性的实际名字带进程级随机后缀（[`crate::node_state::reserved_name`]），
+    /// 页面自己写的同名属性不输出，所以页面伪造不了它们。
     pub fn serialize_document(&self) -> String {
+        self.serialize_document_with(None)
+    }
+
+    /// 同 [`Self::serialize_document`]，`marker` 为一段要放进 `<head>` 的标记（动画快照标记）：
+    /// 在遍历到 `<head>` 的结束标签时写入，所以 `<head>` 里内联脚本 / 样式 / 注释的文本不影响它的位置。
+    /// 文档没有 `<head>` 时写在根元素开始标签之后（重新解析时进入隐式的 `<head>`）；连根元素都没有时
+    /// 写在末尾（DOCTYPE 之后）。
+    pub fn serialize_document_with(&self, marker: Option<&str>) -> String {
         let mut out = match &self.doctype {
             Some((name, public_id, system_id)) => doctype_markup(name, public_id, system_id),
             None => String::new(),
         };
+        let mut snapshot = Snapshot {
+            marker,
+            head: self.head(),
+            root: self.document_element(),
+        };
         for &c in &self.nodes[self.document].children {
-            self.serialize_node_with(c, &mut out, true);
+            self.serialize_node_with(c, &mut out, Some(&mut snapshot));
+        }
+        if let Some(marker) = snapshot.marker.take() {
+            out.push_str(marker);
         }
         out
     }
 
     fn serialize_node(&self, root: NodeId, out: &mut String) {
-        self.serialize_node_with(root, out, false);
+        self.serialize_node_with(root, out, None);
     }
 
     /// 显式栈序列化（不递归），深嵌套文档不会耗尽调用栈。每 1024 步询问一次中断检查，
-    /// 被中断时停止（输出不完整，调用方随即因会话作废而丢弃）。`snapshot` 时附带滚动偏移属性。
-    fn serialize_node_with(&self, root: NodeId, out: &mut String, snapshot: bool) {
+    /// 被中断时停止（输出不完整，调用方随即因会话作废而丢弃）。`snapshot` 时附带滚动偏移属性、
+    /// 写入快照标记（写入后从 `snapshot.marker` 取走）。
+    fn serialize_node_with(
+        &self,
+        root: NodeId,
+        out: &mut String,
+        mut snapshot: Option<&mut Snapshot<'_>>,
+    ) {
         enum Step {
             Open(NodeId),
             Close(NodeId),
@@ -1288,6 +1311,13 @@ impl ScriptDom {
             }
             let id = match step {
                 Step::Close(id) => {
+                    if let Some(snap) = snapshot.as_deref_mut() {
+                        if snap.head == Some(id) {
+                            if let Some(marker) = snap.marker.take() {
+                                out.push_str(marker);
+                            }
+                        }
+                    }
                     if let Some(tag) = self.tag_name(id) {
                         out.push_str("</");
                         out.push_str(tag);
@@ -1325,23 +1355,29 @@ impl ScriptDom {
                 NodeKind::Element { tag, attrs } => {
                     out.push('<');
                     out.push_str(tag);
+                    let reserved_names = snapshot.is_some().then(|| {
+                        [
+                            crate::node_state::reserved_name(crate::node_state::SCROLL_OFFSET_ATTR),
+                            crate::node_state::reserved_name(
+                                crate::node_state::VIEWPORT_SCROLL_ATTR,
+                            ),
+                        ]
+                    });
                     for (k, v) in attrs.iter() {
+                        // 页面自己写的保留名属性不进快照：保留属性只能由这里按节点状态写出。
+                        if reserved_names.is_some_and(|names| names.contains(&k)) {
+                            continue;
+                        }
                         out.push(' ');
                         out.push_str(k);
                         out.push_str("=\"");
                         escape_html_attr(v, out);
                         out.push('"');
                     }
-                    if snapshot {
+                    if let Some(names) = reserved_names {
                         let reserved = [
-                            (
-                                crate::node_state::SCROLL_OFFSET_ATTR,
-                                self.scroll_offset_attr(id),
-                            ),
-                            (
-                                crate::node_state::VIEWPORT_SCROLL_ATTR,
-                                self.viewport_scroll_attr(id),
-                            ),
+                            (names[0], self.scroll_offset_attr(id)),
+                            (names[1], self.viewport_scroll_attr(id)),
                         ];
                         for (name, value) in reserved {
                             if let Some(value) = value {
@@ -1354,6 +1390,13 @@ impl ScriptDom {
                         }
                     }
                     out.push('>');
+                    if let Some(snap) = snapshot.as_deref_mut() {
+                        if snap.head.is_none() && snap.root == Some(id) {
+                            if let Some(marker) = snap.marker.take() {
+                                out.push_str(marker);
+                            }
+                        }
+                    }
                     if !is_void_element(tag) {
                         stack.push(Step::Close(id));
                         let children = self.serialization_children_of(id).unwrap_or(&[]);
@@ -1895,7 +1938,15 @@ fn escape_html_text(s: &str, out: &mut String) {
     }
 }
 
-fn escape_html_attr(s: &str, out: &mut String) {
+/// 完整文档序列化（排版快照）的附加状态：要写进 `<head>` 的标记与它的落点。
+struct Snapshot<'a> {
+    marker: Option<&'a str>,
+    head: Option<NodeId>,
+    root: Option<NodeId>,
+}
+
+/// 转义属性值（`&`、`"`、`<`、`>`）。
+pub(crate) fn escape_html_attr(s: &str, out: &mut String) {
     for ch in s.chars() {
         match ch {
             '&' => out.push_str("&amp;"),

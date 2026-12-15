@@ -22,10 +22,69 @@ fn options() -> RenderOptions {
     }
 }
 
+/// 排版 `html`。用例里的 `data-fl-scroll-offset=` / `data-fl-viewport-scroll=` 写的是基础名，这里换成
+/// fl_script 写排版快照时用的实际保留名（带进程级随机后缀），模拟脚本快照。
 fn layout(html: &str) -> LayoutSnapshot {
+    let html = html
+        .replace(
+            "data-fl-scroll-offset=",
+            &format!(
+                "{}=",
+                fl_script::reserved_name(fl_script::SCROLL_OFFSET_ATTR)
+            ),
+        )
+        .replace(
+            "data-fl-viewport-scroll=",
+            &format!(
+                "{}=",
+                fl_script::reserved_name(fl_script::VIEWPORT_SCROLL_ATTR)
+            ),
+        );
+    layout_raw(&html)
+}
+
+/// 原样排版 `html`（页面自写的属性不做替换）。
+fn layout_raw(html: &str) -> LayoutSnapshot {
     EngineLayout::new(PathBuf::from("."), options())
         .layout(html)
         .unwrap()
+}
+
+/// 页面自己写的基础名保留属性只是普通的 `data-*` 属性：引擎只认 fl_script 写出的带随机后缀的名字，
+/// 静态页与脚本页都伪造不了滚动位置。
+#[test]
+fn page_authored_reserved_attributes_are_ignored() {
+    let s = layout_raw(
+        "<!doctype html><html data-fl-viewport-scroll='0 100'><head></head><body style='margin:0'>\
+         <div style='direction:rtl;overflow:hidden;width:100px;height:50px' data-fl-scroll-offset='-40 0'>\
+         <div style='width:300px;height:10px'></div></div><div style='height:1000px'></div></body></html>",
+    );
+    assert_eq!(s.viewport_scroll, [0.0, 0.0]);
+    assert_eq!(s.elements["1/0"].scroll_offset, [0.0, 0.0]);
+    // 脚本页里页面自写的同名属性不进排版快照，滚动位置只来自节点状态。
+    let mut sess = scripted(
+        "<!doctype html><html><head></head><body style='margin:0'>\
+         <div id=c style='overflow:hidden;width:100px;height:50px'><div style='height:300px'></div></div></body></html>",
+    );
+    sess.eval_script(&format!(
+        "var c = document.getElementById('c'); c.setAttribute('{}', '0 90'); \
+         document.documentElement.setAttribute('{}', '0 9'); c.scrollTop = 20; c.scrollTop",
+        fl_script::reserved_name(fl_script::SCROLL_OFFSET_ATTR),
+        fl_script::reserved_name(fl_script::VIEWPORT_SCROLL_ATTR),
+    ))
+    .unwrap();
+    let html = sess.serialize_html().unwrap();
+    assert_eq!(
+        html.matches(fl_script::reserved_name(fl_script::SCROLL_OFFSET_ATTR))
+            .count(),
+        1,
+        "{html}"
+    );
+    assert!(
+        !html.contains(fl_script::reserved_name(fl_script::VIEWPORT_SCROLL_ATTR)),
+        "{html}"
+    );
+    assert_eq!(layout_raw(&html).elements["1/0"].scroll_offset, [0.0, 20.0]);
 }
 
 /// 以引擎排版为同步布局提供者的脚本会话。

@@ -17,6 +17,16 @@ fn eval(sess: &mut ScriptSession, code: &str) -> String {
     sess.eval_script(code).unwrap()
 }
 
+/// 排版快照里滚动偏移保留属性的实际名字（带进程级随机后缀）。
+fn scroll_attr() -> &'static str {
+    fl_script::reserved_name(fl_script::SCROLL_OFFSET_ATTR)
+}
+
+/// 排版快照里视口滚动保留属性的实际名字。
+fn viewport_attr() -> &'static str {
+    fl_script::reserved_name(fl_script::VIEWPORT_SCROLL_ATTR)
+}
+
 /// 固定布局：按元素路径给出盒子，并记录被调用的次数（检验「DOM 没变就不重排」）。
 #[derive(Debug)]
 struct FakeLayout {
@@ -112,8 +122,8 @@ impl LayoutProvider for FakeLayout {
             ];
         }
         // 排版快照里的滚动偏移（引擎会再夹取一次；这里原样采用，只给 #bar）。
-        if let Some(at) = html.find("data-fl-scroll-offset=\"") {
-            let rest = &html[at + "data-fl-scroll-offset=\"".len()..];
+        if let Some(at) = html.find(&format!("{}=\"", scroll_attr())) {
+            let rest = &html[at + scroll_attr().len() + 2..];
             let raw = &rest[..rest.find('"').unwrap()];
             let mut it = raw.split(' ').map(|v| v.parse::<f64>().unwrap());
             let offset = [it.next().unwrap(), it.next().unwrap()];
@@ -131,8 +141,8 @@ impl LayoutProvider for FakeLayout {
         // 视口：文档高 780（视口 480），可滚动 [0, 300]。按快照里的滚动位置把所有盒子上移。
         let viewport_scroll_range = [[0.0, 0.0], [0.0, 300.0]];
         let mut viewport_scroll = [0.0, 0.0];
-        if let Some(at) = html.find("data-fl-viewport-scroll=\"") {
-            let rest = &html[at + "data-fl-viewport-scroll=\"".len()..];
+        if let Some(at) = html.find(&format!("{}=\"", viewport_attr())) {
+            let rest = &html[at + viewport_attr().len() + 2..];
             let raw = &rest[..rest.find('"').unwrap()];
             let mut it = raw.split(' ').map(|v| v.parse::<f64>().unwrap());
             viewport_scroll = [it.next().unwrap(), it.next().unwrap()];
@@ -688,7 +698,7 @@ fn scroll_offsets_enter_the_layout_snapshot() {
     );
     let html = s.serialize_html().unwrap();
     assert!(
-        html.contains("<div id=\"bar\" data-fl-scroll-offset=\"0 25\">"),
+        html.contains(&format!("<div id=\"bar\" {}=\"0 25\">", scroll_attr())),
         "{html}"
     );
     // 移走再放回：布局盒重建，偏移归零（同 Blink）。
@@ -771,7 +781,10 @@ fn rtl_scroll_containers_use_negative_scroll_left() {
     // Blink 的 scroll origin：原点在右侧，滚动位置只能取 [−溢出, 0]。
     assert_eq!(out, "0,-25,-60,-50");
     let html = s.serialize_html().unwrap();
-    assert!(html.contains("data-fl-scroll-offset=\"-50 0\""), "{html}");
+    assert!(
+        html.contains(&format!("{}=\"-50 0\"", scroll_attr())),
+        "{html}"
+    );
 }
 
 #[test]
@@ -808,7 +821,7 @@ fn viewport_scroll_and_scroll_events_run_before_animation_frames() {
     );
     let html = s.serialize_html().unwrap();
     assert!(
-        html.contains("<html data-fl-viewport-scroll=\"0 300\">"),
+        html.contains(&format!("<html {}=\"0 300\">", viewport_attr())),
         "{html}"
     );
     s.settle_timers().unwrap();

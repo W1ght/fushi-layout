@@ -16,6 +16,10 @@
 //!   `LayoutView` 的滚动区域上。这里以文档节点为键存在同一张表里，序列化排版快照时写在根元素的
 //!   保留属性 [`VIEWPORT_SCROLL_ATTR`] 上（文档节点没有开始标签）。
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::sync::OnceLock;
+
 use crate::dom::{DomError, NodeId, NodeKind, ScriptDom};
 use crate::interrupt::Poller;
 
@@ -26,6 +30,39 @@ pub const SCROLL_OFFSET_ATTR: &str = "data-fl-scroll-offset";
 /// 排版快照里携带视口滚动位置的保留属性（写在根元素上，值为 `"x y"`）。须与 `fl_engine` 的
 /// `scroll_offset::VIEWPORT_SCROLL_ATTR` 一致。
 pub const VIEWPORT_SCROLL_ATTR: &str = "data-fl-viewport-scroll";
+
+/// 排版快照里由 fl_script 写出的保留名（滚动偏移属性、动画快照标记）的实际名字：`base` 加进程级随机
+/// 后缀 `-<32 位十六进制>`。后缀只在本进程内的快照字符串里出现，页面脚本读不到（`innerHTML` 等不带
+/// 保留属性，标记不在脚本 DOM 里），所以页面写不出能被引擎当真的保留属性或标记；没有脚本的静态页
+/// 同样无法注入。`fl_engine` 用同一个函数识别它们。
+pub fn reserved_name(base: &str) -> &'static str {
+    static NAMES: OnceLock<[String; 3]> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        let nonce = snapshot_nonce();
+        [
+            SCROLL_OFFSET_ATTR,
+            VIEWPORT_SCROLL_ATTR,
+            ANIMATION_MARKER_NAME,
+        ]
+        .map(|b| format!("{b}-{nonce}"))
+    });
+    match base {
+        SCROLL_OFFSET_ATTR => &names[0],
+        VIEWPORT_SCROLL_ATTR => &names[1],
+        ANIMATION_MARKER_NAME => &names[2],
+        _ => "",
+    }
+}
+
+/// 动画快照标记 `<meta name=…>` 的基础名（实际名字见 [`reserved_name`]）。
+pub const ANIMATION_MARKER_NAME: &str = "fushi-layout-animations";
+
+/// 进程级随机后缀：两个独立随机种子的 `RandomState`（操作系统随机数播种）各取 64 位。
+fn snapshot_nonce() -> String {
+    let a = RandomState::new().hash_one(0x006e_6f6e_6365_u64);
+    let b = RandomState::new().hash_one(0x0066_6c5f_736e_6170_u64);
+    format!("{a:016x}{b:016x}")
+}
 
 impl ScriptDom {
     /// `<template>` 的模板内容片段；元素不是模板时为 `None`，模板还没有内容片段时现建一个

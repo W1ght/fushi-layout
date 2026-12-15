@@ -22,7 +22,10 @@ fn element_animate_finishes_and_exports_fill() {
     assert!(errors.is_empty(), "{errors:?}");
     assert!(html.contains(r#"class="running 1 done finished"#), "{html}");
     assert!(
-        html.contains(r#"<meta name="fushi-layout-animations""#),
+        html.contains(&format!(
+            r#"<meta name="{}""#,
+            fl_script::reserved_name(fl_script::ANIMATION_MARKER_NAME)
+        )),
         "{html}"
     );
     assert!(html.contains("&quot;kind&quot;:&quot;web&quot;"), "{html}");
@@ -171,4 +174,55 @@ fn settle_frames_runs_the_rest_phase_in_every_frame() {
     for session in &mut frames.0 {
         assert_eq!(session.take_script_errors().unwrap(), Vec::<String>::new());
     }
+}
+
+/// 快照标记在序列化遍历到 `<head>` 的结束标签时写入：`<head>` 里内联脚本 / 样式 / 注释的文本含
+/// `<body` 或 `</head>` 时，标记既不会跑到 DOCTYPE 前（引擎进怪异模式），也不会插进脚本文本。
+/// 页面自写的同名 `<meta>` 照常输出，不是标记（名字没有随机后缀）。
+#[test]
+fn snapshot_marker_lands_before_the_real_head_end() {
+    let (html, errors) = run(r#"<!DOCTYPE html><html><head>
+      <!-- </head><body> -->
+      <style>/* <body */ p { color: red }</style>
+      <meta name="fushi-layout-animations" content='{"now":1,"animations":[]}'>
+      <script>var t = "<body></head>";</script>
+    </head><body><div id="a"></div><script>
+      document.getElementById('a').animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 1000, fill: 'forwards' });
+    </script></body></html>"#);
+    assert!(errors.is_empty(), "{errors:?}");
+    let name = fl_script::reserved_name(fl_script::ANIMATION_MARKER_NAME);
+    assert!(html.starts_with("<!DOCTYPE html>"), "{html}");
+    let marker = html
+        .find(&format!(r#"<meta name="{name}""#))
+        .expect("有标记");
+    let script_end = html
+        .find("var t = \"<body></head>\";</script>")
+        .expect("脚本原样");
+    let head_end = html.rfind("</head>").unwrap();
+    assert!(script_end < marker && marker < head_end, "{html}");
+    assert_eq!(html.matches(name).count(), 1, "{html}");
+    assert!(
+        html.contains(r#"<meta name="fushi-layout-animations" content="{&quot;now&quot;:1,&quot;animations&quot;:[]}">"#),
+        "页面的 meta 原样保留：{html}"
+    );
+    // 动画目标的元素序号按文档先序，页面自写的 meta 也计入（与引擎一致）：
+    // html=0 head=1 style=2 meta=3 script=4 body=5 div=6。
+    assert!(html.contains("&quot;el&quot;:6"), "{html}");
+}
+
+/// 没有 `<head>`（脚本删掉了）时标记写在根元素开始标签之后，仍在 DOCTYPE 之后。
+#[test]
+fn snapshot_marker_without_head_follows_the_root_start_tag() {
+    let (html, errors) = run(
+        r#"<!DOCTYPE html><html><head></head><body><div id="a"></div><script>
+      document.head.remove();
+      document.getElementById('a').animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 1000, fill: 'forwards' });
+    </script></body></html>"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let name = fl_script::reserved_name(fl_script::ANIMATION_MARKER_NAME);
+    assert!(
+        html.starts_with(&format!(r#"<!DOCTYPE html><html><meta name="{name}""#)),
+        "{html}"
+    );
 }

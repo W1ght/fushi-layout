@@ -27,7 +27,7 @@ use super::easing::Easing;
 use super::timing::{Direction, FillMode, Timing};
 
 /// 标记元素 `<meta name=…>` 的名字。
-pub const MARKER_NAME: &str = "fushi-layout-animations";
+pub const MARKER_NAME: &str = fl_script::ANIMATION_MARKER_NAME;
 
 /// 一条脚本侧动画的种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

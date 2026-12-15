@@ -19,6 +19,11 @@ fn styles_of(html: &str, tag: &str) -> Vec<ComputedStyle> {
         .collect()
 }
 
+/// fl_script 写快照标记时用的实际 `name`（带进程级随机后缀）。
+fn marker() -> &'static str {
+    fl_script::reserved_name(fl_script::ANIMATION_MARKER_NAME)
+}
+
 fn div(css: &str) -> ComputedStyle {
     styles_of(
         &format!("<!doctype html><style>{css}</style><div></div>"),
@@ -134,9 +139,13 @@ fn infinite_animation_samples_virtual_now() {
     assert_eq!(div(kf).opacity, 0.);
     // 脚本快照标记带来结算结束时刻 2250ms：第 3 次迭代的 25%。
     let html = format!(
-        r#"<!doctype html><head><style>{kf}</style><meta name="fushi-layout-animations" content='{{"now":2250,"animations":[]}}'></head><div></div>"#
+        r#"<!doctype html><head><style>{kf}</style><meta name="{name}" content='{{"now":2250,"animations":[]}}'></head><div></div>"#,
+        name = marker()
     );
     assert_eq!(styles_of(&html, "div").remove(0).opacity, 0.25);
+    // 页面自写的基础名 `<meta>` 不是快照标记：静态页注入不了虚拟时间。
+    let forged = html.replace(marker(), "fushi-layout-animations");
+    assert_eq!(styles_of(&forged, "div").remove(0).opacity, 0.);
 }
 
 #[test]
@@ -149,7 +158,8 @@ fn script_animations_from_marker() {
       {"el":4,"kind":"css","name":"o","index":0,"time":null}]}"#;
     let html = format!(
         "<!doctype html><head><style>@keyframes o {{ to {{ width: 50px }} }} div {{ animation: o 1s forwards }}</style>\
-         <meta name=\"fushi-layout-animations\" content='{}'></head><body><div></div>",
+         <meta name=\"{}\" content='{}'></head><body><div></div>",
+        self::marker(),
         marker.replace('\n', "")
     );
     let s = styles_of(&html, "div").remove(0);

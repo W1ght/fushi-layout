@@ -39,14 +39,21 @@ pub(crate) struct TreeState {
     pub index: BTreeMap<NodeId, usize>,
 }
 
-/// 快照标记 `<meta name="fushi-layout-animations">` 是 fl_script 序列化快照时插进 `<head>` 的传输载体，
+/// 快照标记元素的 `name`：基础名 [`MARKER_NAME`] 加 fl_script 的进程级随机后缀（`fl_script::reserved_name`）。
+/// 只认 fl_script 写的标记：页面（含没有脚本的静态页）自写的 `<meta name="fushi-layout-animations">` 是
+/// 普通文档内容，照常留在树上、计入元素序号。
+fn marker_name() -> &'static str {
+    fl_script::reserved_name(MARKER_NAME)
+}
+
+/// 快照标记 `<meta name="fushi-layout-animations-…">` 是 fl_script 序列化快照时插进 `<head>` 的传输载体，
 /// 不是文档内容：参考端的文档里没有它。解析后把它从树上摘下（节点留在 arena 里、父指针清空），
 /// 这样它不进 L1 转储、不参与选择器匹配与排版，[`TreeState::from_dom`] 仍能从 arena 里读到它。
 pub(crate) fn detach_marker(dom: &mut DomTree) {
     let mut found = Vec::new();
     let mut stack = vec![dom.document];
     while let Some(id) = stack.pop() {
-        if dom.tag_name(id) == Some("meta") && dom.attr(id, "name") == Some(MARKER_NAME) {
+        if dom.tag_name(id) == Some("meta") && dom.attr(id, "name") == Some(marker_name()) {
             found.push(id);
         }
         stack.extend(dom.node(id).children.iter().rev());
@@ -64,7 +71,7 @@ fn detached_marker(dom: &DomTree) -> Option<&str> {
         NodeKind::Element { tag, attrs }
             if node.parent.is_none()
                 && tag == "meta"
-                && attrs.get("name").map(String::as_str) == Some(MARKER_NAME) =>
+                && attrs.get("name").map(String::as_str) == Some(marker_name()) =>
         {
             attrs.get("content").map(String::as_str)
         }
@@ -87,7 +94,7 @@ impl TreeState {
             if !matches!(node.kind, NodeKind::Element { .. }) {
                 continue;
             }
-            if dom.tag_name(id) == Some("meta") && dom.attr(id, "name") == Some(MARKER_NAME) {
+            if dom.tag_name(id) == Some("meta") && dom.attr(id, "name") == Some(marker_name()) {
                 marker = dom.attr(id, "content").map(str::to_owned);
             } else {
                 order.push(id);
