@@ -8,7 +8,8 @@ use fl_engine::{
     fonts::FontRegistry,
     frame::Frame,
     layout::LayoutOutput,
-    pipeline::{render_host_frame, Axes, HostFrame},
+    local_resource::ResourceRoot,
+    pipeline::{render_host_frame_in, Axes, HostFrame},
     style::MatrixInjection,
     RenderOptions,
 };
@@ -17,6 +18,8 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
+
+pub use fl_engine::local_resource::{ResourceKind, ResourceProvider};
 
 static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(1);
 const MAX_EVENTS: usize = 256;
@@ -116,15 +119,35 @@ impl Snapshot {
     }
 }
 
+#[derive(Clone)]
+struct Resources {
+    dir: PathBuf,
+    source: ResourceRoot,
+}
+
+impl Resources {
+    fn directory(root: &Path) -> Result<Self, Error> {
+        let (dir, source) = ResourceRoot::directory(root).ok_or(Error::InvalidRoot)?;
+        Ok(Self { dir, source })
+    }
+
+    fn package(provider: std::sync::Arc<dyn ResourceProvider>) -> Self {
+        Self {
+            dir: PathBuf::new(),
+            source: ResourceRoot::package(provider),
+        }
+    }
+}
+
 struct Document {
     parsed: ParsedDocument,
-    root: PathBuf,
+    root: Resources,
     snapshot: Snapshot,
 }
 
 fn render(
     parsed: &ParsedDocument,
-    root: &Path,
+    root: &Resources,
     view: View,
     version: Version,
     scroll: [f64; 2],
@@ -138,7 +161,7 @@ fn render(
         line_height: view.line_height.clone(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
-        resource_root: Some(root.to_owned()),
+        resource_root: None,
     };
     let axes = Axes {
         writing_mode: &view.writing_mode,
@@ -157,7 +180,8 @@ fn render(
         fonts,
         frame,
         styles,
-    } = render_host_frame(document, root, &opts, &axes).map_err(Error::Render)?;
+    } = render_host_frame_in(document, &root.dir, &opts, &axes, root.source.clone())
+        .map_err(Error::Render)?;
     Ok(Snapshot {
         layout_revision: version.revision,
         scroll_plan,
@@ -200,9 +224,39 @@ impl Session {
         if self.closed {
             return Err(Error::Closed);
         }
-        let root = root.canonicalize().map_err(|_| Error::InvalidRoot)?;
-        if !root.is_dir() {
-            return Err(Error::InvalidRoot);
+        self.load_in(html, Resources::directory(root)?, view, prepare)
+    }
+
+    /// 以宿主包根为文档基准目录。切换文档时连同资源提供方一起替换。
+    pub fn load_package(
+        &mut self,
+        html: &str,
+        provider: std::sync::Arc<dyn ResourceProvider>,
+        view: View,
+    ) -> Result<Version, Error> {
+        self.load_in(html, Resources::package(provider), view, |s| Ok(s.version))
+    }
+
+    /// 仅接受当前版本的宿主媒体请求。不会执行脚本或启动音频。
+    pub fn media(
+        &self,
+        version: Version,
+        kind: ResourceKind,
+        href: &str,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let doc = self.current(version)?;
+        Ok(doc.root.source.media(kind, &doc.root.dir, href))
+    }
+
+    fn load_in<T>(
+        &mut self,
+        html: &str,
+        root: Resources,
+        view: View,
+        prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.closed {
+            return Err(Error::Closed);
         }
         let document = allocate_document(&NEXT_DOCUMENT)?;
         let version = Version {

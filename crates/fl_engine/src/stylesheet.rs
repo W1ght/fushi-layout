@@ -348,14 +348,18 @@ impl StyleEngine {
         let path = resolve_local_path(base_dir, href);
         let canonical = self
             .resource_root
-            .check(&path, crate::local_resource::MAX_DOCUMENT_BYTES)?;
+            .key(&path, crate::local_resource::MAX_DOCUMENT_BYTES)?;
         let text = match self.sheet_cache.get(&canonical) {
             Some(cached) => cached.clone(),
             None => {
                 let text = self
                     .resource_root
-                    .read(&canonical, crate::local_resource::MAX_DOCUMENT_BYTES)
-                    .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
+                    .bytes(
+                        crate::local_resource::ResourceKind::Stylesheet,
+                        &canonical,
+                        crate::local_resource::MAX_DOCUMENT_BYTES,
+                    )
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
                     .map(Rc::from);
                 self.sheet_cache.insert(canonical.clone(), text.clone());
                 text

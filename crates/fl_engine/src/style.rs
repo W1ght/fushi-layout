@@ -46,6 +46,8 @@ pub use flex_style::AlignContent;
 mod font_size;
 #[path = "grid_style.rs"]
 pub(crate) mod grid_style;
+#[path = "host_images.rs"]
+mod host_images;
 #[path = "image_style.rs"]
 pub(crate) mod image_style;
 #[path = "list_ordinal.rs"]
@@ -1287,6 +1289,7 @@ pub struct StyleEngine {
     pub(crate) device_pixel_ratio: f64,
     /// 本地资源根：`<link>`、`@import` 与 `@font-face` 本地文件都经它解析（[`crate::local_resource`]）。
     pub(crate) resource_root: crate::local_resource::ResourceRoot,
+    image_urls: Vec<(PathBuf, String)>,
     /// 本文档还能处理的 `@import` 规则数（全部样式表、全部嵌套层合计，见 [`stylesheet::MAX_IMPORTS`]）。
     pub(crate) imports_left: usize,
     /// 按规范路径缓存的外部样式表文本：同一文件被多处导入只读一次（Blink 按 URL 共享
@@ -1322,6 +1325,7 @@ pub fn load_document_styles_in(
 ) -> Result<StyleEngine, String> {
     let mut engine = StyleEngine {
         resource_root: root.clone(),
+        image_urls: Vec::new(),
         imports_left: stylesheet::MAX_IMPORTS,
         sheet_cache: HashMap::new(),
         quirks: false,
@@ -1407,11 +1411,14 @@ impl StyleEngine {
     fn push_style_rule(
         &mut self,
         list: Vec<Complex>,
-        decls: Vec<Declaration>,
+        mut decls: Vec<Declaration>,
         ctx: &stylesheet::SheetCtx<'_>,
     ) {
         if decls.is_empty() {
             return;
+        }
+        if ctx.origin == Origin::Author && self.resource_root.host_images() {
+            self.record_image_urls(&mut decls, ctx.css_dir);
         }
         for sel in list {
             let pseudo = match &sel.pseudo_element {
@@ -2579,6 +2586,22 @@ fn load_font_face_rule(
             continue;
         }
         // 本地字体同样限定在资源根之下（UNC、设备路径、根外的文件按加载失败跳过）。
+        if root.is_package() {
+            let path = resolve_local_path(css_dir, &url);
+            if let Some(bytes) = root.bytes(
+                crate::local_resource::ResourceKind::Font,
+                &path,
+                crate::local_resource::MAX_FONT_BYTES,
+            ) {
+                if fonts
+                    .load_bytes_with_capabilities(&fam, bytes, &ranges, caps)
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            continue;
+        }
         let Some(font_path) = root.resolve(css_dir, &url, crate::local_resource::MAX_FONT_BYTES)
         else {
             continue;

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -9,6 +10,110 @@ import 'package:fushi_layout/session.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('包响应区分缺失与空文件，截断和超限时拒绝继续解析', () async {
+    final String base = Directory.current.parent.parent.parent.path;
+    final String suffix = Platform.isWindows ? '.exe' : '';
+    final String exe = Platform.environment['FL_TEST_EXE'] ??
+        '$base/target/release/examples/fl_view_host$suffix';
+    final line = jsonEncode({
+      'protocol': 1,
+      'request': {
+        'op': 'load',
+        'html': "<link rel=stylesheet href='book.css'>",
+        'view': const FlSettings(size: ui.Size(64, 96)).toJson(),
+      }
+    });
+    for (final (int length, String data, int expected) in [
+      (0, '', 0),
+      (0xffffffff, '', 0),
+      (1, '', 2),
+      (16777217, '', 2),
+      (4, '\n{}\n', 0)
+    ]) {
+      final child = await Process.start(exe, ['--package']);
+      final replies = child.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .toList();
+      final errors = child.stderr.drain<void>();
+      child.stdin.writeln(line);
+      child.stdin.add((ByteData(4)..setUint32(0, length, Endian.little))
+          .buffer
+          .asUint8List());
+      child.stdin.add(utf8.encode(data));
+      await child.stdin.close();
+      expect(
+          await child.exitCode.timeout(const Duration(seconds: 10),
+              onTimeout: () {
+            child.kill();
+            return -1;
+          }),
+          expected);
+      await errors;
+      final frames = await replies;
+      expect(frames.length, expected == 0 ? 2 : 1);
+      expect(jsonDecode(frames.first)['resource'],
+          {'kind': 'stylesheet', 'limit': 16777216, 'key': 'book.css'});
+      if (expected == 0) expect(jsonDecode(frames.last)['png'], isNotEmpty);
+    }
+  });
+  test('桌面进程从 Dart 包逐个取资源，与文件模式逐像素一致', () async {
+    final String base = Directory.current.parent.parent.parent.path;
+    final String suffix = Platform.isWindows ? '.exe' : '';
+    final String exe = Platform.environment['FL_TEST_EXE'] ??
+        '$base/target/release/examples/fl_view_host$suffix';
+    final String fonts =
+        Platform.environment['FL_TEST_FONTS'] ?? '$base/conformance/fonts';
+    final Directory root = await Directory.systemTemp.createTemp('fl_assets_');
+    addTearDown(() => root.delete(recursive: true));
+    final Map<String, Uint8List> entries = {
+      'styles/main.css': utf8.encode(
+          '@font-face{font-family:X;src:url(../font.ttf)} body{font-family:X}'),
+      'font.ttf': await File('$fonts/files/NotoSerif.ttf').readAsBytes(),
+      '絵 a.svg': utf8.encode(
+          '<svg xmlns="http://www.w3.org/2000/svg" width="35" height="35"><rect width="35" height="35" fill="red"/></svg>'),
+    };
+    for (final entry in entries.entries) {
+      final file = File('${root.path}/${entry.key}');
+      await file.parent.create(recursive: true);
+      await file.writeAsBytes(entry.value);
+    }
+    final List<String> calls = [];
+    final package = FlSession(await PreviewTransport.start(
+        executable: exe,
+        read: (kind, key, limit) async {
+          calls.add('$kind/$key');
+          expect(entries[key]?.length ?? 0, lessThanOrEqualTo(limit));
+          return entries[key];
+        }));
+    addTearDown(package.close);
+    final disk = FlSession(
+        await PreviewTransport.start(executable: exe, resourceRoot: root.path));
+    addTearDown(disk.close);
+    const html =
+        '<!doctype html><link rel="stylesheet" href="missing.css"><link rel="stylesheet" href="styles/main.css"><body>Hello<img src="絵%20a.svg"><img src="../denied.svg">';
+    const settings = FlSettings(size: ui.Size(200, 140));
+    final a = await package.load(html, settings);
+    addTearDown(a.image.dispose);
+    final b = await disk.load(html, settings);
+    addTearDown(b.image.dispose);
+    Future<Uint8List> pixels(FlRaster page) async =>
+        (await page.image.toByteData())!.buffer.asUint8List();
+    expect(await pixels(a), orderedEquals(await pixels(b)));
+    expect(
+        calls,
+        containsAll([
+          'stylesheet/missing.css',
+          'stylesheet/styles/main.css',
+          'font/font.ttf',
+          'image/絵 a.svg'
+        ]));
+    expect(calls.any((s) => s.contains('denied')), isFalse);
+    entries.remove('絵 a.svg');
+    final c = await package.load(html, settings);
+    addTearDown(c.image.dispose);
+    expect(await pixels(c), isNot(orderedEquals(await pixels(b))));
+  });
   test('启动真实 Rust 会话，更新正文、方向和字号，校验点击、搜索及旧版本拒绝', () async {
     final String base = Directory.current.parent.parent.parent.path;
     final String suffix = Platform.isWindows ? '.exe' : '';

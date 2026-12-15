@@ -27,6 +27,7 @@ impl<'a> LayoutContext<'a> {
                     dpr: cfg.device_pixel_ratio,
                     viewport,
                 },
+                env.resources,
             ),
             rotated: BTreeMap::new(),
             general: BTreeMap::new(),

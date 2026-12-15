@@ -718,6 +718,7 @@ pub(crate) fn layout_scene(
         mode,
         embed,
         None,
+        None,
     )
     .map(|(output, scene, _)| (output, scene))
 }
@@ -735,6 +736,7 @@ pub(crate) fn layout_scene_paged(
         crate::subframe::FrameRequest<'_>,
     ) -> Result<Option<crate::subframe::Subframe>, String>,
     page: Option<&crate::paged::PageModel>,
+    resources: Option<(&crate::local_resource::ResourceRoot, &std::path::Path)>,
 ) -> Result<(LayoutOutput, Scene, Vec<crate::paged::Page>), String> {
     // 子框架按（树序下标, 视口）缓存：多遍排版中视口不变的 iframe 只排一次，
     // 不重复消耗框架预算（`subframe::MAX_FRAMES`）。
@@ -763,6 +765,7 @@ pub(crate) fn layout_scene_paged(
             inputs,
             &mut cached_embed,
             page,
+            resources,
         )
     })
 }
@@ -835,6 +838,7 @@ fn layout_scene_pass(
     inputs: &PassInputs,
     embed: &mut Embed<'_>,
     page: Option<&crate::paged::PageModel>,
+    resources: Option<(&crate::local_resource::ResourceRoot, &std::path::Path)>,
 ) -> Result<page_reflow::PagedPass, String> {
     let root_id = source_dom
         .document_element()
@@ -849,6 +853,7 @@ fn layout_scene_pass(
     let anonymous = table_anon::expand(dom, styles);
     let (dom, styles) = anonymous.as_ref().map_or((dom, styles), |(d, s)| (d, s));
     let env = RunEnv {
+        resources,
         dom,
         styles,
         fonts,
@@ -908,6 +913,7 @@ fn layout_scene_pass(
 
 /// 一次排版的共同输入。
 pub(super) struct RunEnv<'e> {
+    resources: Option<(&'e crate::local_resource::ResourceRoot, &'e std::path::Path)>,
     dom: &'e DomTree,
     styles: &'e BTreeMap<NodeId, ComputedStyle>,
     fonts: &'e FontRegistry,

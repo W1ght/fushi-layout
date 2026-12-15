@@ -198,15 +198,27 @@ pub fn render_host_frame(
     opts: &RenderOptions,
     axes: &Axes<'_>,
 ) -> Result<HostFrame, String> {
-    let (layout, styled, scene) = layout_with_styles(
-        document,
-        base_dir,
-        opts,
-        axes,
-        RasterMode::Portable,
-        None,
-        None,
-    )?;
+    let root =
+        crate::local_resource::ResourceRoot::new(opts.resource_root.as_deref().unwrap_or(base_dir));
+    render_host_frame_in(document, base_dir, opts, axes, root)
+}
+
+/// 显式资源根覆盖 opts.resource_root，包内基准目录相对包根。
+pub fn render_host_frame_in(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    root: crate::local_resource::ResourceRoot,
+) -> Result<HostFrame, String> {
+    check_matrix(opts, axes)?;
+    let env = FrameEnv::with_root(axes, RasterMode::Portable, opts, root)?;
+    let frames = Frames::Static {
+        ancestors: Vec::new(),
+        sandbox: crate::subframe::Sandbox::NONE,
+    };
+    let (layout, styled, scene) =
+        env.layout_document(document, base_dir, opts, &frames, FontRegistry::new())?;
     let canvas_prefix = scene.canvas_prefix;
     let frame = scene.frame(
         [opts.viewport_width, opts.viewport_height],
@@ -552,6 +564,22 @@ impl<'a> FrameEnv<'a> {
         opts: &RenderOptions,
         base_dir: &Path,
     ) -> Result<Self, String> {
+        Self::with_root(
+            axes,
+            raster,
+            opts,
+            crate::local_resource::ResourceRoot::new(
+                opts.resource_root.as_deref().unwrap_or(base_dir),
+            ),
+        )
+    }
+
+    fn with_root(
+        axes: &'a Axes<'a>,
+        raster: RasterMode,
+        opts: &RenderOptions,
+        root: crate::local_resource::ResourceRoot,
+    ) -> Result<Self, String> {
         let hyphenation = match &opts.hyphen_data_dir {
             Some(dir) => HyphenationRegistry::builtin_with_dir(dir)?,
             None => HyphenationRegistry::builtin(),
@@ -561,9 +589,7 @@ impl<'a> FrameEnv<'a> {
             raster,
             hyphenation,
             frames_left: Cell::new(crate::subframe::MAX_FRAMES),
-            root: crate::local_resource::ResourceRoot::new(
-                opts.resource_root.as_deref().unwrap_or(base_dir),
-            ),
+            root,
         })
     }
 
@@ -662,7 +688,8 @@ impl<'a> FrameEnv<'a> {
             viewport,
             page_model,
         };
-        self.settle_containers(&style_engine, &mut styled, opts)?;
+        self.settle_containers(base_dir, &style_engine, &mut styled, opts)?;
+        style_engine.resolve_host_images(&mut styled.styles, base_dir);
         Ok(styled)
     }
 
@@ -675,6 +702,7 @@ impl<'a> FrameEnv<'a> {
     /// 也就不必消耗子框架预算（`subframe::MAX_FRAMES`）。最终排版由 [`Self::layout_styled`] 完成。
     fn settle_containers(
         &self,
+        base_dir: &Path,
         engine: &StyleEngine,
         styled: &mut Styled,
         opts: &RenderOptions,
@@ -697,6 +725,7 @@ impl<'a> FrameEnv<'a> {
                 self.raster,
                 &mut |_| Ok(None),
                 styled.page_model.as_ref(),
+                Some((&self.root, base_dir)),
             )?;
             let measured =
                 measure_containers(&styled.dom, &styled.styles, &output.layout_dump.root);
@@ -762,6 +791,7 @@ impl<'a> FrameEnv<'a> {
                 self.raster,
                 &mut embed,
                 page_model.as_ref(),
+                Some((&self.root, base_dir)),
             )?
         };
         for (key, font) in std::mem::take(&mut scene.foreign_fonts) {
@@ -836,15 +866,21 @@ impl<'a> FrameEnv<'a> {
                         },
                     ),
                     FrameSource::File(path) => {
-                        let normalized = crate::subframe::normalized(&path);
+                        let Some(normalized) = self
+                            .root
+                            .key(&path, crate::local_resource::MAX_DOCUMENT_BYTES)
+                        else {
+                            return Ok(None);
+                        };
                         if !crate::subframe::recursion_allowed(&normalized, ancestors) {
                             return Ok(None);
                         }
                         // 子框架文档同样限定在资源根之下（UNC、设备路径、根外与超限的文件不加载）。
-                        let Some((bytes, _)) = self
-                            .root
-                            .read(&path, crate::local_resource::MAX_DOCUMENT_BYTES)
-                        else {
+                        let Some(bytes) = self.root.bytes(
+                            crate::local_resource::ResourceKind::Frame,
+                            &normalized,
+                            crate::local_resource::MAX_DOCUMENT_BYTES,
+                        ) else {
                             return Ok(None);
                         };
                         let html = String::from_utf8_lossy(

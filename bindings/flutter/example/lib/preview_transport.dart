@@ -1,27 +1,35 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:fushi_layout/session.dart';
+
+/// 回调仅从当前包的条目表读取，按 limit 限制解压大小。缺失时返回 null。
+typedef ReadResource = Future<Uint8List?> Function(
+    String kind, String key, int limit);
 
 /// 桌面调试桥。只启动随示例一起打包的可执行文件，不解析 shell 命令。
 final class PreviewTransport implements FlTransport {
-  PreviewTransport._(this._child)
+  PreviewTransport._(this._child, this._read)
       : _responses = StreamIterator<String>(_child.stdout
             .transform(utf8.decoder)
             .transform(const LineSplitter())) {
     _child.stderr.drain<void>();
   }
   final Process _child;
+  final ReadResource? _read;
   final StreamIterator<String> _responses;
   bool _ended = false;
   static Future<PreviewTransport> start(
-      {String? executable, String? resourceRoot}) async {
+      {String? executable, String? resourceRoot, ReadResource? read}) async {
     final String base = File(Platform.resolvedExecutable).parent.path;
     final String exe = executable ?? '$base/fl_view_host.exe';
     final String fonts = resourceRoot ?? '$base/fonts';
     if (!File(exe).isAbsolute || !Directory(fonts).isAbsolute)
       throw ArgumentError('预览需要绝对路径');
-    return PreviewTransport._(await Process.start(exe, [fonts]));
+    if (read != null && resourceRoot != null) throw ArgumentError('资源根与包回调互斥');
+    return PreviewTransport._(
+        await Process.start(exe, [read == null ? fonts : '--package']), read);
   }
 
   @override
@@ -32,10 +40,36 @@ final class PreviewTransport implements FlTransport {
     try {
       _child.stdin.add(line);
       await _child.stdin.flush();
-      if (!await _responses.moveNext().timeout(const Duration(seconds: 30))) {
-        throw StateError('预览进程退出');
+      final Stopwatch elapsed = Stopwatch()..start();
+      Duration left() => const Duration(seconds: 30) - elapsed.elapsed;
+      int remaining = 128 * 1024 * 1024;
+      int requests = 0;
+      while (await _responses.moveNext().timeout(left())) {
+        final Map<String, dynamic> reply =
+            jsonDecode(_responses.current) as Map<String, dynamic>;
+        if (!reply.containsKey('resource')) return reply;
+        final ReadResource? read = _read;
+        if (read == null || reply['protocol'] != 1 || ++requests > 512) {
+          throw const FormatException('预览资源请求无效或过多');
+        }
+        final Map<String, dynamic> request =
+            reply['resource'] as Map<String, dynamic>;
+        final int limit = (request['limit'] as int).clamp(0, remaining);
+        final Uint8List? bytes = await read(
+                request['kind'] as String, request['key'] as String, limit)
+            .timeout(left());
+        if (bytes != null && bytes.length > limit)
+          throw const FormatException('预览资源超限');
+        final ByteData header = ByteData(4)
+          ..setUint32(0, bytes?.length ?? 0xffffffff, Endian.little);
+        _child.stdin.add(header.buffer.asUint8List());
+        if (bytes != null) {
+          _child.stdin.add(bytes);
+          remaining -= bytes.length;
+        }
+        await _child.stdin.flush().timeout(left());
       }
-      return jsonDecode(_responses.current) as Map<String, dynamic>;
+      throw StateError('预览进程退出');
     } catch (_) {
       _ended = true;
       _child.kill();

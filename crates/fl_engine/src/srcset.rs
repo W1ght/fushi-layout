@@ -7,7 +7,7 @@
 //! - `w` 描述符的密度为宽度 ÷ `sizes` 求得的源尺寸，缺省 `sizes` 为 100vw；
 //! - 有 `w` 描述符时不把 `src` 作为 1x 候选；已有 1x 候选时 `src` 也不加入。
 //!
-//! `<video poster>` 同样在这里解析为来源（密度 1）。只接受 `data:image/` 资源。
+//! `<video poster>` 同样在这里解析为来源（密度 1）。宿主模式也解析选中的包内或本地图片。
 //! https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/core/html/parser/html_srcset_parser.cc
 
 use crate::dom::{DomTree, NodeId, NodeKind};
@@ -43,24 +43,35 @@ struct Candidate {
 }
 
 /// 对文档中所有 `img` 与带 poster 的 `video` 选图。
-pub(crate) fn select_all(dom: &DomTree, env: Env) -> BTreeMap<NodeId, Selected> {
+pub(crate) fn select_all(
+    dom: &DomTree,
+    env: Env,
+    resources: Option<(&crate::local_resource::ResourceRoot, &std::path::Path)>,
+) -> BTreeMap<NodeId, Selected> {
     let mut out = BTreeMap::new();
+    // 同一图片重复引用时也计入展开预算。
+    let mut remaining = 32 * 1024 * 1024;
     for node in &dom.nodes {
         let NodeKind::Element { tag, .. } = &node.kind else {
             continue;
         };
         let picked = match tag.as_str() {
             "img" => select_img(dom, node.id, env),
-            "video" => dom
-                .attr(node.id, "poster")
-                .filter(|p| is_data_image(p))
-                .map(|p| Selected {
-                    url: p.trim().to_owned(),
-                    density: 1.,
-                }),
+            "video" => dom.attr(node.id, "poster").map(|p| Selected {
+                url: p.trim().to_owned(),
+                density: 1.,
+            }),
             _ => None,
         };
-        if let Some(sel) = picked {
+        if let Some(mut sel) = picked {
+            if !is_data_image(&sel.url) {
+                let Some(url) =
+                    resources.and_then(|(root, dir)| root.image(dir, &sel.url, &mut remaining))
+                else {
+                    continue;
+                };
+                sel.url = url;
+            }
             out.insert(node.id, sel);
         }
     }
@@ -160,9 +171,6 @@ fn pick(candidates: Vec<Candidate>, source_size: f64, dpr: f64) -> Option<Select
     }
     let winner = selection_logic(&deduped.iter().map(|(d, _)| *d).collect::<Vec<_>>(), dpr);
     let (density, c) = deduped.into_iter().nth(winner)?;
-    if !is_data_image(&c.url) {
-        return None;
-    }
     Some(Selected {
         url: c.url,
         density,

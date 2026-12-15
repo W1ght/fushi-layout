@@ -2,7 +2,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use fl_host::{
     endpoint::{Endpoint, PROTOCOL},
-    Error,
+    Error, ResourceKind, ResourceProvider,
 };
 use serde_json::{json, Value};
 use std::{
@@ -41,17 +41,61 @@ fn execute(host: &mut Endpoint, line: &[u8]) -> Result<Value, Error> {
     Ok(reply.metadata)
 }
 
+// 只在预览进程的单线程串行命令中使用。回调期间没有其它命令在读取 stdin。
+struct Package;
+
+impl ResourceProvider for Package {
+    fn read(&self, kind: ResourceKind, key: &str, max: u64) -> Option<Vec<u8>> {
+        let kind = match kind {
+            ResourceKind::Stylesheet => "stylesheet",
+            ResourceKind::Font => "font",
+            ResourceKind::Image => "image",
+            ResourceKind::Frame => "frame",
+            ResourceKind::Audio => "audio",
+            ResourceKind::Script => "script",
+        };
+        let request = json!({"protocol":PROTOCOL, "resource":{"kind":kind,"key":key,"limit":max}});
+        // 协议失步时不能把二进制内容重新解释为下一条命令。
+        match exchange(&request, max) {
+            Ok(data) => data,
+            Err(_) => std::process::exit(2),
+        }
+    }
+}
+
+fn exchange(request: &Value, max: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut output = io::stdout().lock();
+    serde_json::to_writer(&mut output, request)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
+    let mut input = io::stdin().lock();
+    let mut header = [0; 4];
+    input.read_exact(&mut header)?;
+    let size = u32::from_le_bytes(header);
+    if size == u32::MAX {
+        return Ok(None);
+    }
+    if u64::from(size) > max {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = vec![0; size as usize];
+    input.read_exact(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
 fn main() -> io::Result<()> {
     let root = std::env::args_os()
         .nth(1)
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let mut host = Endpoint::new(Path::new(&root)).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
+    let mut host = if root == "--package" {
+        Endpoint::package(std::sync::Arc::new(Package))
+    } else {
+        Endpoint::new(Path::new(&root)).map_err(|_| io::ErrorKind::InvalidInput)?
+    };
     loop {
         let mut line = Vec::new();
-        let n = input
-            .by_ref()
+        let n = io::stdin()
+            .lock()
             .take(1_048_577)
             .read_until(b'\n', &mut line)?;
         if n == 0 {
@@ -65,6 +109,7 @@ fn main() -> io::Result<()> {
             Err(error) => json!({"error":error_code(&error)}),
         };
         result["protocol"] = json!(PROTOCOL);
+        let mut output = io::stdout().lock();
         serde_json::to_writer(&mut output, &result)?;
         output.write_all(b"\n")?;
         output.flush()?;

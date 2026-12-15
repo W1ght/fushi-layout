@@ -25,10 +25,36 @@ pub const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
 /// 单个本地字体文件的字节上限（CJK 字体集合可达上百 MB）。
 pub const MAX_FONT_BYTES: u64 = 256 * 1024 * 1024;
 
-/// 一次渲染的资源根（已规范化）。根目录本身不可用（不存在、不是普通本地路径）时拒绝一切本地资源。
-#[derive(Debug, Clone)]
+/// 资源用途。宿主可按类型进一步限制可访问的条目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceKind {
+    Stylesheet,
+    Font,
+    Image,
+    Frame,
+    Audio,
+    Script,
+}
+
+/// 仅接收相对包根的规范键。实现方须在解压或分配前限制大小，且同一文档内内容应稳定。
+pub trait ResourceProvider: Send + Sync {
+    fn read(&self, kind: ResourceKind, key: &str, max_bytes: u64) -> Option<Vec<u8>>;
+}
+
+/// 文件根与宿主包互斥。包内资源不可交给文件系统。
+#[derive(Clone)]
 pub struct ResourceRoot {
     canonical: Option<PathBuf>,
+    provider: Option<std::sync::Arc<dyn ResourceProvider>>,
+    images: bool,
+}
+
+impl std::fmt::Debug for ResourceRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResourceRoot")
+            .field("package", &self.is_package())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ResourceRoot {
@@ -38,7 +64,99 @@ impl ResourceRoot {
             .then(|| root.canonicalize().ok())
             .flatten()
             .filter(|c| c.is_dir());
-        Self { canonical }
+        Self {
+            canonical,
+            provider: None,
+            images: false,
+        }
+    }
+
+    /// 显式启用宿主本地图片。返回经校验的基准目录和资源根。
+    pub fn directory(dir: &Path) -> Option<(PathBuf, Self)> {
+        let mut root = Self::new(dir);
+        root.images = true;
+        Some((root.canonical.clone()?, root))
+    }
+
+    pub fn package(provider: std::sync::Arc<dyn ResourceProvider>) -> Self {
+        Self {
+            canonical: None,
+            provider: Some(provider),
+            images: true,
+        }
+    }
+
+    pub(crate) fn host_images(&self) -> bool {
+        self.images
+    }
+
+    pub(crate) fn is_package(&self) -> bool {
+        self.provider.is_some()
+    }
+
+    pub(crate) fn key(&self, path: &Path, max: u64) -> Option<PathBuf> {
+        if !self.is_package() {
+            return self.check(path, max);
+        }
+        let mut key = PathBuf::new();
+        for c in path.components() {
+            match c {
+                Component::Normal(name) if !name.to_str()?.contains([':', '\\', '\0']) => {
+                    key.push(name)
+                }
+                Component::CurDir => (),
+                Component::ParentDir if key.pop() => (),
+                _ => return None,
+            }
+        }
+        (!key.as_os_str().is_empty()).then_some(key)
+    }
+
+    pub(crate) fn bytes(&self, kind: ResourceKind, path: &Path, max: u64) -> Option<Vec<u8>> {
+        match &self.provider {
+            None => self.read(path, max).map(|(bytes, _)| bytes),
+            Some(provider) => {
+                let key = self.key(path, max)?;
+                let bytes = provider.read(kind, &key.to_str()?.replace('\\', "/"), max)?;
+                (bytes.len() as u64 <= max).then_some(bytes)
+            }
+        }
+    }
+
+    /// 静态会话仅提供脚本和音频原始字节，执行与播放由调用方控制。
+    pub fn media(&self, kind: ResourceKind, dir: &Path, href: &str) -> Option<Vec<u8>> {
+        if !matches!(kind, ResourceKind::Audio | ResourceKind::Script)
+            || crate::data_url::is_remote_or_unsupported_scheme(href)
+        {
+            return None;
+        }
+        self.bytes(
+            kind,
+            &crate::style::resolve_local_path(dir, href),
+            MAX_DOCUMENT_BYTES,
+        )
+    }
+
+    pub(crate) fn image(&self, dir: &Path, href: &str, remaining: &mut u64) -> Option<String> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        if !self.images || crate::data_url::is_remote_or_unsupported_scheme(href) {
+            return None;
+        }
+        let path = crate::style::resolve_local_path(dir, href);
+        if *remaining == 0 {
+            return None;
+        }
+        let bytes = self.bytes(
+            ResourceKind::Image,
+            &path,
+            (*remaining).min(crate::images::MAX_BYTES as u64),
+        )?;
+        *remaining -= bytes.len() as u64;
+        let mime = crate::images::mime(&bytes, &path)?;
+        Some(format!(
+            "data:image/{mime};base64,{}",
+            STANDARD.encode(bytes)
+        ))
     }
 
     /// 把 `href`（相对 `base_dir` 的路径或 `file:///` URL）解析为资源根之下、不超过 `max_bytes` 的
@@ -95,6 +213,22 @@ mod tests {
         std::fs::write(dir.join("root/sub/b.css"), "b{}").unwrap();
         std::fs::write(dir.join("outside.css"), "x{}").unwrap();
         dir
+    }
+
+    #[test]
+    fn package_enforces_limits_even_when_provider_ignores_them() {
+        struct Oversize;
+        impl ResourceProvider for Oversize {
+            fn read(&self, _: ResourceKind, _: &str, _: u64) -> Option<Vec<u8>> {
+                Some(vec![1, 2, 3])
+            }
+        }
+        let root = ResourceRoot::package(std::sync::Arc::new(Oversize));
+        assert!(root.bytes(ResourceKind::Font, Path::new("f"), 2).is_none());
+        assert!(root.read(Path::new("Cargo.toml"), u64::MAX).is_none());
+        assert!(root
+            .resolve(Path::new("."), "Cargo.toml", u64::MAX)
+            .is_none());
     }
 
     #[test]

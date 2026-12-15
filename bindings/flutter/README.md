@@ -40,3 +40,11 @@ cargo run --locked -p fl_host --example flutter_fixture
 ```
 
 另见[离屏性能试验](../../docs/display.md)。截图测试通过仅涵盖仓库里的两个示例，不能替代 Android TalkBack、iOS VoiceOver、Impeller 最终帧和产品交互测试。
+
+## 按需取包内资源
+
+给 `PreviewTransport.start` 传入 `read` 可启用包模式，不能同时指定 `resourceRoot`。回调按用途和规范键查宿主自己的条目表，缺失返回 null。不要用键拼接文件路径。每个包单独创建会话，回调内不能等待同一会话的排队命令。默认预览窗口沿用随包字体目录。
+
+桌面程序的 `--package` 模式在一条命令执行期间可以逐行发出 resource 请求，带 kind、key 和 limit。每次响应先给四字节小端无符号长度，随后紧跟二进制正文，无额外换行。0xffffffff 代表缺失，0 代表空文件。Dart 每条命令最多响应 512 次、合计 128 MiB，等待回复和回调共用 30 秒。协议错误终止预览进程。此协议仅用于桌面联调，正式移动端 ABI 另行评审。
+
+[联调测试](example/tool/live_session_test.dart)用同一份字体、CSS 和带空格的日文文件名分别走 Dart 回调和目录，比较最终 RGBA，并确认缺图后发生像素变化。

@@ -6,10 +6,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{
-    ops::Range,
-    path::{Path, PathBuf},
-};
+use std::{ops::Range, path::Path};
 
 pub const PROTOCOL: u32 = 1;
 
@@ -136,19 +133,24 @@ impl Snapshot {
 
 pub struct Endpoint {
     session: Session,
-    root: PathBuf,
+    root: crate::Resources,
 }
 
 impl Endpoint {
     pub fn new(root: &Path) -> Result<Self, Error> {
-        let root = root.canonicalize().map_err(|_| Error::InvalidRoot)?;
-        if !root.is_dir() {
-            return Err(Error::InvalidRoot);
-        }
+        let root = crate::Resources::directory(root)?;
         Ok(Self {
             session: Session::default(),
             root,
         })
+    }
+
+    /// 资源提供方由宿主指定，协议内的文档无法更改。
+    pub fn package(provider: std::sync::Arc<dyn crate::ResourceProvider>) -> Self {
+        Self {
+            session: Session::default(),
+            root: crate::Resources::package(provider),
+        }
     }
 
     /// 每个请求都检查协议版本，错误不包含输入正文或本机路径。
@@ -163,7 +165,7 @@ impl Endpoint {
         match cmd {
             Request::Load { html, view } => {
                 self.session
-                    .load_with(&html, &self.root, view.checked()?, Self::frame)
+                    .load_in(&html, self.root.clone(), view.checked()?, Self::frame)
             }
             Request::Reflow { version, view } => {
                 self.session

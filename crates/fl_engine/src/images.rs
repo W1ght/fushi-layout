@@ -4,6 +4,18 @@
 
 #[path = "image_decode.rs"]
 mod decode;
+
+pub(crate) fn mime(bytes: &[u8], path: &std::path::Path) -> Option<&'static str> {
+    use decode::Kind;
+    match decode::sniff(bytes) {
+        Some(Kind::Png) => Some("png"),
+        Some(Kind::Gif) => Some("gif"),
+        Some(Kind::Jpeg) => Some("jpeg"),
+        Some(Kind::WebP) => Some("webp"),
+        None if path.extension()?.eq_ignore_ascii_case("svg") => Some("svg+xml"),
+        None => None,
+    }
+}
 #[path = "image_jpeg_progressive.rs"]
 mod jpeg_progressive;
 #[path = "image_sampling.rs"]
