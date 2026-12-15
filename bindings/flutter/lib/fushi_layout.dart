@@ -1,0 +1,248 @@
+/// Flutter 宿主原型。正文位图由调用者持有，生命周期必须覆盖控件使用时间。
+library;
+
+import 'dart:ui' as ui;
+import 'package:flutter/widgets.dart';
+import 'package:flutter/semantics.dart';
+
+typedef FlVersion = ({int document, int revision});
+typedef FlTap = void Function(FlVersion version, Offset cssPoint);
+
+/// 只携带可朗读内容与元素路径。宿主负责在用户激活时校验版本和导航权限。
+final class FlReadingNode {
+  const FlReadingNode._(
+      this.label, this.path, this.bounds, this.role, this.level);
+  final String label, path, role;
+  final int level;
+  final Rect bounds;
+  factory FlReadingNode.fromJson(Object? entry) {
+    if (entry
+        case {
+          'label': String label,
+          'path': String path,
+          'role': String role,
+          'level': int level,
+          'rect': {'x': num x, 'y': num y, 'width': num w, 'height': num h}
+        }) {
+      if (label.trim().isNotEmpty &&
+          const {'text', 'link', 'image', 'heading'}.contains(role) &&
+          (role == 'heading' ? level >= 1 && level <= 6 : level == 0) &&
+          w > 0 &&
+          h > 0 &&
+          [x, y, w, h, x + w, y + h].every((num n) => n.isFinite)) {
+        return FlReadingNode._(
+            label,
+            path,
+            Rect.fromLTWH(
+                x.toDouble(), y.toDouble(), w.toDouble(), h.toDouble()),
+            role,
+            level);
+      }
+    }
+    throw const FormatException('无效的阅读节点');
+  }
+}
+
+/// 解析帧元数据，在第一帧之前拒绝错误协议、缩放和尺寸。
+final class FlRaster {
+  FlRaster.fromFrame(this.version, this.image, Map<String, dynamic> frame) {
+    if (frame['schema'] != 'fl-display/2' ||
+        version.document <= 0 ||
+        version.revision < 0) {
+      throw const FormatException('不支持的绘制帧或文档版本');
+    }
+    if (frame['viewport'] case [num w, num h]) {
+      final Object? d = frame['dpr'];
+      if (d is num &&
+          d.isFinite &&
+          d > 0 &&
+          w.isFinite &&
+          h.isFinite &&
+          w > 0 &&
+          h > 0 &&
+          (w * d).isFinite &&
+          (h * d).isFinite &&
+          (w * d).round() == image.width &&
+          (h * d).round() == image.height) {
+        size = Size(w.toDouble(), h.toDouble());
+        dpr = d.toDouble();
+        final Object? nodes = frame['semantics'] ?? const [];
+        if (nodes is! List) throw const FormatException('阅读节点应为数组');
+        semantics =
+            List<FlReadingNode>.unmodifiable(nodes.map(FlReadingNode.fromJson));
+        return;
+      }
+    }
+    throw const FormatException('绘制帧与位图尺寸不符');
+  }
+  final FlVersion version;
+  final ui.Image image;
+  late final List<FlReadingNode> semantics;
+  late final Size size;
+  late final double dpr;
+}
+
+/// 仅接收 fl_host.overlay_commands 的平面高亮子集。一个层一次合成，重叠不加深。
+final class FlOverlay {
+  FlOverlay._(this.version, this._layers);
+  final FlVersion version;
+  final List<({Color color, Path path})> _layers;
+
+  factory FlOverlay.fromCommands(FlVersion version, List<dynamic> commands) {
+    final List<({Color color, Path path})> layers = [];
+    Path? path;
+    Color? color;
+    double opacity = 0;
+    for (final dynamic op in commands) {
+      switch (op) {
+        case {'op': 'push', 'opacity': num alpha}
+            when path == null && alpha >= 0 && alpha <= 1:
+          opacity = alpha.toDouble();
+          path = Path();
+          color = null;
+        case {
+              'op': 'box',
+              'rect': {'x': num x, 'y': num y, 'width': num w, 'height': num h},
+              'color': [int r, int g, int b, 255]
+            }
+            when path != null:
+          if (![x, y, w, h, x + w, y + h].every((num n) => n.isFinite) ||
+              w < 0 ||
+              h < 0 ||
+              [r, g, b].any((int n) => n < 0 || n > 255)) {
+            throw const FormatException('高亮矩形或颜色无效');
+          }
+          final Color next = Color.fromARGB((255 * opacity).round(), r, g, b);
+          if (color != null && color != next)
+            throw const FormatException('同层颜色不一致');
+          color = next;
+          path.addRect(Rect.fromLTWH(
+              x.toDouble(), y.toDouble(), w.toDouble(), h.toDouble()));
+        case {'op': 'pop'} when path != null && color != null:
+          layers.add((color: color, path: path));
+          path = null;
+        default:
+          throw const FormatException('高亮命令序列无效');
+      }
+    }
+    if (path != null) throw const FormatException('高亮图层未闭合');
+    return FlOverlay._(version, layers);
+  }
+}
+
+class FlView extends StatefulWidget {
+  const FlView(
+      {super.key,
+      required this.raster,
+      this.overlay,
+      this.onTap,
+      this.onLongPress,
+      this.onActivateLink,
+      this.controller});
+  final FlRaster raster;
+  final FlOverlay? overlay;
+  final FlTap? onTap;
+  final FlTap? onLongPress;
+  final void Function(FlVersion version, String path)? onActivateLink;
+  final TransformationController? controller;
+  @override
+  State<FlView> createState() => _FlViewState();
+}
+
+class _FlViewState extends State<FlView> {
+  final TransformationController _local = TransformationController();
+  TransformationController get _controller => widget.controller ?? _local;
+  @override
+  void didUpdateWidget(FlView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.raster.version.document != widget.raster.version.document &&
+        widget.controller == null) {
+      _local.value = Matrix4.identity();
+    }
+  }
+
+  @override
+  void dispose() {
+    _local.dispose();
+    super.dispose();
+  }
+
+  void _point(Offset local, FlTap? callback) {
+    final Offset css = _controller.toScene(local);
+    if (widget.raster.size.contains(css))
+      callback?.call(widget.raster.version, css);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final FlRaster page = widget.raster;
+    final FlOverlay? overlay = widget.overlay;
+    if (overlay != null && overlay.version != page.version)
+      throw StateError('高亮与帧的版本不同');
+    return GestureDetector(
+      key: ValueKey<FlVersion>(page.version),
+      excludeFromSemantics: true,
+      onTapUp: widget.onTap == null
+          ? null
+          : (TapUpDetails d) => _point(d.localPosition, widget.onTap),
+      onLongPressStart: widget.onLongPress == null
+          ? null
+          : (LongPressStartDetails d) =>
+              _point(d.localPosition, widget.onLongPress),
+      child: InteractiveViewer(
+        constrained: false,
+        alignment: Alignment.topLeft,
+        transformationController: _controller,
+        minScale: 1,
+        maxScale: 5,
+        child: SizedBox.fromSize(
+            size: page.size,
+            child: ClipRect(
+                child: Stack(fit: StackFit.expand, children: [
+              RepaintBoundary(
+                  child: RawImage(
+                      image: page.image,
+                      scale: page.dpr,
+                      fit: BoxFit.none,
+                      alignment: Alignment.topLeft,
+                      filterQuality: FilterQuality.low)),
+              if (overlay != null)
+                IgnorePointer(
+                    child: CustomPaint(painter: _HighlightPainter(overlay))),
+              for (final (int i, FlReadingNode node) in page.semantics.indexed)
+                Positioned.fromRect(
+                    rect: node.bounds,
+                    child: Semantics(
+                      container: true,
+                      sortKey: OrdinalSortKey(i.toDouble()),
+                      label: node.label,
+                      headingLevel: node.role == 'heading' ? node.level : null,
+                      link: node.role == 'link',
+                      image: node.role == 'image',
+                      onTap: node.role == 'link' &&
+                              widget.onActivateLink != null
+                          ? () =>
+                              widget.onActivateLink!(page.version, node.path)
+                          : null,
+                      child: const SizedBox.expand(),
+                    )),
+            ]))),
+      ),
+    );
+  }
+}
+
+class _HighlightPainter extends CustomPainter {
+  _HighlightPainter(this.overlay);
+  final FlOverlay overlay;
+  @override
+  void paint(Canvas canvas, Size size) {
+    for (final layer in overlay._layers) {
+      canvas.drawPath(layer.path, Paint()..color = layer.color);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_HighlightPainter oldDelegate) =>
+      overlay != oldDelegate.overlay;
+}
