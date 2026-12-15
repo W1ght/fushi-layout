@@ -62,3 +62,12 @@ fn sentence_crosses_inline_boundaries_but_not_paragraphs() {
     assert_eq!(text.sentence(5), Some(4..7));
     assert_eq!(text.sentence(7), None);
 }
+
+#[test]
+fn visibility_inherits_but_descendants_can_restore_it() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let mut s = Session::default();
+    let html = r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>body{font-family:var(--fl-font-japanese)}</style><p>一<span style="visibility:hidden">隠<span style="visibility:visible">二</span></span>三</p>"#;
+    let v = s.load(html, &root, View::default()).unwrap();
+    assert_eq!(s.snapshot(v).unwrap().text.body.value, "一二三");
+}

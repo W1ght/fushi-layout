@@ -1,11 +1,13 @@
 //! 静态文档会话原型，公共契约评审见 #144。所有操作由所属窗口串行调用。
+pub mod overlay;
+pub mod semantics;
 pub mod text;
 use fl_engine::{
     dom::{DomTree, ParsedDocument},
     fonts::FontRegistry,
     frame::Frame,
     layout::LayoutOutput,
-    pipeline::{render_parsed_frame, Axes},
+    pipeline::{render_host_frame, Axes, HostFrame},
     style::MatrixInjection,
     RenderOptions,
 };
@@ -33,6 +35,7 @@ pub enum Error {
     Exhausted,
     InvalidRoot,
     InvalidPoint,
+    InvalidRange,
     QueueFull,
     Render(String),
 }
@@ -102,10 +105,14 @@ fn render(
         theme: &view.theme,
         scale: view.scale,
     };
-    let (layout, fonts, frame) =
-        render_parsed_frame(parsed.clone(), root, &opts, &axes).map_err(Error::Render)?;
+    let HostFrame {
+        layout,
+        fonts,
+        frame,
+        styles,
+    } = render_host_frame(parsed.clone(), root, &opts, &axes).map_err(Error::Render)?;
     Ok(Snapshot {
-        text: text::Model::build(&parsed.dom, &layout.layout_dump.root),
+        text: text::Model::build(&parsed.dom, &layout.layout_dump.root, &styles),
         version,
         view,
         layout,

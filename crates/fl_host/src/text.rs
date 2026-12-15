@@ -1,7 +1,9 @@
 //! 在布局转储与源 DOM 间建立文本映射。宿主偏移与 DOM Range 一样按 UTF-16 计数。
 use crate::{Error, Session, Version};
 use fl_engine::dom::{DomTree, NodeId, NodeKind};
+use fl_engine::style::{ComputedStyle, Direction, TextCombineUpright, Visibility};
 use fl_tree::{BoxNode, Rect};
+use std::collections::BTreeMap;
 use std::{collections::HashMap, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -17,6 +19,13 @@ pub struct Span {
     pub range: Range<usize>,
     pub source: Position,
     pub rects: Vec<Rect>,
+    axis: Axis,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct Axis {
+    vertical: bool,
+    reversed: bool,
 }
 
 #[derive(Default, Debug)]
@@ -30,7 +39,7 @@ pub struct Text {
 }
 
 impl Text {
-    fn push(&mut self, value: &str, source: Position, rects: &[Rect]) {
+    fn push(&mut self, value: &str, source: Position, rects: &[Rect], axis: Axis) {
         let start = self.len;
         self.len += value.encode_utf16().count();
         self.value.push_str(value);
@@ -38,6 +47,7 @@ impl Text {
             range: start..self.len,
             source,
             rects: rects.to_vec(),
+            axis,
         });
     }
 
@@ -113,21 +123,43 @@ impl Text {
 pub struct Model {
     pub body: Text,
     pub ruby: Text,
+    pub semantics: Vec<crate::semantics::Entry>,
     paths: HashMap<NodeId, String>,
 }
 
 impl Model {
-    pub(crate) fn build(dom: &DomTree, root: &BoxNode) -> Self {
+    pub(crate) fn build(
+        dom: &DomTree,
+        root: &BoxNode,
+        styles: &BTreeMap<NodeId, ComputedStyle>,
+    ) -> Self {
         let mut model = Self::default();
         if let Some(id) = dom.document_element() {
-            model.walk(dom, id, root, false);
+            model.walk(dom, id, root, crate::semantics::Context::default(), styles);
         }
+        model.semantics.retain(|e| !e.label.trim().is_empty());
         model.body.finish_paragraph();
         model.ruby.finish_paragraph();
         model
     }
 
-    fn walk(&mut self, dom: &DomTree, id: NodeId, node: &BoxNode, annotation: bool) {
+    fn walk<'a>(
+        &mut self,
+        dom: &DomTree,
+        id: NodeId,
+        node: &'a BoxNode,
+        parent: crate::semantics::Context<'a>,
+        styles: &BTreeMap<NodeId, ComputedStyle>,
+    ) {
+        let style = styles.get(&id);
+        let visible = style.is_none_or(|s| s.visibility == Visibility::Visible);
+        let axis = style
+            .map(|s| Axis {
+                vertical: s.writing_mode.is_vertical()
+                    && s.text_combine_upright != TextCombineUpright::All,
+                reversed: s.direction == Direction::Rtl,
+            })
+            .unwrap_or_default();
         self.paths.insert(id, node.path.clone());
         let paragraph = matches!(
             node.tag.as_str(),
@@ -149,8 +181,9 @@ impl Model {
         if paragraph {
             self.body.finish_paragraph();
         }
-        let annotation = annotation || node.tag == "rt";
-        if node.tag == "br" && (node.rect.width > 0. || node.rect.height > 0.) {
+        let ctx = parent.enter(dom, id, node, paragraph, visible, &mut self.semantics);
+        let annotation = ctx.annotation;
+        if visible && node.tag == "br" && (node.rect.width > 0. || node.rect.height > 0.) {
             let text = if annotation {
                 &mut self.ruby
             } else {
@@ -164,6 +197,7 @@ impl Model {
                     offset: 0,
                 },
                 node.fragment_rects(),
+                axis,
             );
             text.finish_paragraph();
         }
@@ -175,10 +209,10 @@ impl Model {
                     if dom.attr(child, "data-fl-matrix-layer-order").is_none() =>
                 {
                     if let Some(next) = elements.next() {
-                        self.walk(dom, child, next, annotation)
+                        self.walk(dom, child, next, ctx, styles)
                     }
                 }
-                NodeKind::Text(_) => {
+                NodeKind::Text(_) if visible => {
                     if let Some(run) = runs.next_if(|run| run.node_index as usize == index) {
                         let text = if annotation {
                             &mut self.ruby
@@ -189,6 +223,7 @@ impl Model {
                             if cluster.rects.is_empty() || cluster.text.is_empty() {
                                 continue;
                             }
+                            ctx.append(&mut self.semantics, &cluster.text, &cluster.rects);
                             text.push(
                                 &cluster.text,
                                 Position {
@@ -197,6 +232,7 @@ impl Model {
                                     offset: cluster.offset,
                                 },
                                 &cluster.rects,
+                                axis,
                             );
                         }
                     }
@@ -219,6 +255,8 @@ pub struct Hit<'a> {
     pub href: Option<&'a str>,
     pub image: Option<&'a str>,
     pub position: Option<&'a Position>,
+    /// 距点击点更近的字素边界，偏移量沿用源 DOM 文本节点的 UTF-16 单位。
+    pub caret: Option<Position>,
 }
 
 impl Session {
@@ -244,6 +282,7 @@ impl Session {
             href: None,
             image: None,
             position: None,
+            caret: None,
         };
         let mut current = Some(id);
         while let Some(i) = current {
@@ -254,22 +293,38 @@ impl Session {
             }
             current = dom.node(i).parent;
         }
-        hit.position = snap
+        let span = snap
             .text
             .ruby
             .spans
             .iter()
             .chain(&snap.text.body.spans)
-            .find(|s| {
+            .find_map(|s| {
                 let p = &s.source.path;
-                (path.is_empty()
+                if !(path.is_empty()
                     || p == path
                     || p.strip_prefix(path).is_some_and(|v| v.starts_with('/')))
-                    && s.rects
-                        .iter()
-                        .any(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
-            })
-            .map(|s| &s.source);
+                {
+                    return None;
+                }
+                s.rects
+                    .iter()
+                    .find(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+                    .map(|r| (s, r))
+            });
+        if let Some((s, r)) = span {
+            hit.position = Some(&s.source);
+            let mut caret = s.source.clone();
+            let after = if s.axis.vertical {
+                y >= r.y + r.height / 2.
+            } else {
+                x >= r.x + r.width / 2.
+            };
+            if after != s.axis.reversed {
+                caret.offset += s.range.len() as u32;
+            }
+            hit.caret = Some(caret);
+        }
         Ok(Some(hit))
     }
 }

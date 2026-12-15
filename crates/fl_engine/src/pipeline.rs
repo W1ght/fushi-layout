@@ -182,6 +182,43 @@ pub fn render_frame(
     render_parsed_frame(dom.into(), base_dir, opts, axes)
 }
 
+/// 宿主一次取回绘制结果与同一轮级联的元素样式。样式按源节点索引，
+/// 字体族是绑定后的实例键，不写入 fl-tree 或 fl-display。
+pub struct HostFrame {
+    pub layout: LayoutOutput,
+    pub fonts: FontRegistry,
+    pub frame: Frame,
+    pub styles: BTreeMap<NodeId, ComputedStyle>,
+}
+
+pub fn render_host_frame(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+) -> Result<HostFrame, String> {
+    let (layout, styled, scene) = layout_with_styles(
+        document,
+        base_dir,
+        opts,
+        axes,
+        RasterMode::Portable,
+        None,
+        None,
+    )?;
+    let frame = scene.frame(
+        [opts.viewport_width, opts.viewport_height],
+        opts.device_pixel_ratio,
+        &styled.fonts,
+    )?;
+    Ok(HostFrame {
+        layout,
+        fonts: styled.fonts,
+        frame,
+        styles: styled.styles,
+    })
+}
+
 /// 生成绘制帧时也走同一套文档模式。
 pub fn render_parsed_frame(
     document: ParsedDocument,
@@ -461,6 +498,27 @@ fn layout(
     frames: Option<&[Option<SubframeDoc>]>,
     document_path: Option<&Path>,
 ) -> Result<(LayoutOutput, FontRegistry, Scene), String> {
+    layout_with_styles(
+        document,
+        base_dir,
+        opts,
+        axes,
+        raster,
+        frames,
+        document_path,
+    )
+    .map(|(layout, styled, scene)| (layout, styled.fonts, scene))
+}
+
+fn layout_with_styles(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    raster: RasterMode,
+    frames: Option<&[Option<SubframeDoc>]>,
+    document_path: Option<&Path>,
+) -> Result<(LayoutOutput, Styled, Scene), String> {
     check_matrix(opts, axes)?;
     let env = FrameEnv::new(axes, raster, opts, base_dir)?;
     let frames = match frames {
@@ -507,10 +565,10 @@ impl<'a> FrameEnv<'a> {
         opts: &RenderOptions,
         frames: &Frames<'_>,
         font_registry: FontRegistry,
-    ) -> Result<(LayoutOutput, FontRegistry, Scene), String> {
+    ) -> Result<(LayoutOutput, Styled, Scene), String> {
         let mut styled = self.cascade(document, base_dir, opts, font_registry, None)?;
         let (output, scene, _) = self.layout_styled(&mut styled, base_dir, opts, frames)?;
-        Ok((output, styled.fonts, scene))
+        Ok((output, styled, scene))
     }
 
     /// 按注入方式准备 DOM 与采纳样式表，再加载样式表并层叠（字体匹配之前）。给出 `page` 时
@@ -813,13 +871,14 @@ impl<'a> FrameEnv<'a> {
             viewport_height: height,
             ..opts.clone()
         };
-        let (out, fonts, scene) = self.layout_document(
+        let (out, styled, scene) = self.layout_document(
             document,
             &child_base,
             &child_opts,
             &child_frames,
             registry.sharing_files(),
         )?;
+        let fonts = styled.fonts;
         let frame = scene.frame(request.viewport, opts.device_pixel_ratio, &fonts)?;
         let faces = frame
             .fonts
