@@ -83,7 +83,7 @@ fn arg_animations<'js>(args: &[Value<'js>], idx: usize) -> String {
 /// `f` 收到 `None`。
 /// 布局失败时记一条脚本错误（每次失败只记一次），退回近似几何。
 ///
-/// 「任务」以宿主每次调用重设的墙钟截止时刻区分（每个宿主调用就是一次脚本任务）；同一任务里
+/// 「任务」以工作线程的宿主任务序号区分（每个宿主调用就是一次脚本任务；与墙钟是否执行无关）；同一任务里
 /// 排版次数到 `ScriptConfig::max_sync_layouts` 后沿用最近一次布局，并记一条错误。排完一次后
 /// 立即复查墙钟：排版是不经 QuickJS 轮询点的原生代码，超时要在这里就让会话作废。
 fn with_layout<R>(
@@ -103,7 +103,7 @@ fn with_layout<R>(
     let outcome = cache.refresh(
         epoch,
         animations,
-        guard.deadline.get(),
+        guard.task.get(),
         max,
         provider.as_ref(),
         &inner.dom,

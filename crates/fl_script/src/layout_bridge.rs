@@ -23,7 +23,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
-use std::time::Instant;
 
 use serde::Serialize;
 
@@ -170,8 +169,8 @@ pub(crate) struct LayoutCache {
     snapshot: Option<LayoutSnapshot>,
     /// 最近一次布局失败的原因（失败时退回近似几何，原因只上报一次）。
     pub(crate) last_error: Option<String>,
-    /// 当前任务的标识（宿主每次调用重设的墙钟截止时刻）与本任务里已排版的次数。
-    task: Option<Instant>,
+    /// 当前任务的标识（工作线程每处理一个宿主请求加一的单调序号）与本任务里已排版的次数。
+    task: Option<u64>,
     layouts_in_task: usize,
     capped_in_task: bool,
 }
@@ -184,13 +183,13 @@ impl LayoutCache {
         &mut self,
         epoch: u64,
         animations: &str,
-        task: Option<Instant>,
+        task: u64,
         max_layouts: usize,
         provider: &dyn LayoutProvider,
         dom: &ScriptDom,
     ) -> Refresh {
-        if self.task != task {
-            self.task = task;
+        if self.task != Some(task) {
+            self.task = Some(task);
             self.layouts_in_task = 0;
             self.capped_in_task = false;
         }

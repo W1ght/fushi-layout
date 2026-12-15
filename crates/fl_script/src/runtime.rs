@@ -1429,6 +1429,9 @@ impl Trip {
 /// 执行预算守卫：由 QuickJS 中断回调与原生桥共同检查。
 struct Guard {
     deadline: Cell<Option<Instant>>,
+    /// 宿主任务序号：工作线程每处理一个宿主请求加一（单调，与墙钟是否执行无关）。
+    /// 「每任务」的配额（如同步布局次数）以它区分任务。
+    task: Cell<u64>,
     cancel: Arc<AtomicBool>,
     steps_left: Cell<u64>,
     tripped: Cell<Option<Trip>>,
@@ -1596,6 +1599,7 @@ fn worker_main(
         };
         let guard = Rc::clone(&realms.root().shared.guard);
         guard.deadline.set(deadline);
+        guard.task.set(guard.task.get().wrapping_add(1));
         realms.agent.current.set(realm);
         let result = realms.handle(realm, request);
         guard.deadline.set(None);
@@ -1741,6 +1745,7 @@ impl Worker {
             None => {
                 let guard = Rc::new(Guard {
                     deadline: Cell::new(call_deadline(&config)),
+                    task: Cell::new(0),
                     cancel,
                     steps_left: Cell::new(config.instruction_budget),
                     tripped: Cell::new(None),

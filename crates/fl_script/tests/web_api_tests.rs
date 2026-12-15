@@ -760,6 +760,25 @@ fn sync_layouts_per_task_are_capped_deterministically() {
     assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
 
+/// 墙钟关闭（对照快照路径）时同步布局上限仍按宿主任务计数，而不是变成整个会话的上限。
+#[test]
+fn sync_layout_cap_resets_per_task_without_wall_clock() {
+    let base = ScriptConfig {
+        max_sync_layouts: 2,
+        enforce_call_time_limit: false,
+        ..ScriptConfig::default()
+    };
+    let (mut s, calls) = layout_session_with(GEOMETRY_DOC, base);
+    let burst = "var bar = document.getElementById('bar'); \
+                 for (var i = 0; i < 4; i++) { bar.setAttribute('data-i', i); bar.offsetWidth; } 'ok'";
+    for task in 1..=3 {
+        eval(&mut s, burst);
+        assert_eq!(calls.load(Ordering::SeqCst), task * 2, "第 {task} 个任务");
+    }
+    eval(&mut s, "document.getElementById('bar').setAttribute('data-j', '1'); document.getElementById('bar').offsetWidth");
+    assert_eq!(calls.load(Ordering::SeqCst), 7, "新任务读到最新文档");
+}
+
 #[test]
 fn rtl_scroll_containers_use_negative_scroll_left() {
     let (mut s, _) = layout_session(
