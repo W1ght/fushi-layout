@@ -540,8 +540,8 @@ fn inline_size(page: &Page, vertical: bool) -> f64 {
     }
 }
 
-/// 原生分页的一遍排版结果与本遍的观察结果（见 `layout::settle_layout`）。
-type PagedPass = ((LayoutOutput, Scene, Vec<Page>), PassObservations);
+/// 一遍排版结果（分页时含各页）与本遍的观察结果（见 `layout::settle_layout`）。
+pub(super) type PagedPass = ((LayoutOutput, Scene, Vec<Page>), PassObservations);
 
 /// 记号所在的节点。
 fn token_node(at: ResumeAt) -> NodeId {

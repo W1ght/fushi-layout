@@ -824,7 +824,7 @@ pub(super) type Embed<'f> = dyn FnMut(crate::subframe::FrameRequest<'_>) -> Resu
 
 /// 单遍完整排版。`inputs` 为此前各遍观察结果累积出的输入；返回值附带本遍的观察结果。
 /// 给出 `page` 时按原生分页逐段排版（`page_reflow.rs`），否则排版一次。
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn layout_scene_pass(
     source_dom: &DomTree,
     source_styles: &BTreeMap<NodeId, ComputedStyle>,
@@ -835,13 +835,7 @@ fn layout_scene_pass(
     inputs: &PassInputs,
     embed: &mut Embed<'_>,
     page: Option<&crate::paged::PageModel>,
-) -> Result<
-    (
-        (LayoutOutput, Scene, Vec<crate::paged::Page>),
-        PassObservations,
-    ),
-    String,
-> {
+) -> Result<page_reflow::PagedPass, String> {
     let root_id = source_dom
         .document_element()
         .ok_or_else(|| "文档缺少 <html> 根元素".to_owned())?;
