@@ -89,6 +89,10 @@
 #define JS_CANON_LABEL_SLOT           24
 #define JS_CANON_CONTEXT              560
 #define JS_CANON_FUNCTION_DEF         488
+
+/* fushi-layout patch (PATCHES.md P16): file name reserved for host-internal
+   code that is compiled without source text and line tables */
+#define JS_STRIP_FILENAME "<host-native>"
 #define JS_CANON_CLASS                40
 #define JS_CANON_BOUND_FUNCTION       40
 #define JS_CANON_ASYNC_FUNCTION_DATA  176
@@ -807,7 +811,10 @@ typedef struct JSFunctionBytecode {
     uint8_t super_allowed : 1;
     uint8_t arguments_allowed : 1;
     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
-    /* XXX: 5 bits available */
+    /* fushi-layout patch (PATCHES.md P16): compiled without source text and
+       line table; stack frames show it as a native function */
+    uint8_t strip_debug : 1;
+    /* XXX: 4 bits available */
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
     JSAtom func_name;
@@ -7385,7 +7392,12 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
             dbuf_printf(&dbuf, "    at %s", str1);
             JS_FreeCString(ctx, func_name_str);
 
-            if (b && sf->cur_pc) {
+            /* fushi-layout patch (PATCHES.md P16): host-internal functions
+               compiled without a line table read like native functions, so
+               the text does not depend on where they sit in their source */
+            if (b && b->strip_debug) {
+                dbuf_printf(&dbuf, " (native)");
+            } else if (b && sf->cur_pc) {
                 const char *atom_str;
                 int line_num1, col_num1;
                 uint32_t pc;
@@ -20790,6 +20802,10 @@ typedef struct JSFunctionDef {
     bool need_home_object : 1;
     bool use_short_opcodes : 1; /* true if short opcodes are used in byte_code */
     bool has_await : 1; /* true if await is used (used in module eval) */
+    /* fushi-layout patch (PATCHES.md P16): do not keep the source text
+       (Function.prototype.toString) nor the pc2line table; inherited by
+       nested functions */
+    bool strip_debug : 1;
     
     JSFunctionKindEnum func_kind : 8;
     JSParseFunctionEnum func_type : 7;
@@ -24455,10 +24471,15 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
 
     /* store the class source code in the constructor. */
     js_free(ctx, ctor_fd->source);
-    ctor_fd->source_len = s->buf_ptr - class_start_ptr;
-    ctor_fd->source = js_strndup(ctx, (const char *)class_start_ptr, ctor_fd->source_len);
-    if (!ctor_fd->source)
-        goto fail;
+    ctor_fd->source = NULL;
+    ctor_fd->source_len = 0;
+    /* fushi-layout patch (PATCHES.md P16) */
+    if (!ctor_fd->strip_debug) {
+        ctor_fd->source_len = s->buf_ptr - class_start_ptr;
+        ctor_fd->source = js_strndup(ctx, (const char *)class_start_ptr, ctor_fd->source_len);
+        if (!ctor_fd->source)
+            goto fail;
+    }
 
     /* consume the '}' */
     if (next_token(s))
@@ -30650,6 +30671,8 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
         list_add_tail(&fd->link, &parent->child_list);
         fd->is_strict_mode = parent->is_strict_mode;
         fd->parent_scope_level = parent->scope_level;
+        /* fushi-layout patch (PATCHES.md P16) */
+        fd->strip_debug = parent->strip_debug;
     }
 
     fd->is_eval = is_eval;
@@ -33139,7 +33162,9 @@ static void add_pc2line_info(JSFunctionDef *s, uint32_t pc,
 
 static void compute_pc2line_info(JSFunctionDef *s)
 {
-    if (s->source_loc_slots) {
+    /* fushi-layout patch (PATCHES.md P16): no line table; stack frames of
+       such functions report the function's first line */
+    if (s->source_loc_slots && !s->strip_debug) {
         int last_line_num = s->line_num;
         int last_col_num = s->col_num;
         uint32_t last_pc = 0;
@@ -34695,9 +34720,16 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     b->line_num = fd->line_num;
     b->col_num = fd->col_num;
 
-    b->pc2line_buf = js_realloc(ctx, fd->pc2line.buf, fd->pc2line.size);
-    if (!b->pc2line_buf)
-        b->pc2line_buf = fd->pc2line.buf;
+    /* fushi-layout patch (PATCHES.md P16): an empty table (stripped
+       functions) stays NULL instead of a zero-byte allocation */
+    if (fd->pc2line.size == 0) {
+        dbuf_free(&fd->pc2line);
+        b->pc2line_buf = NULL;
+    } else {
+        b->pc2line_buf = js_realloc(ctx, fd->pc2line.buf, fd->pc2line.size);
+        if (!b->pc2line_buf)
+            b->pc2line_buf = fd->pc2line.buf;
+    }
     b->pc2line_len = fd->pc2line.size;
     b->source = fd->source;
     b->source_len = fd->source_len;
@@ -34725,6 +34757,8 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     b->super_allowed = fd->super_allowed;
     b->arguments_allowed = fd->arguments_allowed;
     b->backtrace_barrier = fd->backtrace_barrier;
+    /* fushi-layout patch (PATCHES.md P16) */
+    b->strip_debug = fd->strip_debug;
     b->realm = JS_DupContext(ctx);
 
     add_gc_object(ctx->rt, &b->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
@@ -35371,10 +35405,13 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             /* save the function source code */
             /* the end of the function source code is after the last
                 token of the function source stored into s->last_ptr */
-            fd->source_len = s->last_ptr - ptr;
-            fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
-            if (!fd->source)
-                goto fail;
+            /* fushi-layout patch (PATCHES.md P16) */
+            if (!fd->strip_debug) {
+                fd->source_len = s->last_ptr - ptr;
+                fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
+                if (!fd->source)
+                    goto fail;
+            }
 
             goto done;
         }
@@ -35398,10 +35435,13 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     }
 
     /* save the function source code */
-    fd->source_len = s->buf_ptr - ptr;
-    fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
-    if (!fd->source)
-        goto fail;
+    /* fushi-layout patch (PATCHES.md P16) */
+    if (!fd->strip_debug) {
+        fd->source_len = s->buf_ptr - ptr;
+        fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
+        if (!fd->source)
+            goto fail;
+    }
 
     if (next_token(s)) {
         /* consume the '}' */
@@ -35708,6 +35748,14 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fd->eval_type = eval_type;
     fd->has_this_binding = (eval_type != JS_EVAL_TYPE_DIRECT);
     fd->backtrace_barrier = ((flags & JS_EVAL_FLAG_BACKTRACE_BARRIER) != 0);
+    /* fushi-layout patch (PATCHES.md P16): host-internal code evaluated under
+       the reserved file name keeps neither source text nor line tables, so
+       the heap it occupies (and with it the GC schedule that scripts can
+       observe through WeakRef / FinalizationRegistry) does not depend on its
+       comments, whitespace or layout. Direct eval uses "<input>" and is
+       never stripped. */
+    fd->strip_debug = (eval_type != JS_EVAL_TYPE_DIRECT &&
+                       strcmp(filename, JS_STRIP_FILENAME) == 0);
     if (eval_type == JS_EVAL_TYPE_DIRECT) {
         fd->new_target_allowed = b->new_target_allowed;
         fd->super_call_allowed = b->super_call_allowed;
@@ -59325,7 +59373,9 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFra
         csd->func_name = JS_NULL;
 
     p = JS_VALUE_GET_OBJ(sf->cur_func);
-    if (js_class_has_bytecode(p->class_id)) {
+    /* fushi-layout patch (PATCHES.md P16): see build_backtrace() */
+    if (js_class_has_bytecode(p->class_id) &&
+        !p->u.func.function_bytecode->strip_debug) {
         JSFunctionBytecode *b = p->u.func.function_bytecode;
         int line_num1, col_num1;
         line_num1 = find_line_num(ctx, b,

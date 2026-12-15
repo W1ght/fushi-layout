@@ -69,6 +69,12 @@ const DOM_SHIM_JS: &str = concat!(
     include_str!("dom_shim.js"),
     "\n);\n})()"
 );
+/// 垫片求值用的保留文件名（内置 QuickJS 补丁 PATCHES.md P16 的 `JS_STRIP_FILENAME`，两处必须一致）。
+/// 以此文件名求值的代码及其中的全部嵌套函数都不保留源码与行号表：垫片占用的堆、进而经
+/// `WeakRef` / `FinalizationRegistry` 可观察的自动 GC 时机，与垫片的注释、空白与排版无关；垫片函数的
+/// `toString()` 也像 Chrome 的内建函数一样给出 `[native code]`，不再泄露垫片源码。页面脚本用默认
+/// 文件名求值，`eval` / `Function` 用 `<input>`，都照常保留源码。
+const SHIM_FILENAME: &str = "<host-native>";
 /// Web Animations / CSS 动画与过渡垫片（见 `anim_shim.js` 与 [`crate::anim`]），在 DOM 垫片之后安装。
 const ANIM_SHIM_JS: &str = concat!("(", include_str!("anim_shim.js"), "\n)");
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
@@ -267,6 +273,9 @@ pub struct ScriptConfig {
     /// `device_pixel_ratio`，即参考端 Chromium `Emulation.setDeviceMetricsOverride` 的
     /// `deviceScaleFactor`）。非有限值或不是正数时按 1。
     pub device_pixel_ratio: f64,
+    /// 仅测试构建：注入 DOM 垫片的注释 / 空白填充量（字符数，0 为不注入），见 [`dom_shim_source`]。
+    #[cfg(test)]
+    pub shim_padding: usize,
 }
 
 impl Default for ScriptConfig {
@@ -302,6 +311,8 @@ impl Default for ScriptConfig {
             layout_provider: None,
             max_sync_layouts: 64,
             device_pixel_ratio: 1.0,
+            #[cfg(test)]
+            shim_padding: 0,
         }
     }
 }
@@ -1586,6 +1597,53 @@ fn script_eval_options() -> EvalOptions {
     options.global = true;
     options.strict = false;
     options
+}
+
+/// 垫片的求值选项：同 [`script_eval_options`]，另用保留文件名 [`SHIM_FILENAME`]（不保留源码与行号表）。
+fn shim_eval_options() -> EvalOptions {
+    let mut options = script_eval_options();
+    options.filename = Some(SHIM_FILENAME.to_owned());
+    options
+}
+
+/// DOM 垫片源码。测试构建可以在垫片里注入只含注释与空白的填充（[`ScriptConfig::shim_padding`]），
+/// 验证页面可观察的 GC 时机与垫片源码文本无关；产品构建恒为 [`DOM_SHIM_JS`]。
+#[cfg(not(test))]
+fn dom_shim_source(_config: &ScriptConfig) -> std::borrow::Cow<'static, str> {
+    std::borrow::Cow::Borrowed(DOM_SHIM_JS)
+}
+
+/// 见上。填充插在三处：外层闭包里 `return (` 之后（只在外层闭包之内，安装完即随外层闭包释放）、
+/// `installDom` 里第一个嵌套函数声明的函数体开头（该函数被垫片闭包长期引用）和 `installDom` 函数体的
+/// 结尾；填充里的换行也平移其后各行的行号。
+#[cfg(test)]
+fn dom_shim_source(config: &ScriptConfig) -> std::borrow::Cow<'static, str> {
+    let n = config.shim_padding;
+    if n == 0 {
+        return std::borrow::Cow::Borrowed(DOM_SHIM_JS);
+    }
+    let pad = format!("\n/* {} */\n{}\n", "x".repeat(n), " \n".repeat(n / 16 + 1));
+    let ret = DOM_SHIM_JS
+        .find("\nreturn (")
+        .expect("外层闭包返回 installDom")
+        + "\nreturn (".len();
+    let inner = DOM_SHIM_JS[ret..]
+        .find("\n  function ")
+        .and_then(|f| DOM_SHIM_JS[ret + f..].find("{\n").map(|b| ret + f + b + 1))
+        .expect("installDom 里有嵌套函数声明");
+    let body_end = DOM_SHIM_JS
+        .strip_suffix("\n);\n})()")
+        .and_then(|head| head.rfind('}'))
+        .expect("DOM 垫片以 installDom 的右花括号结尾");
+    let mut out = String::with_capacity(DOM_SHIM_JS.len() + 3 * pad.len());
+    out.push_str(&DOM_SHIM_JS[..ret]);
+    out.push_str(&pad);
+    out.push_str(&DOM_SHIM_JS[ret..inner]);
+    out.push_str(&pad);
+    out.push_str(&DOM_SHIM_JS[inner..body_end]);
+    out.push_str(&pad);
+    out.push_str(&DOM_SHIM_JS[body_end..]);
+    std::borrow::Cow::Owned(out)
 }
 
 fn worker_main(
@@ -3124,7 +3182,9 @@ fn install_shim<'js>(
     max_error_bytes: usize,
 ) -> JsResult<(HostEntry, Persistent<Function<'static>>)> {
     let bridge = build_native_bridge(ctx, shared)?;
-    let init: Function = ctx.eval_with_options(DOM_SHIM_JS, script_eval_options())?;
+    let source = dom_shim_source(&shared.state.borrow().config);
+    let init: Function = ctx.eval_with_options(&*source, shim_eval_options())?;
+    drop(source);
     let options = Object::new(ctx.clone())?;
     options.set("virtualEpoch", time_origin as f64)?;
     // 垫片上报错误前先按这个 UTF-16 长度截断，避免把超大异常文本整份复制进 Rust。
@@ -3146,7 +3206,7 @@ fn install_shim<'js>(
     )?;
     let entry: Object = init.call((ctx.globals(), bridge.clone(), options))?;
     let hooks: Object = entry.get("animationHooks")?;
-    let anim_init: Function = ctx.eval_with_options(ANIM_SHIM_JS, script_eval_options())?;
+    let anim_init: Function = ctx.eval_with_options(ANIM_SHIM_JS, shim_eval_options())?;
     let anim_entry: Object = anim_init.call((ctx.globals(), bridge, hooks))?;
     let get_anim_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
         let f: Function = anim_entry.get(name)?;
@@ -4361,6 +4421,74 @@ mod tests {
             ["function installWebApis(api) {", "}"]
         );
         assert!(DOM_SHIM_JS.starts_with("(function () {\n") && DOM_SHIM_JS.ends_with("\n);\n})()"));
+    }
+
+    /// 页面可观察的 GC 时机与内存上限触发点不随垫片源码文本变化（PATCHES.md P16）：在 DOM 垫片里注入
+    /// 大段注释与空白后，`p14_gc_timing_is_deterministic` 的探针、16 MiB 下链表的触顶长度（链表不像
+    /// 数组那样只在扩容时触顶，每 136 规范字节就移动一格）与经过垫片的调用栈逐字不变。修复前 QuickJS
+    /// 为每个垫片函数保留源码（`Function.prototype.toString`，嵌套函数逐层各存一份）与行号表，它们按
+    /// 规范大小计入 `malloc_size`，改垫片注释就会移动自动 GC 的触发点（5cde1bf 只加长了 dom_shim.js
+    /// 的版权注释，`p14_gc` 就从 6783 变成 6784）。
+    #[test]
+    fn gc_schedule_does_not_depend_on_shim_source_text() {
+        let probe = |padding: usize| -> (String, String, String) {
+            let mut sess = ScriptSession::new(
+                EMPTY_DOC,
+                ScriptConfig {
+                    shim_padding: padding,
+                    ..ScriptConfig::default()
+                },
+            )
+            .unwrap();
+            let gc = sess
+                .eval_script(
+                    "function cleared(make) { \
+                       var wr; (function () { var o = {}; o.self = o; wr = new WeakRef(o); })(); \
+                       var keep = [], i = 0; \
+                       while (wr.deref() !== undefined && i < 100000) { keep.push(make(i)); i++; } \
+                       keep = null; return i; } \
+                     [cleared(function (i) { return {}; }), \
+                      cleared(function (i) { return {s: 'k' + i}; }), \
+                      cleared(function (i) { return function () { return i; }; })].join(',')",
+                )
+                .unwrap();
+            let source = sess
+                .eval_script(
+                    "var st; try { document.body.appendChild(5); } catch (e) { st = e.stack; } \
+                     String(document.createElement) + '|' + String(Node) + '|' + st",
+                )
+                .unwrap();
+            let mut sess = ScriptSession::new(
+                EMPTY_DOC,
+                ScriptConfig {
+                    shim_padding: padding,
+                    memory_limit: 16 * 1024 * 1024,
+                    call_time_limit: Duration::from_secs(20),
+                    ..ScriptConfig::default()
+                },
+            )
+            .unwrap();
+            let limit = sess
+                .eval_script(
+                    "var h = null, i = 0; try { for (;; i++) h = {n: h}; } \
+                     catch (e) { h = null; String(i); }",
+                )
+                .unwrap();
+            (gc, limit, source)
+        };
+        let plain = probe(0);
+        assert_eq!(probe(1 << 16), plain);
+        assert_eq!(probe(3 << 18), plain);
+        // 垫片函数像 Chrome 的内建函数一样不暴露源码；调用栈里的垫片帧也按原生函数显示，不带垫片源码里的行列号。
+        assert!(
+            plain.2.starts_with(
+                "function createElement() {\n    [native code]\n}|function Node() {\n    [native code]\n}|"
+            ),
+            "{}",
+            plain.2
+        );
+        assert!(plain.2.contains("at appendChild (native)\n"), "{}", plain.2);
+        assert!(!plain.2.contains(SHIM_FILENAME), "{}", plain.2);
     }
 
     /// 垫片安装不计入页面的执行步预算（与墙钟同一原则：宿主自身的固定开销），但受独立的固定上限

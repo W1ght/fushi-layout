@@ -13,7 +13,7 @@
 - 构建：与上游相同，用 `cc` 编译 C 源码、使用 `src/bindings/` 下的预生成绑定，不需要 bindgen / libclang。补丁不改 `quickjs.h`、不改任何结构体布局，预生成绑定继续有效。P9 另加了编译选项（禁止浮点收缩、32 位 x86 用 SSE2）。
 - 补丁里的 C 注释用英文，并以 `fushi-layout patch (PATCHES.md Pn)` 开头，便于 `grep` 定位和整理成上游（quickjs-ng）补丁。C 源码保持 ASCII 注释还有一个原因：MSVC 在中文系统代码页（936）下按 GBK 读无 BOM 的源文件（警告 C4819），非 ASCII 注释有被误解码的风险。`build.rs` 与 `src/*.rs` 的补丁注释用中文。
 
-升级 rquickjs 时：换成新版发布包，按下表逐条重做（或确认上游已有等价修复），再跑 `cargo test -p fl_script`（`bigint_*` 三个回归测试覆盖 P1～P3，`interrupted_promise_job_does_not_corrupt_context` / `throwing_promise_jobs_are_reported_and_session_survives` 覆盖 P4，`linear_native_operations_are_interrupted_in_engine` 覆盖 P5，`string_transcoding_loops_are_interrupted_in_engine` / `regexp_global_delete_is_interrupted_in_engine` / `element_loops_are_interrupted_in_engine` / `string_copies_are_interrupted_in_engine` / `string_raw_out_of_memory_throws` 覆盖 P6，`regexp_steps_are_charged_across_matches` / `array_copy_methods_are_interrupted_in_engine` / `straight_line_code_is_interrupted_in_engine` / `typed_array_sort_and_json_are_interrupted_in_engine` / `p7_charged_paths_results_unchanged` 覆盖 P7，`many_small_typed_array_sorts_do_not_exhaust_budget` / `native_constructor_arguments_are_interrupted_in_engine` / `long_loop_bodies_and_generators_are_interrupted_in_engine` / `deep_prototype_chains_are_interrupted_in_engine` / `regexp_compilation_is_interrupted_in_engine` / `error_stack_construction_is_interrupted_in_engine` / `p8_charged_paths_results_unchanged` 覆盖 P8，`math_functions_use_deterministic_libm` 覆盖 P10，`json_parse_numbers_are_platform_independent` 覆盖 P11，`nan_payload_survives_float64array_roundtrip`（在 `--target i686-pc-windows-msvc` 下跑才有区分力）覆盖 P12，`p13_recursion_depth_is_deterministic` / `p13_unchecked_native_recursion_is_bounded` 覆盖 P13，`p14_gc_timing_is_deterministic` / `p14_memory_limit_trip_point_is_deterministic` 覆盖 P14，`json_parse_is_interrupted_in_engine` / `p15_json_parse_results_unchanged` 覆盖 P15（P12–P14 的断言值要在 64 位与 `--target i686-pc-windows-msvc` 下都成立）；P9 与 B1 没有运行时可观察的单独用例，靠 `--target i686-pc-windows-msvc` 跑同一套测试与跨平台确定性检查覆盖；改中断间隔时同步 fl_script 的 `STEPS_PER_INTERRUPT_POLL`）。**升级到 rquickjs-core ≥ 0.14 时必须删除 P4**（见下）。
+升级 rquickjs 时：换成新版发布包，按下表逐条重做（或确认上游已有等价修复），再跑 `cargo test -p fl_script`（`bigint_*` 三个回归测试覆盖 P1～P3，`interrupted_promise_job_does_not_corrupt_context` / `throwing_promise_jobs_are_reported_and_session_survives` 覆盖 P4，`linear_native_operations_are_interrupted_in_engine` 覆盖 P5，`string_transcoding_loops_are_interrupted_in_engine` / `regexp_global_delete_is_interrupted_in_engine` / `element_loops_are_interrupted_in_engine` / `string_copies_are_interrupted_in_engine` / `string_raw_out_of_memory_throws` 覆盖 P6，`regexp_steps_are_charged_across_matches` / `array_copy_methods_are_interrupted_in_engine` / `straight_line_code_is_interrupted_in_engine` / `typed_array_sort_and_json_are_interrupted_in_engine` / `p7_charged_paths_results_unchanged` 覆盖 P7，`many_small_typed_array_sorts_do_not_exhaust_budget` / `native_constructor_arguments_are_interrupted_in_engine` / `long_loop_bodies_and_generators_are_interrupted_in_engine` / `deep_prototype_chains_are_interrupted_in_engine` / `regexp_compilation_is_interrupted_in_engine` / `error_stack_construction_is_interrupted_in_engine` / `p8_charged_paths_results_unchanged` 覆盖 P8，`math_functions_use_deterministic_libm` 覆盖 P10，`json_parse_numbers_are_platform_independent` 覆盖 P11，`nan_payload_survives_float64array_roundtrip`（在 `--target i686-pc-windows-msvc` 下跑才有区分力）覆盖 P12，`p13_recursion_depth_is_deterministic` / `p13_unchecked_native_recursion_is_bounded` 覆盖 P13，`p14_gc_timing_is_deterministic` / `p14_memory_limit_trip_point_is_deterministic` 覆盖 P14，`json_parse_is_interrupted_in_engine` / `p15_json_parse_results_unchanged` 覆盖 P15，fl_script 单元测试 `gc_schedule_does_not_depend_on_shim_source_text` 覆盖 P16（P12–P14 的断言值要在 64 位与 `--target i686-pc-windows-msvc` 下都成立）；P9 与 B1 没有运行时可观察的单独用例，靠 `--target i686-pc-windows-msvc` 跑同一套测试与跨平台确定性检查覆盖；改中断间隔时同步 fl_script 的 `STEPS_PER_INTERRUPT_POLL`）。**升级到 rquickjs-core ≥ 0.14 时必须删除 P4**（见下）。
 
 ## 与原包差异的校验
 
@@ -26,7 +26,7 @@
 | `build.rs` | P0、P9 |
 | `quickjs/cutils.c`、`quickjs/cutils.h` | P7、P8 |
 | `quickjs/libregexp.c`、`quickjs/libregexp.h` | P7、P8、P13、P14 |
-| `quickjs/quickjs.c` | P1–P15 |
+| `quickjs/quickjs.c` | P1–P16 |
 | `quickjs/quickjs.h` | P12 |
 | `src/bindings/aarch64-linux-android.rs`、`src/bindings/x86_64-linux-android.rs`、`src/bindings/i686-linux-android.rs`、`src/bindings/armv7-linux-androideabi.rs` | B1（新增） |
 | `src/bindings/i686-pc-windows-msvc.rs`、`src/bindings/i686-unknown-linux-gnu.rs` | B1（新增 / P12 重新生成） |
@@ -432,7 +432,7 @@
 
 所有规范常量在 `quickjs.c` 末尾（`JS_CANON_CHECK`）与 libregexp 里用负数组长度做编译期检查：任何目标上 `sizeof` 超过常量都会编译失败，所以规范大小不会小于真实大小，真实堆用量也不会超过上限。usable size 由分配器决定，所以分配器自己的取整也不能漏进计费：rquickjs 的 `RustAllocator` 把请求向上取到 `align_of::<u64>()` 的倍数，这个值在多数目标上是 8，在 i386 System V（`i686-unknown-linux-gnu`、`i686-linux-android`）上是 4（i386 SysV 的 `uint64_t` 只要求 4 字节对齐，Windows i686 是 8）。于是同一个 41 字节请求在 Linux i686 上 usable size 为 44，别处为 48；差异不止在计费，还经 `js_realloc2()` 报告的余量改变 StringBuffer / 数组的容量，经 `JS_ConcatStrings()` 的原地追加判断改变分配序列。CI 的 Linux i686 job 因此得到 `p14_gc` = `495,1394,2965,3263,6728`（期望 `497,1397,2970,3268,6738`）。`JS_CANON_CHECK` 只比较 `sizeof` 与规范常量，查的是「请求大小」一侧，而这次的差异在分配器返回的 usable size 一侧（Rust 代码在运行期决定），编译期检查看不到。修改：`js_malloc_rt()` / `js_calloc_rt()` / `js_realloc_rt()` 把请求先向上取到 `JS_ALLOC_GRANULE` = 8 的倍数再交给分配器（`calloc` 改为 `calloc(1, 取整后的总字节数)`，取整溢出按分配失败处理），任何取整粒度整除 8 的分配器（`RustAllocator` 的 4 或 8）返回的 usable size 都等于取整后的请求，计费总量只取决于请求序列。在 WSL Ubuntu 24.04 上把粒度临时设为 1（即修改前）跑 `i686-unknown-linux-gnu`，复现出与 CI 逐字相同的两组错误值；恢复为 8 后 `i686-unknown-linux-gnu` 与 `x86_64-unknown-linux-gnu` 的 fl_script 测试全部通过。仍然依赖的前提：分配器的取整粒度整除 8、且 usable size 只取决于请求大小；换用粒度更大或带分级桶的分配器（例如系统 `malloc_usable_size`）会重新引入差异，这一点只能由各目标上的 `p14_*` 回归测试发现。
 
-**验证**：临时插桩在每次自动 GC 时打印 `malloc_size` 与分配次数，串行跑整套 fl_script 测试，72 个测试的 GC 序列在 x86_64 与 i686 上逐条相同（其余 6 个是墙钟 / 中断类测试与工作线程测试，迭代次数取决于机器速度）。修改后上面两个例子在两个目标上都是 498 / 225709（具体数值随 `dom_shim.js` 初始化时的分配量变化，两目标仍逐个相同；回归测试 `p14_*` 的期望值按当前 `dom_shim.js` 取）。语义变化：上限现在是规范字节，小对象按 136 字节计，64 MiB 下 `push({})` 约 22.6 万个（修改前 x86_64 约 46 万）；触顶时如果连错误对象都分配不出，QuickJS 照旧抛出 `null`。
+**验证**：临时插桩在每次自动 GC 时打印 `malloc_size` 与分配次数，串行跑整套 fl_script 测试，72 个测试的 GC 序列在 x86_64 与 i686 上逐条相同（其余 6 个是墙钟 / 中断类测试与工作线程测试，迭代次数取决于机器速度）。修改后上面两个例子在两个目标上都是 498 / 225709（具体数值随 `dom_shim.js` 初始化时的分配量变化，两目标仍逐个相同；回归测试 `p14_*` 的期望值按当前 `dom_shim.js` 取；P16 之后只随垫片的代码变化，不再随其注释与排版变化）。语义变化：上限现在是规范字节，小对象按 136 字节计，64 MiB 下 `push({})` 约 22.6 万个（修改前 x86_64 约 46 万）；触顶时如果连错误对象都分配不出，QuickJS 照旧抛出 `null`。
 
 **仍未覆盖**：模块（`js_new_module_def` 等 11 处）与字节码读写（5 处）的分配没有规范化，fl_script 走不到；宿主经 `JS_EnqueueJob` 传 5 个以上参数、`JS_NewCFunctionData` 绑定 5 个以上数据时，这两处请求会超过 128 字节且随目标变化（引擎自身不会这样调用）。审计按 x86_64 / aarch64（LP64 与 Windows LLP64）、i686 Linux、i686 MSVC、armv7 的布局规则逐个调用点核对；实测覆盖 x86_64 / i686 的 MSVC 与 Linux（WSL），其余目标由编译期检查保证「规范大小 ≥ 真实大小」，计费相等依赖「请求的就是规范大小」这一点，与目标无关。
 
@@ -452,6 +452,20 @@
 **结果**：`JSON.parse` 两次询问之间的工作量不超过「一个词法单元」加一个计费块；最长的单个词法单元是超长数字（`js_atod` 本身不可分，与 P5 的 `+s` 同一上界，受堆上限约束）。中断异常沿原有的解析错误路径传播：`JSON.parse` 返回异常，`Guard::tripped` 保持触发，脚本无法 `catch` 后继续（中断异常本身不可捕获）。
 
 **行为不变**：计费只改变中断计数器与执行步预算的消耗速度；未被中断时的解析结果、错误消息与位置都与补丁前相同（`p15_json_parse_results_unchanged`）。普通小输入每个词法单元多一次计数器自减，与 P5 的 `next_token()` 同量级。
+
+## P16 `quickjs/quickjs.c`：以保留文件名求值的宿主代码不保留源码与行号表
+
+**问题**：P14 让 GC 时机只取决于分配序列，但 fl_script 垫片（`dom_shim.js` + `web_shim.js`、`anim_shim.js`）本身也在这个序列里，而 QuickJS 为每个函数保留源码文本（`Function.prototype.toString` 用，`js_parse_function_decl2` 与类构造函数处 `js_strndup`；嵌套函数逐层各存一份，外层闭包存整份 33 万字节）和 pc2line 行号表（行列号差分编码，长度随换行与缩进变化），两者都按规范大小计入 `malloc_size`。于是页面经 `WeakRef` / `FinalizationRegistry` 观察到的回收时刻取决于垫片的注释、空白与排版：5cde1bf 只把 `dom_shim.js` 开头的版权注释加长了一行，`p14_gc_timing_is_deterministic` 就从 `6783,10109,…` 变成 `6784,10110,…`。那行注释位于外层闭包之内、`installDom` 之外，外层闭包装完即释放，所以并不改变装完后的常驻堆，而是在安装期间移动了最后一次自动 GC 的时刻，进而改变留给页面的 `malloc_gc_threshold`（= 上次 GC 时堆大小 × 1.5）；注释落在被长期引用的垫片函数里时，常驻堆与内存上限的触顶点也随之移动。改垫片任何注释都要改这两个测试的期望值，等于改参考答案。
+
+**修改**：`__JS_EvalInternal` 在非直接 `eval` 且文件名等于保留名 `JS_STRIP_FILENAME`（`"<host-native>"`）时给顶层 `JSFunctionDef` 置 `strip_debug`，`js_new_function_def` 让嵌套函数继承它。带此标志的函数：
+
+- 解析时不复制源码（两处函数体与类构造函数的 `js_strndup` 都跳过），`toString()` 走原生函数分支，给出 `function 名() {\n    [native code]\n}`（与 QuickJS 的 C 内建同一格式；Chrome 的 DOM 方法也给 `[native code]`，此前垫片函数会把整段垫片源码交给页面）；
+- `compute_pc2line_info` 不生成行号表；`js_create_function` 对空表不再做零字节分配（`pc2line_buf` 保持 `NULL`）；
+- `JSFunctionBytecode` 的空闲位里新增 `strip_debug`（结构体大小不变，`JS_CANON_CHECK` 照旧通过），调用栈（`build_backtrace` 与 `Error.prepareStackTrace` 的 CallSite）把这类帧按原生函数显示为 `at 名 (native)`，不再给出随垫片排版变化的行列号。
+
+页面脚本用 rquickjs 的默认文件名 `eval_script` 求值，页面里的 `eval` / `Function` 用 `<input>`，都不受影响；文件名只能由宿主经 `EvalOptions::filename` 指定，fl_script 只对垫片使用（`runtime.rs` 的 `SHIM_FILENAME`，两处必须一致）。不改 `quickjs.h`、不改公开结构体，预生成绑定不变。
+
+**结果**：垫片的编译与常驻都不再有随注释 / 空白变化的分配（注释不产生词法单元；局部标识符是共享 atom，88 字节以下的名字都按 128 规范字节计）。空文档会话装完垫片后的规范堆由 2 709 416 字节降到 2 215 056 字节（`js_func_size` 少了 338 429 字节源码，行号表少 14 953 字节，其余是这 961 个函数各两次分配的规范开销）。自动 GC 阈值与内存余量随之变化，`p14_*` 的期望值相应更新（x86_64 与 `--target i686-pc-windows-msvc` 相同）。回归测试 `gc_schedule_does_not_depend_on_shim_source_text` 在 DOM 垫片三处（只属外层闭包、常驻的嵌套函数开头、`installDom` 末尾）注入 6.5 万 / 78.6 万字符的注释与换行，断言 GC 探针、16 MiB 下链表的触顶长度与调用栈文本逐字不变；去掉本补丁时 GC 探针为 `3064,6374,9733`（无填充 `6787,10112,13870`）、触顶长度为 51445（无填充 51716）。
 
 ## B1 `src/bindings/`：新增 Android 与 32 位 Windows 的预生成绑定
 

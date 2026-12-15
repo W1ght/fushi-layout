@@ -1223,6 +1223,9 @@ fn p13_unchecked_native_recursion_is_bounded() {
 /// 分配按所有目标中最大的结构体大小申请），自动 GC 的触发点因此在所有目标上相同，经 WeakRef /
 /// FinalizationRegistry 观察到的回收时刻也相同。修改前同一脚本在 x64 / i686 上分别在第 1402 /
 /// 1785 次保留分配后看到 WeakRef 被清空。
+///
+/// 期望值与垫片源码文本无关（P16：垫片不保留源码与行号表，见单元测试
+/// `gc_schedule_does_not_depend_on_shim_source_text`），只随垫片的代码与安装时的分配序列变化。
 #[test]
 fn p14_gc_timing_is_deterministic() {
     let mut sess = session("<html><body></body></html>");
@@ -1240,7 +1243,7 @@ fn p14_gc_timing_is_deterministic() {
               cleared(function (i) { return function () { return i; }; })].join(',')",
         )
         .unwrap();
-    assert_eq!(out, "6783,10109,18209,18706,37568");
+    assert_eq!(out, "2590,5311,10529,11252,22870");
     // FinalizationRegistry 的清理回调在同一时刻入队，随后的任务里执行。
     let out = sess
         .eval_script(
@@ -1251,7 +1254,7 @@ fn p14_gc_timing_is_deterministic() {
              keep2 = null; n + ':' + fired.length",
         )
         .unwrap();
-    assert_eq!(out, "113173:0");
+    assert_eq!(out, "69676:0");
     assert_eq!(sess.eval_script("fired.join(',')").unwrap(), "a");
 }
 
@@ -1288,12 +1291,12 @@ fn p14_memory_limit_trip_point_is_deterministic() {
     assert_eq!(
         got,
         [
-            "48099:null",
+            "49916:null",
             "92171:out of memory",
-            "7811:null",
-            "20041:null",
-            "48098:null",
-            "7640:out of memory"
+            "8088:null",
+            "20768:null",
+            "49915:null",
+            "7911:out of memory"
         ]
     );
 }
