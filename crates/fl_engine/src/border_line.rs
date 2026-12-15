@@ -110,9 +110,18 @@ pub(super) struct Dash {
     pub(super) round: bool,
 }
 
-/// Blink `SelectBestDashGap`：取使间隔最接近期望值的段数，再按段数均分剩余长度。
-/// 闭合路径（沿圆角中线的整圈）首末段相邻，间隔数等于段数。
-fn best_dash_gap(stroke_length: f32, dash_length: f32, gap_length: f32, closed: bool) -> f32 {
+/// Blink `SelectBestDashGap`（`styled_stroke_data.cc`）：取使间隔最接近期望值的段数，再按段数
+/// 均分剩余长度。闭合路径（沿圆角中线的整圈）首末段相邻，间隔数等于段数。参数与运算都是 `float`，
+/// 与 Blink 一样不拦除零（开放路径只放得下一段时得到无穷大，由 Skia 的 `ValidDashPath` 拒绝）。
+///
+/// 边框与文字装饰（`layout::decoration_geometry`）共用这一份实现，经
+/// `crate::frame::border_line::best_dash_gap` 引用。
+pub(crate) fn best_dash_gap(
+    stroke_length: f32,
+    dash_length: f32,
+    gap_length: f32,
+    closed: bool,
+) -> f32 {
     let available_length = if closed {
         stroke_length
     } else {

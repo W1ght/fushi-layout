@@ -39,7 +39,7 @@ pub use subframe_paint::affine;
 // 非实线边框按 Blink BoxBorderPainter 展开：直边的点线、虚线、双线、groove / ridge 落成填充，
 // 圆角与斜接用 fl-display/2 的多边形裁剪、圆角外裁剪和描边命令。
 #[path = "border_line.rs"]
-mod border_line;
+pub(crate) mod border_line;
 pub use border_line::{BorderEdge, BorderLine};
 #[path = "border_complex.rs"]
 mod border_complex;
