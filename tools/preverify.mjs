@@ -422,7 +422,8 @@ async function pixelBench(opt, { run, logFile }) {
   const args = [join(repo, 'crates/fl_engine/scripts/conformance.mjs'), '--painter', 'windows-skia', '--glyph-metrics', 'directwrite',
     '--output-dir', join(outRoot, 'pixel'), '--jobs', String(Math.max(1, Math.floor(opt.jobs / 4)))];
   if (opt.reference) args.push('--skip-extract', '--reference', opt.reference);
-  else args.push('--chrome', /** @type {string} */ (opt.chrome));
+  // 复用参考时仍要让引擎读取相同 Chrome 的 hyphen-data（例如俄语断字）。
+  if (opt.chrome) args.push('--chrome', opt.chrome);
   const code = await run(process.execPath, args, { env: { ...process.env, FL_GLYPH_METRICS: 'directwrite' } });
   if (code === 0) return { code: 0, note: '全部通过' };
   if (code !== 1) return code;
