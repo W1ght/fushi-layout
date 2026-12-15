@@ -388,7 +388,8 @@ pub(crate) fn wave_segments(
 ) -> impl Iterator<Item = (f64, f64)> {
     let mut x = from;
     std::iter::from_fn(move || {
-        if !(x < until) {
+        // 起点不小于终点（或任一为 NaN）时结束。
+        if x.partial_cmp(&until) != Some(std::cmp::Ordering::Less) {
             return None;
         }
         let mid = x + period / 2.;

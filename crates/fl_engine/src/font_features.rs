@@ -575,7 +575,7 @@ pub type FeatureValuesMap = BTreeMap<String, FeatureValues>;
 pub(crate) fn parse_feature_values_rule(prelude: &str, body: &str, map: &mut FeatureValuesMap) {
     let families: Vec<String> = split_commas(prelude)
         .into_iter()
-        .map(|f| crate::fonts::normalize_family(&f))
+        .map(crate::fonts::normalize_family)
         .filter(|f| !f.is_empty())
         .collect();
     if families.is_empty() {
