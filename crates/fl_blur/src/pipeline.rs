@@ -90,6 +90,61 @@ pub fn to_unorm(v: f32) -> u8 {
     round_even(v) as u8
 }
 
+/// lowp `bilerp_clamp_8888` 的采样位置：左上采样格与 Q15 权重。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LowpBilerp {
+    /// 左上采样格（未夹取；右下格为 `+1`，调用方按 kClamp 夹到图像内）。
+    pub x0: i32,
+    pub y0: i32,
+    tx: i16,
+    ty: i16,
+}
+
+impl LowpBilerp {
+    /// `bilerp_clamp_8888_impl` 的坐标量化：`floor(65536·v + 0.5) − 32768` 得 16.16 定点的
+    /// 左上采样点，整数部分是采样格，小数部分异或 0x8000 后作 Q15 权重。
+    pub fn new(x: f32, y: f32) -> Self {
+        let quantize = |v: f32| (libm::floorf(65536.0 * v + 0.5) as i32).wrapping_sub(32768);
+        let (qx, qy) = (quantize(x), quantize(y));
+        Self {
+            x0: qx >> 16,
+            y0: qy >> 16,
+            tx: (qx ^ 0x8000) as i16,
+            ty: (qy ^ 0x8000) as i16,
+        }
+    }
+
+    /// 一个通道的双线性：先横向（`lerp_x`，保留 7 位小数）再纵向（`lerp_y`，加 0x80 后取高字节）。
+    pub fn blend(&self, top_left: u8, top_right: u8, bottom_left: u8, bottom_right: u8) -> u8 {
+        let top = lerp_x(top_left.into(), top_right.into(), self.tx);
+        let bottom = lerp_x(bottom_left.into(), bottom_right.into(), self.tx);
+        lerp_y(top, bottom, self.ty) as u8
+    }
+}
+
+/// lowp `scaled_mult`（x86 `mulhrs`）：Q15 乘法，`(a·b + 2¹⁴) >> 15`。
+fn scaled_mult(a: i16, b: i16) -> i16 {
+    ((i32::from(a) * i32::from(b) + (1 << 14)) >> 15) as i16
+}
+
+fn lerp_x(left: u16, right: u16, t: i16) -> u16 {
+    let width = (right.wrapping_sub(left) as i16).wrapping_shl(7);
+    let middle = right.wrapping_add(left).wrapping_shl(7);
+    let v2 = middle
+        .wrapping_add(scaled_mult(t, width) as u16)
+        .wrapping_add(1);
+    v2 >> 1
+}
+
+fn lerp_y(top: u16, bottom: u16, t: i16) -> u16 {
+    let width = (bottom as i16).wrapping_sub(top as i16);
+    let middle = bottom.wrapping_add(top);
+    let blend = middle
+        .wrapping_add(scaled_mult(t, width) as u16)
+        .wrapping_add(0x80);
+    blend >> 8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +169,18 @@ mod tests {
         assert_eq!(to_unorm(-1.0), 0);
         assert_eq!(to_unorm(2.0), 255);
         assert_eq!(to_unorm(f32::NAN), 255);
+    }
+
+    #[test]
+    fn lowp_bilerp_matches_skia_fixed_point() {
+        // 采样点恰在像素中心：权重为 0，取左上格。
+        let p = LowpBilerp::new(2.5, 3.5);
+        assert_eq!((p.x0, p.y0), (2, 3));
+        assert_eq!(p.blend(200, 0, 0, 0), 200);
+        // 横向正中：(0 + 255) / 2 的 lowp 取整为 128。
+        let p = LowpBilerp::new(1.0, 0.5);
+        assert_eq!((p.x0, p.y0), (0, 0));
+        assert_eq!(p.blend(0, 255, 0, 255), 128);
+        assert_eq!(p.blend(255, 255, 255, 255), 255);
     }
 }

@@ -29,7 +29,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::image;
-use crate::pipeline::{lowp_mad, mad, to_unorm};
+use crate::pipeline::{lowp_mad, mad, to_unorm, LowpBilerp};
 
 /// `Raster8888BlurAlgorithm::maxSigma()`。
 pub const MAX_SIGMA: f32 = 135.0;
@@ -468,47 +468,20 @@ impl Source<'_> {
     }
 }
 
-/// lowp `scaled_mult`（`mulhrs`）：`(a·b + 2¹⁴) >> 15`。
-fn scaled_mult(a: i16, b: i16) -> i16 {
-    ((i32::from(a) * i32::from(b) + (1 << 14)) >> 15) as i16
-}
-
-/// lowp `bilerp_clamp_8888_impl` 的坐标量化：`floor(65536·v + 0.5) − 32768`。
-fn quantize(v: f32) -> i32 {
-    (libm::floorf(65536.0 * v + 0.5) as i32).wrapping_sub(32768)
-}
-
-/// lowp `bilerp_clamp_8888_uniform_y` 的一个通道。
+/// lowp `bilerp_clamp_8888_uniform_y`（定点运算见 [`LowpBilerp`]，与引擎的图片缩放共用）。
 fn lowp_bilerp(src: &Source<'_>, x: f32, y: f32, out: &mut [u8]) {
-    let qx = quantize(x);
-    let qy = quantize(y);
-    let tx = (qx ^ 0x8000) as i16;
-    let ty = (qy ^ 0x8000) as i16;
-    let (sx, sy) = (i64::from(qx >> 16), i64::from(qy >> 16));
+    let p = LowpBilerp::new(x, y);
+    let (sx, sy) = (i64::from(p.x0), i64::from(p.y0));
     let clamp = |v: i64, n: i64| v.max(0).min(n - 1);
     let (ax0, ax1) = (clamp(sx, src.width), clamp(sx + 1, src.width));
     let (ay0, ay1) = (clamp(sy, src.height), clamp(sy + 1, src.height));
-    let lerp_x = |left: u16, right: u16| -> u16 {
-        let width = (right.wrapping_sub(left) as i16).wrapping_shl(7);
-        let middle = right.wrapping_add(left).wrapping_shl(7);
-        let v2 = middle
-            .wrapping_add(scaled_mult(tx, width) as u16)
-            .wrapping_add(1);
-        v2 >> 1
-    };
-    let lerp_y = |top: u16, bottom: u16| -> u16 {
-        let width = (bottom as i16).wrapping_sub(top as i16);
-        let middle = bottom.wrapping_add(top);
-        let blend = middle
-            .wrapping_add(scaled_mult(ty, width) as u16)
-            .wrapping_add(0x80);
-        blend >> 8
-    };
     for (c, o) in out.iter_mut().enumerate() {
-        let t = |xx: i64, yy: i64| u16::from(src.texel(xx, yy, c));
-        let top = lerp_x(t(ax0, ay0), t(ax1, ay0));
-        let bottom = lerp_x(t(ax0, ay1), t(ax1, ay1));
-        *o = lerp_y(top, bottom) as u8;
+        *o = p.blend(
+            src.texel(ax0, ay0, c),
+            src.texel(ax1, ay0, c),
+            src.texel(ax0, ay1, c),
+            src.texel(ax1, ay1, c),
+        );
     }
 }
 

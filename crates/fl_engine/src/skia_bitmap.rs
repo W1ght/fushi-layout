@@ -11,7 +11,7 @@
 //! https://skia.googlesource.com/skia/+/3279352fdf1fbbd01a6dd024a52d3f178a6d5f07/src/core/SkMipmap.cpp
 //! https://skia.googlesource.com/skia/+/3279352fdf1fbbd01a6dd024a52d3f178a6d5f07/src/opts/SkRasterPipeline_opts.h
 
-use fl_blur::pipeline::mad;
+use fl_blur::pipeline::{mad, LowpBilerp};
 
 /// 一层像素：预乘 RGBA（`bpp == 4`）或 A8（`bpp == 1`），行紧密排列。
 #[derive(Clone, Debug)]
@@ -789,34 +789,6 @@ fn lowp_matrix(m: &Mat, x: f32, y: f32) -> (f32, f32) {
     }
 }
 
-/// `scaled_mult`（x86 `mulhrs`）：Q15 乘法，`(a·b + 2^14) >> 15`。
-fn scaled_mult(a: i16, b: i16) -> i16 {
-    ((i32::from(a) * i32::from(b) + (1 << 14)) >> 15) as i16
-}
-
-fn lerp_x(left: u16, right: u16, t: i16) -> u16 {
-    let width = (right.wrapping_sub(left) as i16).wrapping_shl(7);
-    let middle = right.wrapping_add(left).wrapping_shl(7);
-    let v2 = middle
-        .wrapping_add(scaled_mult(t, width) as u16)
-        .wrapping_add(1);
-    v2 >> 1
-}
-
-fn lerp_y(top: u16, bottom: u16, t: i16) -> u16 {
-    let width = (bottom as i16).wrapping_sub(top as i16);
-    let middle = bottom.wrapping_add(top);
-    let blend = middle
-        .wrapping_add(scaled_mult(t, width) as u16)
-        .wrapping_add(0x80);
-    blend >> 8
-}
-
-/// 坐标量化：`floor(65536·v + 0.5) - 32768`，得 16.16 定点的左上采样点。
-fn quantize(v: f32) -> i32 {
-    (libm::floorf(65536. * v + 0.5) as i32).wrapping_sub(32768)
-}
-
 pub(crate) fn lowp_bilerp_8888(
     level: &Raster,
     inv: &Mat,
@@ -830,10 +802,9 @@ pub(crate) fn lowp_bilerp_8888(
     for y in top..bottom {
         for x in left..right {
             let (u, v) = lowp_matrix(inv, x as f32 + 0.5, y as f32 + 0.5);
-            let (qx, qy) = (quantize(u), quantize(v));
-            let (sx, sy) = (qx >> 16, qy >> 16);
-            let tx = (qx ^ 0x8000) as i16;
-            let ty = (qy ^ 0x8000) as i16;
+            // 坐标量化与 lerp_x / lerp_y 定点运算与 fl_blur 的缩放模糊共用一份。
+            let p = LowpBilerp::new(u, v);
+            let (sx, sy) = (p.x0, p.y0);
             let ax0 = sx.clamp(0, w) as usize;
             let ax1 = sx.wrapping_add(1).clamp(0, w) as usize;
             let ay0 = sy.clamp(0, h) as usize;
@@ -842,9 +813,7 @@ pub(crate) fn lowp_bilerp_8888(
             let (bl, br) = (level.texel(ax0, ay1), level.texel(ax1, ay1));
             let o = (y as usize * width + x as usize) * 4;
             for (ch, slot) in out[o..o + 4].iter_mut().enumerate() {
-                let upper = lerp_x(u16::from(tl[ch]), u16::from(tr[ch]), tx);
-                let lower = lerp_x(u16::from(bl[ch]), u16::from(br[ch]), tx);
-                *slot = lerp_y(upper, lower, ty) as u8;
+                *slot = p.blend(tl[ch], tr[ch], bl[ch], br[ch]);
             }
         }
     }
