@@ -803,10 +803,15 @@ pub fn apply_coverage(v: u8, coverage: u8) -> u8 {
     }
 }
 
-/// `SkScalarToFixed` 再转 24.8（`SkFixedToFDot8`）。
+/// `SkScalarToFixed` 再转 24.8（`SkFixedToFDot8`：`(x + 0x80) >> 8`）。
+///
+/// Skia 里这一步不会溢出：`SkDraw::drawRect` 先查 `SkRectPriv::FitsInFixed(bbox)`（|坐标| ≤ 32767），
+/// 不满足就改走 `draw_rect_as_path`，到不了 `AntiFillRect`。本移植还没有那条路径分支，裁剪后坐标
+/// 可能超过 32767，`SkFloatToFixed` 饱和到 `SK_MaxS32FitsInFloat` 后再加 0x80 会越过 i32。
+/// 这里在 i64 中计算：32767 以内的结果与 Skia 逐位相同，超出时不溢出（结果按饱和值换算）。
 fn fdot8(v: f32) -> i32 {
-    let fixed = saturate2int(v * 65536.0);
-    (fixed + 0x80) >> 8
+    let fixed = i64::from(saturate2int(v * 65536.0));
+    ((fixed + 0x80) >> 8) as i32
 }
 
 /// `SkScan::AntiFillRect` 的覆盖率：`rect` 先与裁剪区 `clip`（整数）求交，再按 24.8 定点
@@ -1232,6 +1237,32 @@ mod tests {
         assert_eq!(out[0], 200);
         lowp_bilerp(&src, 1.0, 0.5, &mut out);
         assert_eq!(out[0], 105);
+    }
+
+    #[test]
+    fn fdot8_does_not_overflow_past_fixed_range() {
+        // 32767 以内与 SkFixedToFDot8 逐位相同。
+        assert_eq!(fdot8(0.25), 64);
+        assert_eq!(fdot8(32767.5), 32767 * 256 + 128);
+        // SkFloatToFixed 饱和到 SK_MaxS32FitsInFloat（2147483520）后 + 0x80 越过 i32::MAX。
+        assert_eq!(fdot8(40_000.0), 8_388_608);
+        assert_eq!(fdot8(f32::MAX), 8_388_608);
+        assert_eq!(fdot8(-40_000.0), -8_388_607);
+        // 宽于 32767 的裁剪区（Skia 在 drawRect 里改走路径光栅，本移植未覆盖）不再溢出。
+        let clip = IRect::new(0, 0, 40_000, 1);
+        let mut cov = vec![0u8; 40_000];
+        anti_fill_rect(
+            Rect {
+                l: 0.5,
+                t: 0.0,
+                r: 39_999.5,
+                b: 1.0,
+            },
+            clip,
+            &mut cov,
+        );
+        assert_eq!(cov[0], 127);
+        assert!(cov[1..32_767].iter().all(|&a| a == 255));
     }
 
     #[test]
