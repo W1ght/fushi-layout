@@ -253,27 +253,27 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     if count_steps {
         return scripted::step_count(&html, path, &opts, &axes).map(Some);
     }
-    // 带脚本时子框架文档来自脚本协调器（脚本执行后的快照）；否则由流水线按 iframe 属性读取。
-    let (html, frames) = if let Some(n) = step {
-        let snap = scripted::snapshot_step(&html, path, n, &opts, &axes)?;
-        (snap.html, Some(snap.frames))
-    } else if scripts {
-        let snap = scripted::snapshot(&html, path, &opts, &axes)?;
-        (snap.html, Some(snap.frames))
-    } else {
-        (html, None)
-    };
-    let frames = frames.as_deref();
-    let base = path.parent().unwrap_or(Path::new("."));
-    let mut dom = if let Some(count) = restore_anchors {
-        parse_host_snapshot(&html, count)?
-    } else {
-        fl_engine::dom::DomTree::parse_document(&html)
-    };
-    if let Some(paths) = row_groups {
-        host_rows::restore(&mut dom.dom, paths)?;
-    }
     let render = || -> Result<fl_engine::layout::LayoutOutput, String> {
+        // 带脚本时子框架文档来自脚本协调器（脚本执行后的快照）；否则由流水线按 iframe 属性读取。
+        let (html, frames) = if let Some(n) = step {
+            let snap = scripted::snapshot_step(&html, path, n, &opts, &axes)?;
+            (snap.html, Some(snap.frames))
+        } else if scripts {
+            let snap = scripted::snapshot(&html, path, &opts, &axes)?;
+            (snap.html, Some(snap.frames))
+        } else {
+            (html, None)
+        };
+        let frames = frames.as_deref();
+        let base = path.parent().unwrap_or(Path::new("."));
+        let mut dom = if let Some(count) = restore_anchors {
+            parse_host_snapshot(&html, count)?
+        } else {
+            fl_engine::dom::DomTree::parse_document(&html)
+        };
+        if let Some(paths) = row_groups {
+            host_rows::restore(&mut dom.dom, paths)?;
+        }
         Ok(if png_path.is_some() || frame_path.is_some() {
             // 主文档按文件路径渲染：子框架自引用判定把主文档计入祖先链。
             let (output, fonts, frame) = build_frame(dom, path, &opts, &axes, frames)?;
@@ -305,8 +305,8 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         })
     };
     let mut output = if let Some(file) = unsupported_path {
-        let (result, report) = fl_engine::style::unsupported::collect(render);
-        let output = result?;
+        let (result, mut report) = fl_engine::style::unsupported::collect(render);
+        report.render_succeeded = Some(result.is_ok());
         if let Some(dir) = Path::new(file)
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
@@ -318,7 +318,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
             serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
         )
         .map_err(|e| format!("写不了 {file}：{e}"))?;
-        output
+        result?
     } else {
         render()?
     };

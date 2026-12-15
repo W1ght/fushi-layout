@@ -10,8 +10,11 @@ pub struct Report {
     pub unknown_properties: BTreeMap<String, usize>,
     pub unsupported_values: BTreeMap<String, usize>,
     pub unknown_at_rules: BTreeMap<String, usize>,
-    // 未接入脚本探针时不能将未测记为零。
+    /// 只有拿到脚本文档运行报告才提供计数。未测不能计零。
     pub dom_calls: Option<usize>,
+    pub dom_apis: BTreeMap<&'static str, usize>,
+    pub script_errors: Option<usize>,
+    pub render_succeeded: Option<bool>,
 }
 
 #[derive(Default)]
@@ -41,6 +44,27 @@ pub fn collect<T>(render: impl FnOnce() -> T) -> (T, Report) {
     let out = render();
     let report = ACTIVE.with(|state| state.take().expect("采集已开始").report);
     (out, report)
+}
+
+/// 脚本工作线程只返回固定名称计数，协调器在原渲染线程归并各框架。
+pub fn script_report(report: &fl_script::ScriptReport) {
+    ACTIVE.with(|state| {
+        if let Some(c) = state.borrow_mut().as_mut() {
+            let r = &mut c.report;
+            *r.dom_calls.get_or_insert(0) += report.dom_gaps.values().sum::<usize>();
+            for (&name, &count) in &report.dom_gaps {
+                *r.dom_apis.entry(name).or_default() += count;
+            }
+        }
+    });
+}
+
+pub fn script_errors(count: usize) {
+    ACTIVE.with(|state| {
+        if let Some(c) = state.borrow_mut().as_mut() {
+            *c.report.script_errors.get_or_insert(0) += count;
+        }
+    });
 }
 
 pub(super) fn at_rule(name: &str) {

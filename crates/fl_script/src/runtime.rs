@@ -636,6 +636,8 @@ fn fire_due_timers(
 /// 一次文档脚本运行的结果：脚本 / 监听器 / 定时器报出的错误（不中断后续脚本，与浏览器一致）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScriptReport {
+    /// 顶层脚本异常中能按调用点定位的候选缺口。键限内置 API 名，无法识别的异常仍保留在 errors。
+    pub dom_gaps: BTreeMap<&'static str, usize>,
     /// 按发生顺序记录的错误文本。
     pub errors: Vec<String>,
 }
@@ -1577,7 +1579,10 @@ enum ExecError {
 }
 
 /// 字段按声明顺序析构：持久化的 JS 引用必须先于 `Context` / `Runtime` 释放。
+mod dom_gaps;
+
 struct Worker {
+    gaps: BTreeMap<&'static str, usize>,
     entry: HostEntry,
     context: Context,
     runtime: Runtime,
@@ -2022,6 +2027,7 @@ impl Worker {
             link.wrap_node = Some(wrap_node);
         }
         Ok(Self {
+            gaps: BTreeMap::new(),
             entry,
             context,
             runtime,
@@ -2295,6 +2301,7 @@ impl Worker {
     }
 
     fn run_document_scripts(&mut self) -> Result<ScriptReport, String> {
+        self.gaps.clear();
         let (errors_before, dropped_before) = {
             let inner = self.shared.state.borrow();
             (inner.errors.len(), inner.errors_dropped)
@@ -2333,7 +2340,10 @@ impl Worker {
         errors.extend(HostInner::dropped_note(
             dropped.saturating_sub(dropped_before),
         ));
-        Ok(ScriptReport { errors })
+        Ok(ScriptReport {
+            errors,
+            dom_gaps: std::mem::take(&mut self.gaps),
+        })
     }
 
     /// 执行一段脚本源码；普通错误记录，致命错误上抛。
@@ -2347,6 +2357,9 @@ impl Worker {
             ScriptSource::Code(code) => match self.eval_top_level(&code) {
                 Ok(_) => Ok(()),
                 Err(ExecError::Script(msg)) => {
+                    if let Some(name) = dom_gaps::missing_call(&code, &msg) {
+                        *self.gaps.entry(name).or_default() += 1;
+                    }
                     self.push_error(msg);
                     Ok(())
                 }

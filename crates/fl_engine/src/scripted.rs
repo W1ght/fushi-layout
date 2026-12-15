@@ -342,7 +342,8 @@ impl Page {
 
     /// 执行文档脚本与 `DOMContentLoaded`，加载已插入的子框架，再派发 `load`。
     fn load_context(&mut self, index: usize) -> Result<(), String> {
-        self.session(index).run_document_scripts()?;
+        let report = self.session(index).run_document_scripts()?;
+        fl_engine::style::unsupported::script_report(&report);
         self.load_children(index)?;
         self.session(index).fire_load()?;
         // load 监听器里插入的子框架同样要加载完。
@@ -502,6 +503,7 @@ impl Page {
         for context in &mut self.contexts {
             count += context.session.take_script_errors()?.len();
         }
+        fl_engine::style::unsupported::script_errors(count);
         if count > 0 {
             return Err(format!("{what}（{count} 条错误）"));
         }
@@ -627,6 +629,20 @@ mod tests {
                 "/../.."
             ))),
         }
+    }
+
+    #[test]
+    fn diagnostics_survive_script_failure_without_recording_source() {
+        let path = repo().join("conformance/corpus/dict/mdx/iframe-content-script.html");
+        let (result, report) = fl_engine::style::unsupported::collect(|| {
+            Page::new("<script>document.createElement('canvas').getContext('secret')</script><script>privateName()</script>", &path, &opts(), &Axes::default())
+        });
+        assert!(result.is_err());
+        assert_eq!(report.dom_calls, Some(1));
+        assert_eq!(report.dom_apis.get("getContext"), Some(&1));
+        assert_eq!(report.script_errors, Some(2));
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("secret") && !json.contains("privateName"));
     }
 
     #[test]

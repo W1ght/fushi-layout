@@ -183,7 +183,7 @@ T0 已将 `layout.rs` 从 14,637 行拆到 1,820 行，新增 16 个模块。36 
 
 | 编号 | 做什么 | 文件 | 依赖 | 完成判据 | 代理 |
 |---|---|---|---|---|---|
-| S1 | 用量统计：静态扫描真实 MDX 脚本与 Anki 模板，加运行时记录未实现调用，得到 DOM / Web API 缺口清单。重点确认 MathJax、`<canvas>`、`localStorage`、`<audio>` 的出现比例 | 新增 `tools/dom_usage.mjs`，产出 `docs/dom-gaps.md` | G3 | 清单入库，按影响文档数排序 | general |
+| S1 | 用量统计：静态扫描真实 MDX 脚本与 Anki 模板，加运行时记录未实现调用，得到 DOM / Web API 缺口清单。重点确认 MathJax、`<canvas>`、`localStorage`、`<audio>` 的出现比例 | 新增 `tools/dom_usage.mjs`，产出 [DOM 缺口清单](dom-gaps.md) | G3 | 清单入库，按影响文档数排序 | general |
 | S2 | 按 S1 清单补 DOM / Web API | `crates/fl_script/src/dom_shim.js`、`web_shim.js`、`dom.rs` | S1 | 每项附用例；相关语料 Q0 的未实现调用数下降 | 视难度 |
 | S3 | 脚本与宿主的事件通路：点击、输入、滚动事件进脚本；`sound://`、`entry://`、Anki 的 `pycmd` 等回调出到宿主 | `fl_script`、`fl_host` | H1a、H6 | 示例应用里点击 MDX 词条的展开按钮生效，点击发音触发宿主回调 | architect |
 | S4 | 不可信内容的沙箱复核：Anki 模板和导入词典的脚本默认无网络、无文件访问，时间 / 内存 / 栈上限在宿主模式下生效；写成威胁模型文档 | `fl_script`、新增 `docs/script-sandbox.md` | S3、H6、H7 | 恶意脚本用例（死循环、内存炸弹、深递归）在示例应用里被中止且不崩溃 | reviewer |

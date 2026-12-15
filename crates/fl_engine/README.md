@@ -169,8 +169,9 @@ node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
 - [#60](https://github.com/hajisensai/fushi-layout/issues/60) 的层叠、字体容器、弹窗布局整合自 W1ght 的 [ac49fe8](https://github.com/W1ght/fushi-layout/commit/ac49fe8)，矩阵实现共用本仓库配置。
 - 词典脚本和阅读器工具分别见 [脚本说明](../fl_script/README.md) 和 [阅读器宿主](../../conformance/hosts/reader/README.md)。脚本引擎以主线正式合入版本为基础。其余早期分支基于主仓库变更许可证前的版本。合并或发布前应单独核对贡献授权，不能直接从主仓库的许可证推断。
 
-## 本机 CSS 诊断
+## 本机 CSS 与脚本诊断
 
-`fl-engine page.html --out target/tree.json --unsupported-out target/css.local.json` 在主渲染期间统计作者规则。按匹配到的不同属性和值组合去重，未知属性进入 `unknown_properties`，现有支持性探针未接受的值按属性汇总到 `unsupported_values`。未知 at 规则按解析次数记录到 `unknown_at_rules`。仅作缺口线索，未匹配选择器、未执行的分支及变量求值后的合法性无法由此证明。原始键名可能来自私有页面，报告限本机使用。脚本 API 覆盖尚未测量，`dom_calls` 为 null。
+`fl-engine page.html --out target/tree.json --unsupported-out target/css.local.json` 在主渲染期间统计作者规则。按匹配到的不同属性和值组合去重，未知属性进入 `unknown_properties`，现有支持性探针未接受的值按属性汇总到 `unsupported_values`。未知 at 规则按解析次数记录到 `unknown_at_rules`。仅作缺口线索，未匹配选择器、未执行的分支及变量求值后的合法性无法由此证明。原始键名可能来自私有页面，报告限本机使用。
+启用 `--scripts` 时仍只接受仓库内受信的词典语料。加载时归并主页面和子框架的脚本报告。`dom_apis` 是按固定 API 名归类的顶层未捕获调用失败，`dom_calls` 是其总次数，没有拿到脚本报告时为 null。`script_errors` 记录协调器取到的错误条数，含无法分类的错误，受会话错误配额约束。脚本失败依然返回非零，渲染闭包失败时尽量写出 `render_succeeded: false` 的部分诊断。命令参数、路径或文件读取失败可能不产生报告，检查退出状态并避免复用旧文件。覆盖限制与本机脱敏统计见 [DOM 缺口](../../docs/dom-gaps.md)。
 
 与 Windows Chromium 对照时显式传 `--glyph-metrics directwrite`。默认 FreeType 用于 Linux 参考。诊断不改变布局判定和差异容差。
