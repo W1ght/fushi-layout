@@ -22,7 +22,12 @@ runs:
         chrome="$install_dir/chrome-linux64/chrome"
         # Ubuntu 的 AppArmor 配置只覆盖系统 Chrome，使用同包的沙箱辅助程序。
         sandbox=/usr/local/libexec/fushi-layout-chrome-sandbox
-        sudo install -D -o root -g root -m 4755 "$install_dir/chrome-linux64/chrome_sandbox" "$sandbox"
+        # 自托管 runner（fl-ref）的 runner 用户没有 sudo，沙箱由 root 预装：已是 root 所有的 setuid 且与本包逐字节相同时沿用。
+        if [[ -u "$sandbox" && "$(stat -c %u "$sandbox")" == 0 ]] && cmp -s "$install_dir/chrome-linux64/chrome_sandbox" "$sandbox"; then
+          printf '沿用已安装的沙箱 %s\n' "$sandbox"
+        else
+          sudo install -D -o root -g root -m 4755 "$install_dir/chrome-linux64/chrome_sandbox" "$sandbox"
+        fi
         version="$("$chrome" --version)"
         printf '%s\n' "$version"
         # `--version` 的输出末尾带空格，按空白切词取最后一个字段。
