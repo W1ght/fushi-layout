@@ -222,3 +222,21 @@ fn first_line_reaches_only_the_first_in_flow_block_chain() {
     let later = outer.children.last().expect("后一个块");
     assert_eq!(first_text_width(later), 10.);
 }
+
+#[test]
+fn huge_initial_letter_and_font_sizes_stop_at_blinks_maximum_font_size() {
+    // `initial-letter` 极大时比例字号溢出或远超字体栈能处理的尺寸：截到 Blink 最大字号
+    // 10000px 后按 1px 递减，排版有限步内结束。
+    for size in ["1e36", "1e6"] {
+        let css = format!("p{{width:100px}} p::first-letter{{initial-letter:{size}}}");
+        let out = render(&css, "<p>Abc</p>");
+        let letter = cluster(&out, 0, 0);
+        assert!(
+            letter.width.is_finite() && letter.width <= 10000.,
+            "{size}: {letter:?}"
+        );
+    }
+    // 指定字号同样截到 10000px（`FontBuilder::SetSize`）。
+    let out = render("p{font-size:1e9px; line-height:1}", "<p>A</p>");
+    assert_eq!(cluster(&out, 0, 0).width, 10000.);
+}

@@ -1043,10 +1043,16 @@ fn normalize_family(family: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Blink 允许的最大字号（`computed_style_constants.h` 的 `kMaximumAllowedFontSize`）：
+/// `FontBuilder::SetSize` 把指定字号截到它，过大的字号会让部分平台的字体栈崩溃。
+pub const MAXIMUM_ALLOWED_FONT_SIZE: f32 = 10000.0;
+
 /// Blink 字体缓存把有效字号截断到百分之一 CSS px。行盒度量和整形须命中同一个尺寸。
 /// 输入与返回值均为 CSS px；在乘以设备像素比以前只换算一次。
+/// 字号先截到 [`MAXIMUM_ALLOWED_FONT_SIZE`]，`× 100` 不会溢出成无穷。
 pub fn cached_font_size(px: f64) -> f64 {
-    f64::from((px as f32 * 100.0).floor()) / 100.0
+    let px = (px as f32).min(MAXIMUM_ALLOWED_FONT_SIZE);
+    f64::from((px * 100.0).floor()) / 100.0
 }
 
 /// 字体是否含 GPOS 连笔附着（LookupType 3）。
@@ -1112,6 +1118,9 @@ mod tests {
         assert_eq!(cached_font_size(14.375), 14.37);
         assert_eq!(cached_font_size(16.0 * 1.2), 19.2);
         assert_eq!(cached_font_size(20.0), 20.0);
+        // 超大字号截到 Blink 上限，不溢出成无穷。
+        assert_eq!(cached_font_size(1e36), 10000.0);
+        assert_eq!(cached_font_size(f64::INFINITY), 10000.0);
     }
 
     /// 不同目录的文档以不同的相对路径引用同一字体文件时，必须命中同一份解码数据，

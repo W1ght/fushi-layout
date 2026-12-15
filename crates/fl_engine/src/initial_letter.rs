@@ -226,19 +226,25 @@ impl LayoutContext<'_> {
         let lh = line_height as f32;
         let desired = lh * (letter.size - 1.) + self.cap_height(&para, para.font_size as f32);
         let cap = self.cap_height(&style, style.font_size as f32);
+        // Blink `ComputeInitialLetterFont` 从按比例求得的字号起每次减 1px，直到大写高度不超过
+        // 目标。字号先截到 Blink 的最大字号：`initial-letter` 取极大值（如 1e36）时比例字号
+        // 溢出，或远超字体栈能处理的尺寸；截断后递减最多 `MAXIMUM_ALLOWED_FONT_SIZE` 次。
+        let max_size = crate::fonts::MAXIMUM_ALLOWED_FONT_SIZE;
         let mut size = if cap > 0. {
-            desired * style.font_size as f32 / cap
+            (desired * style.font_size as f32 / cap).min(max_size)
         } else {
             style.font_size as f32
         };
+        let mut steps = max_size as u32;
         let size = loop {
-            if size <= 1. {
+            if size <= 1. || steps == 0 {
                 break style.font_size as f32;
             }
             if self.cap_height(&style, size) <= desired {
                 break size;
             }
             size -= 1.;
+            steps -= 1;
         };
         let mut glyph_style = style.clone();
         glyph_style.font_size = f64::from(size);

@@ -2035,7 +2035,9 @@ impl StyleEngine {
                     } else if let Some(px) = parse_font_size(t, parent_fs, early_ctx) {
                         // Blink 在计算字号时保存为 float。先收敛到同一精度，避免
                         // 25px × 1.15em 的双精度尾差把后续边距向下截到 28.734375px。
-                        style.font_size = f64::from(px as f32);
+                        // 指定字号截到 Blink 上限（`FontBuilder::SetSize`）。
+                        style.font_size =
+                            f64::from((px as f32).min(crate::fonts::MAXIMUM_ALLOWED_FONT_SIZE));
                         // ch / ex 已换算成 px，「是否跟随父字号」按换算前的写法判断。
                         let source = resolve_vars(raw_v, &style.custom_props);
                         let relative = font_size::is_font_relative_length(&source)
