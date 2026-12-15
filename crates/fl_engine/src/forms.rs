@@ -189,11 +189,12 @@ fn float_attr(dom: &DomTree, id: NodeId, name: &str) -> Option<f64> {
     s[..i].parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-/// meter 的取值区间（`HTMLMeterElement::GetGaugeRegion`）。
+/// meter 当前值所在区域的好坏程度（HTML §4.10.14 的 optimum / suboptimal / even less good
+/// region），决定量规的配色。非 meter 控件恒为 `Optimal`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Region {
-    Optimum,
-    Suboptimum,
+enum MeterBand {
+    Optimal,
+    Suboptimal,
     EvenLessGood,
 }
 
@@ -214,7 +215,7 @@ pub(crate) struct Control {
     active: bool,
     /// range 的值位置、progress 的进度（负数为不确定态）、meter 的比例，均在 0..=1。
     position: f64,
-    region: Region,
+    region: MeterBand,
 }
 
 impl Control {
@@ -231,7 +232,7 @@ impl Control {
             themed: false,
             checked: false,
             position: 0.,
-            region: Region::Optimum,
+            region: MeterBand::Optimal,
             ..self
         }
     }
@@ -460,10 +461,10 @@ pub(super) fn init<'a>(
     let disabled = button::disabled(dom, id);
     let checked = matches!(kind, Kind::Checkbox | Kind::Radio) && dom.attr(id, "checked").is_some();
     let (position, region) = match kind {
-        Kind::Range => (range_position(dom, id), Region::Optimum),
-        Kind::Progress => (progress_position(dom, id), Region::Optimum),
+        Kind::Range => (range_position(dom, id), MeterBand::Optimal),
+        Kind::Progress => (progress_position(dom, id), MeterBand::Optimal),
         Kind::Meter => meter_state(dom, id),
-        _ => (0., Region::Optimum),
+        _ => (0., MeterBand::Optimal),
     };
     // 列表框由 CSS 绘制背景与边框（ThemePainter 对 kListbox 返回 true）；file 的 UA 外观为 none。
     let themed = appearance
@@ -553,8 +554,47 @@ fn progress_position(dom: &DomTree, id: NodeId) -> f64 {
     }
 }
 
-/// meter 的比例与区间（HTML §4.10.14 的边界规则与 `HTMLMeterElement::GetGaugeRegion`）。
-fn meter_state(dom: &DomTree, id: NodeId) -> (f64, Region) {
+/// 量规被 low、high 两个边界分成的三段：低段 [min, low]、中段 [low, high]、高段 [high, max]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeterSegment {
+    Low,
+    Middle,
+    High,
+}
+
+/// 点 `x` 落在哪一段。恰好落在 low 或 high 上的点同属两段，归入离 `toward` 更近的那一段；
+/// `toward` 为 `None` 时归中段。
+fn meter_segment(x: f64, low: f64, high: f64, toward: Option<MeterSegment>) -> MeterSegment {
+    if x < low {
+        MeterSegment::Low
+    } else if x > high {
+        MeterSegment::High
+    } else if x == low && toward == Some(MeterSegment::Low) {
+        MeterSegment::Low
+    } else if x == high && toward == Some(MeterSegment::High) {
+        MeterSegment::High
+    } else {
+        MeterSegment::Middle
+    }
+}
+
+/// HTML §4.10.14（<https://html.spec.whatwg.org/multipage/form-elements.html#the-meter-element>）：
+/// optimum 所在的段是最佳区域；optimum 落在中段（含边界）时低段与高段都只是次佳，落在低段或
+/// 高段时中段次佳、另一端的段更差。于是区域只取决于当前值所在段与 optimum 所在段相隔几段：
+/// 0 段为最佳、1 段为次佳、2 段为更差。规范没有细分恰在边界上的值，这里归入靠近 optimum 的
+/// 一段，与 Chrome 158 一致。各参数已按规范的边界规则夹取（min ≤ low ≤ high ≤ max）。
+fn meter_band(value: f64, low: f64, high: f64, optimum: f64) -> MeterBand {
+    let best = meter_segment(optimum, low, high, None);
+    let here = meter_segment(value, low, high, Some(best));
+    match (here as i8 - best as i8).unsigned_abs() {
+        0 => MeterBand::Optimal,
+        1 => MeterBand::Suboptimal,
+        _ => MeterBand::EvenLessGood,
+    }
+}
+
+/// meter 的比例与区域（HTML §4.10.14 的边界规则，区域见 `meter_band`）。
+fn meter_state(dom: &DomTree, id: NodeId) -> (f64, MeterBand) {
     let min = float_attr(dom, id, "min").unwrap_or(0.);
     let max = float_attr(dom, id, "max").unwrap_or(1.).max(min);
     let value = float_attr(dom, id, "value").unwrap_or(0.).clamp(min, max);
@@ -563,27 +603,7 @@ fn meter_state(dom: &DomTree, id: NodeId) -> (f64, Region) {
     let optimum = float_attr(dom, id, "optimum")
         .unwrap_or((min + max) / 2.)
         .clamp(min, max);
-    let region = if optimum < low {
-        if value <= low {
-            Region::Optimum
-        } else if value <= high {
-            Region::Suboptimum
-        } else {
-            Region::EvenLessGood
-        }
-    } else if high < optimum {
-        if high <= value {
-            Region::Optimum
-        } else if low <= value {
-            Region::Suboptimum
-        } else {
-            Region::EvenLessGood
-        }
-    } else if low <= value && value <= high {
-        Region::Optimum
-    } else {
-        Region::Suboptimum
-    };
+    let region = meter_band(value, low, high, optimum);
     let position = if max > min {
         (value - min) / (max - min)
     } else {
@@ -1720,12 +1740,12 @@ impl Control {
         };
         let value = Rect { x, width, ..inner };
         let gauge = match (self.region, self.dark) {
-            (Region::Optimum, false) => [0x10, 0x7c, 0x10, 255],
-            (Region::Optimum, true) => [0x74, 0xb3, 0x74, 255],
-            (Region::Suboptimum, false) => [0xff, 0xb9, 0x00, 255],
-            (Region::Suboptimum, true) => [0xf2, 0xc8, 0x12, 255],
-            (Region::EvenLessGood, false) => [0xd8, 0x3b, 0x01, 255],
-            (Region::EvenLessGood, true) => [0xe9, 0x8f, 0x6d, 255],
+            (MeterBand::Optimal, false) => [0x10, 0x7c, 0x10, 255],
+            (MeterBand::Optimal, true) => [0x74, 0xb3, 0x74, 255],
+            (MeterBand::Suboptimal, false) => [0xff, 0xb9, 0x00, 255],
+            (MeterBand::Suboptimal, true) => [0xf2, 0xc8, 0x12, 255],
+            (MeterBand::EvenLessGood, false) => [0xd8, 0x3b, 0x01, 255],
+            (MeterBand::EvenLessGood, true) => [0xe9, 0x8f, 0x6d, 255],
         };
         clipped(scene, inner, (radius - 1.).max(0.), |scene| {
             fill(scene, value, 0., gauge)
@@ -1876,11 +1896,65 @@ mod tests {
     #[test]
     fn meter_regions_follow_optimum_side() {
         let d = dom("<meter min=0 max=100 low=30 high=70 optimum=10 value=50></meter>");
-        assert_eq!(meter_state(&d, find(&d, "meter")).1, Region::Suboptimum);
+        assert_eq!(meter_state(&d, find(&d, "meter")).1, MeterBand::Suboptimal);
         let d = dom("<meter min=0 max=100 low=30 high=70 optimum=10 value=90></meter>");
-        assert_eq!(meter_state(&d, find(&d, "meter")).1, Region::EvenLessGood);
+        assert_eq!(
+            meter_state(&d, find(&d, "meter")).1,
+            MeterBand::EvenLessGood
+        );
         let d = dom("<meter value=0.4></meter>");
-        assert_eq!(meter_state(&d, find(&d, "meter")), (0.4, Region::Optimum));
+        assert_eq!(
+            meter_state(&d, find(&d, "meter")),
+            (0.4, MeterBand::Optimal)
+        );
+    }
+
+    /// 改写前按 optimum 所在侧分支判断的实现，只作对照。
+    fn branchy_band(value: f64, low: f64, high: f64, optimum: f64) -> MeterBand {
+        if optimum < low {
+            if value <= low {
+                MeterBand::Optimal
+            } else if value <= high {
+                MeterBand::Suboptimal
+            } else {
+                MeterBand::EvenLessGood
+            }
+        } else if high < optimum {
+            if high <= value {
+                MeterBand::Optimal
+            } else if low <= value {
+                MeterBand::Suboptimal
+            } else {
+                MeterBand::EvenLessGood
+            }
+        } else if low <= value && value <= high {
+            MeterBand::Optimal
+        } else {
+            MeterBand::Suboptimal
+        }
+    }
+
+    /// 在 0..=6 的半整数网格上穷举 min ≤ low ≤ high ≤ max 与 value、optimum（含全部边界重合），
+    /// 分段距离写法与分支写法逐一相同。
+    #[test]
+    fn meter_band_matches_branchy_rules_exhaustively() {
+        let grid: Vec<f64> = (0..=12).map(|i| f64::from(i) / 2.).collect();
+        let mut cases = 0u32;
+        for &low in &grid {
+            for &high in grid.iter().filter(|&&h| h >= low) {
+                for &value in &grid {
+                    for &optimum in &grid {
+                        assert_eq!(
+                            meter_band(value, low, high, optimum),
+                            branchy_band(value, low, high, optimum),
+                            "value={value} low={low} high={high} optimum={optimum}"
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 91 * 13 * 13);
     }
 
     #[test]

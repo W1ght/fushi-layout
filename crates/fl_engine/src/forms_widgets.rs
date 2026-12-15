@@ -10,7 +10,7 @@
 //! - 日期 / 时间输入的日历与时钟图标（`::-webkit-calendar-picker-indicator` 的背景图）。
 use super::super::{apply_declaration, ComputedStyle, DomTree, NodeId};
 use super::temporal::Type;
-use super::{push_element, push_text, text_width, Control, Kind, Region, Styles};
+use super::{push_element, push_text, text_width, Control, Kind, MeterBand, Styles};
 use crate::css_math::LengthContext;
 use crate::fonts::FontRegistry;
 use crate::fragments::Rect;
@@ -447,7 +447,7 @@ pub(super) fn plain_meter(
     content: Rect,
     style: &ComputedStyle,
     position: f64,
-    region: Region,
+    region: MeterBand,
 ) {
     let quarter = crate::text::snap_layout_unit(content.height / 4.);
     let bar = Rect {
@@ -473,11 +473,13 @@ pub(super) fn plain_meter(
     };
     let value = Rect { x, width, ..bar };
     let gauge = match region {
-        Region::Optimum => "linear-gradient(to bottom, #ad7, #cea 20%, #7a3 45%, #7a3 55%, #ad7)",
-        Region::Suboptimum => {
+        MeterBand::Optimal => {
+            "linear-gradient(to bottom, #ad7, #cea 20%, #7a3 45%, #7a3 55%, #ad7)"
+        }
+        MeterBand::Suboptimal => {
             "linear-gradient(to bottom, #fe7, #ffc 20%, #db3 45%, #db3 55%, #fe7)"
         }
-        Region::EvenLessGood => {
+        MeterBand::EvenLessGood => {
             "linear-gradient(to bottom, #f77, #fcc 20%, #d44 45%, #d44 55%, #f77)"
         }
     };
