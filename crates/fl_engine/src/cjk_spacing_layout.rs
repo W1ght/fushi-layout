@@ -228,13 +228,17 @@ pub(super) fn spread_justification(
         return out;
     }
     let amounts = cjk_spacing::distribute_justification(extra, slots.len());
-    // 与 Blink `NextExpansion` 一致：最后消费的机会领取余数，其余领等额。
+    // 与 Blink `NextExpansion` 一致：每消费一处机会计数减一，计数归零的那一处领取余数，
+    // 其余领等额。行尾连字符的机会计入了总数（`SetupJustificationOpportunity` 在结果之后
+    // 数 `hyphen.Text()`），但 `JustifyResults` 只对各项的 ShapeResult 与原子项施加扩展，
+    // 从不消费它：计数到不了零，没有任何一处领余数，连字符那份也不分给别处。
     let per = amounts[0];
     let remainder = amounts[slots.len() - 1];
+    let never_consumed = slots.iter().any(|s| s.unit >= unit_count);
     let last = slots
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.unit < unit_count)
+        .filter(|(_, s)| s.unit < unit_count && !never_consumed)
         .max_by_key(|(i, s)| (rank(s.unit), !s.before, *i))
         .map(|(i, _)| i);
     for (i, slot) in slots.iter().enumerate() {
@@ -249,4 +253,24 @@ pub(super) fn spread_justification(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyphen_opportunity_counts_but_is_never_consumed() {
+        let slot = |unit, before| JustifySlot { unit, before };
+        // 两处文字机会：后一处领余数。
+        let out = spread_justification(&[slot(0, false), slot(1, false)], 1.0, 2, &|u| u);
+        assert_eq!(out, [(0.0, 0.5), (0.0, 0.5)]);
+        let out = spread_justification(&[slot(0, false), slot(1, false)], 1.0 / 3.0, 2, &|u| u);
+        assert!(out[1].1 > out[0].1);
+        // 行尾连字符：计入分母（三等分），但不消费，计数不归零，没有一处领余数。
+        let slots = [slot(0, false), slot(1, false), slot(usize::MAX, false)];
+        let out = spread_justification(&slots, 1.0, 2, &|u| u);
+        let per = (65536.0_f64 / 3.0).floor() / 65536.0;
+        assert_eq!(out, [(0.0, per), (0.0, per)]);
+    }
 }
