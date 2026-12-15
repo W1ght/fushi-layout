@@ -70,7 +70,7 @@
 排查时需分别检查两页与浏览器的 L1，以及浏览器自行绘制的两页是否相同。Windows Chrome 158 本地观察到下列冲突。原始矩阵与隔离复核分别计分，保留全部失败项。
 
 - [available-size-001](../conformance/corpus/wpt/css-writing-modes/available-size-001.html) 的参考页使用固定白色边框。深色与纸色背景下，白色边框和透出的画布颜色不同。
-- [font-face-unicode-range-2](../conformance/corpus/wpt/css-fonts/font-face-unicode-range-2.html) 的测试页限制字体范围，参考页用独立 span 切换字体。指定数值行高后，行盒可能采用不同字体度量。两页单独对齐浏览器并不能保证彼此像素全等。
+- [font-face-unicode-range-2](../conformance/corpus/wpt/css-fonts/font-face-unicode-range-2.html) 的测试页限制字体范围，参考页用独立 span 切换字体。原改编下两页在 Chrome 158 中本就不等价：矩阵注入数值行高时，参考页 span 作为独立行内盒按自身字体度量与半行距参与行盒，测试页的 & 只是字体回退；即使行高为 normal，参考页 span 的宽度取整到 LayoutUnit，测试页同一文本串内不取整，& 之后的字形有亚像素错位。改编让两页的 div 固定 `line-height: normal`（上游的运行条件），并把测试页的 & 包进不设样式的 span（字体仍只由 unicode-range 选择），CfT 158 下全部 30 个矩阵组合两页像素全等，不登记已知失败。
 - [着重号字号裁定（2026-12-12）](wpt-emphasis-decision.md)保留 Chromium 逐页一致的字号处理，记录四项原始失败。另见 [WPT 隔离复核](../conformance/corpus/wpt/isolate_reftests.md)。
 
 ## 参考端
@@ -139,9 +139,8 @@ L3 要求同一引擎把 WPT 测试页和参考页画成像素全等。若 CI �
 |---|---|---|---|---|
 | `css-writing-modes/available-size-001` | `w360-h640-dpr2`、`w800-h600-dpr1` | Ahem 20px 的 `1ch` 在 Linux 上为 19.984375px；参考页 `border-top: 1ch` 按边框宽度向下取整为 19px，测试页 `padding: 1ch` 不取整，绿块错开 1 CSS px | PASS（上游用系统 `monospace`、800x600@1） | 保留，W1ght，2026-12-11 |
 | `css-text-decor/text-emphasis-position-property-001` | `w360-h640-dpr2` | Noto Sans JP 16px 全角宽在 Linux 上略大于 16px；参考页每个 ruby 基底盒宽上取整为 16.015625px 并逐字累积，测试页同一文本串内为整 16px，末字及其圈点在 dpr2 下亚像素错位、抗锯齿不同 | PASS（800x600@1，本仓库同 variant 也通过） | 保留，W1ght，2026-12-11 |
-| `css-fonts/font-face-unicode-range-2` | `w390-h844-dpr3-f20-lh1.5-vrl-dark-s1`、`w1920-h1080-dpr1-f14-lh2.0-hor-sepia-s1.25` | 矩阵注入的行高不是 normal：参考页 span 的首选字体 Noto Sans JP 作为行内盒按自身度量与半行距撑高行盒；测试页的 & 只是 unicode-range 回退，Blink 只在 `line-height: normal` 时把回退字体计入行高。CfT 158 实测两页的 div 尺寸为 300 对 304、175 对 180，截图差 149980、17933 像素 | 未核对（上游在默认行高下运行） | 维护者授权（经集成协调代理转达），依据 CfT 158 实测 |
 
-前两条同属一个机制：Linux 参考端字形前进宽度的定点误差经 LayoutUnit 取整后，在测试页与参考页走了不同的取整路径。wpt.fyi 上游通过不构成「上游本就失败」的依据，失败只在本仓库的参考配置（锁定 1000 upem 字体、`--font-render-hinting=none`、dpr2）下出现，因此登记为参考端已知失败而非删用例或改参考页。`font-face-unicode-range-2` 一条是另一种机制：矩阵注入的非 normal 行高让这对 reftest 在 Chrome 中本就不等价，wpt.toml 的原因字段记有实测数据。
+两条同属一个机制：Linux 参考端字形前进宽度的定点误差经 LayoutUnit 取整后，在测试页与参考页走了不同的取整路径。wpt.fyi 上游通过不构成「上游本就失败」的依据，失败只在本仓库的参考配置（锁定 1000 upem 字体、`--font-render-hinting=none`、dpr2）下出现，因此登记为参考端已知失败而非删用例或改参考页。
 
 ### 第二参考端：WebKit
 
