@@ -2,6 +2,14 @@
 
 `FlView` 接收一张已解码的 CPU 位图、`fl-display/2` 元数据、可选高亮层和阅读节点。示例用 [fl_host](../../docs/host-api.md) 的真实静态会话生成元数据，并用同版本的 fl-engine 绘制原图。支持切换横竖排、平移和缩放、首句高亮开关、点按坐标、长按与语义操作。组件不执行网页脚本，不打开链接。整张位图未做分块，尚未接入正式 FFI、Fushi 页面、设备字体或连续章节。
 
+## Windows 实时示例
+
+从仓库根目录运行 `./bindings/flutter/build_windows.ps1`。需要 Windows x64、PowerShell 7、Node、Rust、Flutter 和 C++ 桌面工具链。可传 `-Flutter <flutter.bat 绝对路径>` 指定 SDK，`-Offline` 仅限制 pub 使用已有缓存。构建会核对锁定字体，并从同一上游提交获取对应许可。脚本生成独立桌面工程，验证实际随包进程，再输出压缩包路径和 SHA-256。解压整个目录后启动 `fl_view_example.exe`，不要单独复制 EXE。
+
+示例允许编辑中日文，注音写作 `｜東京《とうきょう》`。提交后使用实时会话重新排版，调整字号、横竖排或深色模式复用当前解析树，点按高亮整句，搜索在正文中匹配，上一屏与下一屏按实际滚动范围移动。竖排向左使用负的 x 坐标。输入转义后再插入受控的 ruby 标记，资源限预览字体目录。长文目前按视口重排，不是增量分块。搜索报告匹配总数，未自动跳到屏外命中。
+
+`FlSession` 将命令串行化，经 `FlTransport` 收发版本化消息。桌面开发桥 `PreviewTransport` 只和同目录的 `fl_view_host.exe` 通过标准流通信，不监听网络端口。该传输用于开发与测试，不作为移动端生产接口。界面不再用预生成图片模拟实时操作；原来的固定样本保留作金图与控件回归。
+
 ## 输入和所有权
 
 - 宿主持有 `ui.Image`，控件销毁或替换且旧帧不再显示后释放。位图宽高为视口 CSS 尺寸乘 DPR 后四舍五入。
@@ -13,7 +21,7 @@
 
 从本目录执行 `flutter pub get`、`flutter analyze --no-pub lib test example/lib` 和 `flutter test --no-pub`。测试对比两张高亮截图、清空后与原帧逐像素比较、验证坐标变换、过期手势、协议拒绝和分段语义。进入 `example/` 后再运行 `flutter test --no-pub`，验证真实资源包加载、横竖切换和首句高亮。正常测试不要传更新参考图的参数。
 
-在 `example/` 中通过 Flutter 工具生成目标平台的壳后可运行示例。Windows 使用 `flutter create --platforms=windows --no-pub .` 后执行 `flutter run -d windows`。平台壳只用于本机运行，无须提交。
+联调时在根目录运行 `cargo build --locked --release -p fl_host --example fl_view_host`，再在 `example/` 执行 `flutter test --no-pub tool/live_session_test.dart tool/live_widget_test.dart`。测试默认使用工作区构建与锁定字体。打包脚本另用 FL_TEST_EXE 和 FL_TEST_FONTS 指向随包进程和字体，真实界面不接收这两个测试参数。
 
 ## 重建样本
 
@@ -21,12 +29,8 @@
 
 ```powershell
 node conformance/fonts/fetch_fonts.mjs
-cargo build --locked -p fl_engine --bin fl-engine
 $env:FL_GLYPH_METRICS='freetype'
 cargo run --locked -p fl_host --example flutter_fixture
-foreach ($name in 'horizontal','vertical') {
-  ./target/debug/fl-engine.exe "conformance/corpus/smoke/japanese/$name.html" --glyph-metrics freetype --dpr 1 --viewport 360x640 --out "target/fixture-$name.json" --png-out "bindings/flutter/example/assets/$name.png"
-}
 ```
 
 另见[离屏性能试验](../../docs/display.md)。截图测试通过仅涵盖仓库里的两个示例，不能替代 Android TalkBack、iOS VoiceOver、Impeller 最终帧和产品交互测试。

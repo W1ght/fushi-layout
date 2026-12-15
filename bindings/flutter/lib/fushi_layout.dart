@@ -66,6 +66,29 @@ final class FlRaster {
           (h * d).round() == image.height) {
         size = Size(w.toDouble(), h.toDouble());
         dpr = d.toDouble();
+        if (frame['scroll'] case [num x, num y]) {
+          if (frame['limits']
+              case [[num left, num right], [num top, num bottom]]) {
+            if (![x, y, left, right, top, bottom]
+                    .every((num v) => v.isFinite) ||
+                x < left ||
+                x > right ||
+                y < top ||
+                y > bottom) {
+              throw const FormatException('视口滚动范围非法');
+            }
+            offset = Offset(x.toDouble(), y.toDouble());
+            limits = Rect.fromLTRB(left.toDouble(), top.toDouble(),
+                right.toDouble(), bottom.toDouble());
+          } else {
+            throw const FormatException('缺少视口滚动范围');
+          }
+        } else if (frame.containsKey('scroll') || frame.containsKey('limits')) {
+          throw const FormatException('视口滚动数据不完整');
+        } else {
+          offset = Offset.zero;
+          limits = Rect.zero;
+        }
         final Object? nodes = frame['semantics'] ?? const [];
         if (nodes is! List) throw const FormatException('阅读节点应为数组');
         semantics =
@@ -78,6 +101,8 @@ final class FlRaster {
   final FlVersion version;
   final ui.Image image;
   late final List<FlReadingNode> semantics;
+  late final Offset offset;
+  late final Rect limits;
   late final Size size;
   late final double dpr;
 }

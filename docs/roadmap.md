@@ -30,7 +30,7 @@
 
 ## 2. 提案基线与实施记录
 
-以下现状以起草时的 `a8425c9` 为准。后续工作见[宿主接口草案与浏览器插入点实测](host-api.md)、[Flutter 宿主示例](../bindings/flutter/README.md)、[Flutter 离屏试验](display.md)、[旧宿主测试](host-inventory/baseline.md)与[文档级统计](../conformance/hosts/corpus/README.md)。工具和原型不计入切换交付。
+以下现状以起草时的 `a8425c9` 为准。后续工作见[宿主接口草案与浏览器插入点实测](host-api.md)、[Flutter 实时桌面示例](../bindings/flutter/README.md)、[Flutter 离屏试验](display.md)、[旧宿主测试](host-inventory/baseline.md)与[文档级统计](../conformance/hosts/corpus/README.md)。工具和原型不计入切换交付。
 
 - 2026-12-11 至 12-15 共 605 个提交，约 21 万行。交付进度 0/4 类内容，Flutter 接入未开始，Fushi 仓库里没有任何对本引擎的引用。
 - 引擎已有：HTML 解析、自研级联、块 / 行内 / 弹性 / 网格 / 表格 / 浮动 / 定位 / 多栏 / 原生分页、竖排、ruby、[fl-display/2 帧](display.md)、CPU 绘制、[QuickJS 脚本会话](script-engine.md)。主线 L1 为 1619/1713。

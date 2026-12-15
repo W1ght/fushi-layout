@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'live.dart';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -22,9 +23,9 @@ Future<(FlRaster, FlOverlay)> page(String name) async {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  final List<(FlRaster, FlOverlay)> pages =
-      await Future.wait([page('horizontal'), page('vertical')]);
-  runApp(MaterialApp(home: Demo(pages)));
+  runApp(const MaterialApp(
+      debugShowCheckedModeBanner: false,
+      home: LivePage(connect: connectPreview)));
 }
 
 class Demo extends StatefulWidget {

@@ -5,4 +5,5 @@
 /example/.dart_tool/
 /test/failures/
 /build-view.log
+/live.log
 /example/pubspec.lock
