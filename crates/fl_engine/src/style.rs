@@ -2453,8 +2453,8 @@ const INITIAL_FONT_SIZE_PX: f64 = 16.0;
 /// UA 默认样式表核心子集。
 ///
 /// 以 HTML Living Standard §15 Rendering（<https://html.spec.whatwg.org/multipage/rendering.html>）
-/// 给出的建议样式为底；该规范 © WHATWG（Apple、Google、Mozilla、Microsoft），以 CC-BY 4.0 发布，
-/// 并入源代码的部分按其声明适用 BSD-3-Clause，见仓库根目录 THIRD_PARTY_NOTICES。
+/// 给出的建议样式为底；该规范 © WHATWG（Apple、Google、Mozilla、Microsoft），许可为 CC-BY-4.0
+/// （规范文本）；并入源代码的部分按 WHATWG 声明改用 BSD-3-Clause，见仓库根目录 THIRD_PARTY_NOTICES。
 /// 规范没有、或 Chrome 158 取值与规范不同的声明单列为「实测值」规则，取值来自 Chrome for Testing
 /// 158 的 `getComputedStyle` 与参考端排版结果。
 const UA_STYLESHEET: &str = r#"
@@ -2470,7 +2470,8 @@ ol { list-style-type: decimal; }
 li { display: list-item; }
 q::before { content: open-quote; }
 q::after { content: close-quote; }
-/* HTML §15.3.8 Tables，按属性分组：先是各表格元素的 display，再是盒模型、单元格、对齐与边框色。 */
+/* HTML §15.3.8 Tables，按属性分组：先是各表格元素的 display，再是盒模型、单元格、对齐与边框色。
+   表格自身不设边框色，取 currentcolor（与规范及 Chrome for Testing 158 实测一致）。 */
 table { display: table; }
 caption { display: table-caption; }
 colgroup { display: table-column-group; }
@@ -2489,9 +2490,6 @@ tr, td, th { vertical-align: inherit; }
 thead, tbody, tfoot, tr { border-color: inherit; }
 /* 实测值（Chrome for Testing 158）：表头单元格水平居中。 */
 th { text-align: center; }
-/* 引擎自有默认值：表格边框色取 gray（规范与 Chrome 158 都不设，计算值为 currentcolor；
-   默认 border-style 为 none 时不可见）。 */
-table { border-color: gray; }
 details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed; list-style-position: inside; }
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 /* HTML §15.3.10 Form controls 与 Chromium html.css：表单控件把 letter-spacing / word-spacing /
