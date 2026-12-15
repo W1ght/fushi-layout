@@ -367,9 +367,24 @@ impl Chan {
                 } else {
                     base
                 };
-                Some(c.eval(base, kw))
+                // `CalculationValue::Evaluate`：结果为 NaN 时记 0（“Censor NaN”），再 `ClampTo<float>`。
+                let v = c.eval(base, kw);
+                let max = f64::from(f32::MAX);
+                Some(if v.is_nan() { 0.0 } else { v.clamp(-max, max) })
             }
         }
+    }
+}
+
+/// 绝对颜色语法里 calc() 通道的求值结果：NaN 记 0。Blink 在解析期可解的单值 calc 经
+/// `ClampedDoubleValue`（百分比）或 `Color::ResolveNonFiniteValues`（计算值阶段）、
+/// 其余经 `CSSMathFunctionValue::ComputeNumber` 的 `CSSValueClampingUtils::ClampDouble`
+/// 落到同一结果：`calc(NaN)` 的计算值为 0；±∞ 保留，交给各颜色空间的钳制。
+fn censor_nan(v: f64) -> f64 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v
     }
 }
 
@@ -881,14 +896,16 @@ impl Parser<'_> {
             Chan::None => None,
             // 百分比字面量按 `(v / 100) * base` 解析（ResolveColorChannelForNumericLiteral）。
             Chan::Expr(Calc::Pct(v)) => Some(v / 100.0 * base[i]),
-            Chan::Expr(c) => Some(c.eval(if base[i].is_nan() { 1.0 } else { base[i] }, &none_kw)),
+            Chan::Expr(c) => Some(censor_nan(
+                c.eval(if base[i].is_nan() { 1.0 } else { base[i] }, &none_kw),
+            )),
         });
         let mut a = match &alpha {
             None => Some(1.0),
             Some((Chan::None, _)) => None,
             Some((Chan::Expr(c), ty)) => {
                 // 绝对语法的百分比 alpha 在 `alpha_channel` 里已记成百分数，这里除以 100。
-                let v = c.eval(100.0, &none_kw);
+                let v = censor_nan(c.eval(100.0, &none_kw));
                 let v = if *ty == ChanType::Percent {
                     v / 100.0
                 } else {
@@ -1223,6 +1240,34 @@ mod tests {
         ] {
             assert!(parse(raw).is_none(), "{raw}");
         }
+    }
+
+    #[test]
+    fn calc_nan_channels_compute_to_zero() {
+        let color = |raw: &str| match parse(raw) {
+            Some(Parsed::Color(c)) => c,
+            _ => panic!("{raw}"),
+        };
+        // 绝对语法：非色相通道的 calc(NaN) 计算值为 0（ClampDouble / ResolveNonFiniteValues）。
+        assert_eq!(color("lab(calc(nan) 20 30)").p, [0.0, 20.0, 30.0]);
+        assert_eq!(color("lab(50 calc(nan) 10)").p, [50.0, 0.0, 10.0]);
+        assert_eq!(color("color(srgb calc(nan) 0.5 1)").p, [0.0, 0.5, 1.0]);
+        assert_eq!(color("oklab(calc(nan * 1%) 0.1 0.1)").p[0], 0.0);
+        assert_eq!(color("hwb(0 calc(nan) 0)").p[1], 0.0);
+        assert_eq!(color("rgb(1 2 3 / calc(nan))").alpha, 0.0);
+        // 色相照旧落到 0。
+        assert_eq!(color("lch(50 10 calc(nan))").p[2], 0.0);
+        // 相对语法：CalculationValue::Evaluate 把 NaN 记 0、把结果夹到 float 范围。
+        assert_eq!(color("lab(from red l calc(nan) b)").p[1], 0.0);
+        assert_eq!(color("lab(from red l a b / calc(nan))").alpha, 0.0);
+        assert_eq!(
+            color("color(from red srgb calc(infinity) g b)").p[0],
+            f32::MAX
+        );
+        assert_eq!(
+            color("color(from red srgb calc(-infinity) g b)").p[0],
+            f32::MIN
+        );
     }
 
     #[test]
