@@ -137,6 +137,7 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
       # 含语言覆盖与登记源一致性守卫（repository_registry_is_complete）
       - run: cargo test
       - name: 覆盖守卫 CLI 自检
@@ -211,6 +212,7 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
       - name: 编译 WKWebView 宿主
         run: swiftc -O conformance/reference/wkwebview_host.swift -o "$RUNNER_TEMP/wkhost"
       - name: 参考端虚拟时钟真浏览器测试（WebKit）
@@ -287,6 +289,7 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
       # 32 位两路跑 fl_script 的全部脚本测试（含 P12 的 NaN 载荷、确定性数学），其余平台只跑数学测试；
       # 两种情况都核对实际执行数，过滤后 0 个也不会显示绿。
       - name: QuickJS 脚本测试（32 位全量，其余平台确定性数学；核对执行数）
@@ -375,6 +378,7 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
       - name: NDK 工具链
         run: |
           set -euo pipefail
@@ -716,6 +720,7 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
       - name: 字体覆盖与宿主快照测试
         run: node --test conformance/reference/font_coverage.locked.test.mjs conformance/hosts/fushi/fonts.test.mjs
       # 用到词典语料（锁定字体），放在取字体之后。
@@ -751,6 +756,7 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
       - name: 参考端提取全部语料（含冒烟、词典与 WPT；字体回退或外网请求即红）
         if: matrix.part == 'horizontal-wpt'
         # #41：基线提取单并发，独立的 extract.browser.test.mjs 仍验证并发窗口。
@@ -813,6 +819,7 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
       # 光栅流水线的指令集档位（docs/conformance.md「参考端光栅流水线的指令集档位」）：Skia 按 CPU 选
       # 基线 / ML3（HSW）/ ML4（SKX）阶段，引擎按 fl_blur::pipeline::RASTER_PIPELINE_TIER 对齐。参考帧在本 job 提取：
       # 记录这台 runner 的型号、指令集标志与 glibc；自托管（fl-ref）时 glibc 与登记值不符、或缺 HSW 档指令集即判红。
@@ -954,6 +961,7 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
+        timeout-minutes: 10
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: engine-reference-*

@@ -100,4 +100,6 @@ for (const r of results) {
     console.error(r.message);
   }
 }
-process.exit(failed ? 1 : 0);
+// 用 exitCode 让事件循环自然结束：Node 24.24.0 在参考端主机（WSL，glibc 2.43）上调用 process.exit()
+// 约三分之一概率卡死在退出路径（主线程 futex 等待，无网络连接），CI 步骤因此挂满 job 超时。
+process.exitCode = failed ? 1 : 0;
