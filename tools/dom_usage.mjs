@@ -18,7 +18,7 @@ function inside(root, file) {
   return part !== '' && !isAbsolute(part) && part.split(sep)[0] !== '..';
 }
 
-function* documents(root, dir = root) {
+export function* documents(root, dir = root) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.isSymbolicLink()) throw new Error('目录含链接');
     if (!entry.isDirectory() && !/\.html?$/i.test(entry.name)) continue;

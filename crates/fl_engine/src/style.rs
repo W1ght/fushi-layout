@@ -150,6 +150,8 @@ mod css_scope;
 mod custom_props;
 #[path = "query_cond.rs"]
 mod query_cond;
+#[path = "sheet_items.rs"]
+mod sheet_items;
 #[path = "stylesheet.rs"]
 mod stylesheet;
 pub(crate) use container_query::measure as measure_containers;
@@ -158,6 +160,7 @@ use fl_selectors::Complex;
 use generated::Pseudo;
 pub use media::MediaEnv;
 use selector_match::{matches_selector, MatchEnv};
+use sheet_items::{find_top_level_byte, strip_important};
 pub use stylesheet::snapshot_at_rules;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4917,18 +4920,6 @@ fn parse_declarations(body: &str) -> Vec<Declaration> {
     stylesheet::declarations(body)
 }
 
-fn strip_important(raw: &str) -> (&str, bool) {
-    let trimmed = raw.trim_end();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 9 && bytes[bytes.len() - 9..].eq_ignore_ascii_case(b"important") {
-        let before = trimmed[..bytes.len() - 9].trim_end();
-        if let Some(rest) = before.strip_suffix('!') {
-            return (rest.trim_end(), true);
-        }
-    }
-    (trimmed, false)
-}
-
 fn is_hyperlink(dom: &DomTree, id: NodeId) -> bool {
     // 离线布局没有浏览历史；仅判断 HTML 元素和属性，不请求链接目标。
     fl_selectors::tree::is_link(dom, id)
@@ -4954,42 +4945,6 @@ pub(crate) fn resolve_local_path(base_dir: &Path, href: &str) -> PathBuf {
 #[path = "css_comments.rs"]
 mod css_comments;
 use css_comments::strip_css_comments;
-
-/// 在引号、圆括号、方括号外部查找目标 ASCII 字节的首次出现位置。
-fn find_top_level_byte(s: &str, target: u8) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i: usize = 0;
-    let mut paren: usize = 0;
-    let mut bracket: usize = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if paren == 0 && bracket == 0 && b == target {
-            return Some(i);
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' => paren += 1,
-            b')' => paren = paren.saturating_sub(1),
-            b'[' => bracket += 1,
-            b']' => bracket = bracket.saturating_sub(1),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
 
 /// 在引号、圆括号、方括号外部按 `sep` 字节拆分字符串。
 fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
@@ -5075,40 +5030,6 @@ fn split_top_level_ws(s: &str) -> Vec<&str> {
         out.push(&s[start..i]);
     }
     out
-}
-
-fn find_matching_brace(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut depth: usize = 1;
-    let mut i: usize = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 fn find_matching_paren(s: &str) -> Option<usize> {

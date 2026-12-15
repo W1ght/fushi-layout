@@ -72,17 +72,20 @@ export function resultCode(data, selected) {
   return 0;
 }
 
-async function run() {
-  const args = process.argv.slice(2);
-  check(args.length <= 2);
-  const perTemplate = number(args[0] ?? '8'), paint = number(args[1] ?? '2');
+export async function measureSrsCss(perTemplate) {
+  check(Number.isSafeInteger(perTemplate) && perTemplate >= 0);
+  return run(perTemplate, 0, true);
+}
+
+async function run(perTemplate, paint, cssMode = false) {
   const { FL_CORPUS_ROOT, FUSHI_REPO, FL_DART, FUSHI_FSRS_LIB } = process.env;
   check([FL_CORPUS_ROOT, FUSHI_REPO, FL_DART, FUSHI_FSRS_LIB].every(p => p && isAbsolute(p)));
   const root = realpathSync(FL_CORPUS_ROOT);
   check(readdirSync(root, { withFileTypes: true }).some(e => e.isFile() && e.name === 'srs4.db'));
   const target = process.env.CARGO_TARGET_DIR || resolve(repo, 'target');
+  const tool = cssMode ? 'css_usage' : 'card_probe';
   const exe = realpathSync(resolve(target, 'release/examples',
-    process.platform === 'win32' ? 'card_probe.exe' : 'card_probe'));
+    process.platform === 'win32' ? tool + '.exe' : tool));
   const dir = mkdtempSync(resolve(tmpdir(), 'fl-card-'));
   try {
     const path = resolve(dir, 'srs4.db');
@@ -95,16 +98,23 @@ async function run() {
       selection = selectCards(db, perTemplate, paint);
     } finally { db.close(); }
     const { groups, available, selected, templates } = selection;
-    const { sides } = await readTemplates(dir, true);
+    const { sides } = cssMode ? { sides: [] } : await readTemplates(dir, true);
     const digests = sides.map(side => createHash('sha256').update(side).digest('hex'));
     const argv = ['--packages=' + resolve(FUSHI_REPO, '.dart_tool/package_config.json'),
       resolve(repo, 'conformance/hosts/srs/render.dart')];
     const child = spawnSync(FL_DART, argv, { windowsHide: true, timeout: 3600000,
       env: { ...process.env, FL_SNAPSHOT: dir, FL_CARD_PROBE: exe },
-      input: JSON.stringify({ groups, digests }), maxBuffer: 1024 * 1024 });
+      input: JSON.stringify({ groups, digests, cssMode }), maxBuffer: 1024 * 1024 });
     check(child.status === 0 && !child.error);
     const data = counts(child.stdout.toString('utf8'));
     check(data.live.selected === selected);
+    if (cssMode) {
+      const row = child.stdout.toString('utf8').split(/\r?\n/).find(s => s.startsWith('FL_CSS '));
+      const measured = data.live.measured ?? 0;
+      check(measured <= 2 * selected);
+      return { available, selected, templates, measured, failed: 2 * selected - measured,
+        totals: JSON.parse(row.slice(7)) };
+    }
     console.log(JSON.stringify({ available, selected, templates, perTemplate, paint, ...data }, null, 2));
     return resultCode(data, selected);
   } finally {
@@ -113,7 +123,11 @@ async function run() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try { process.exitCode = await run(); }
+  try {
+    const args = process.argv.slice(2);
+    check(args.length <= 2);
+    process.exitCode = await run(number(args[0] ?? '8'), number(args[1] ?? '2'));
+  }
   catch {
     console.error('卡面复测失败。检查本机目录、Fushi 构建、原生库与探针。');
     process.exitCode = 2;

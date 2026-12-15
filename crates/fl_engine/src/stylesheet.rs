@@ -20,11 +20,12 @@ use super::container_query::ContainerQuery;
 use super::css_scope::{self, ScopeRule};
 use super::media::MediaQueryList;
 use super::selector_match::parse_rule_selectors;
+use super::sheet_items::{at_name, declaration_parts, items, Item};
 use super::{animation::keyframes, page_style};
 use super::{
-    find_matching_brace, find_matching_paren, font_shorthand, load_font_face_rule,
-    resolve_local_path, split_top_level_ws, strip_css_comments, strip_important, strip_prefix_ci,
-    supports, Declaration, Origin, PageRule, StyleEngine,
+    find_matching_paren, font_shorthand, load_font_face_rule, resolve_local_path,
+    split_top_level_ws, strip_css_comments, strip_prefix_ci, supports, Declaration, Origin,
+    PageRule, StyleEngine,
 };
 use crate::counter_style::CounterStyleRule;
 use crate::data_url::{is_data_url, is_remote_or_unsupported_scheme, parse_data_url};
@@ -139,17 +140,6 @@ impl<'a> SheetCtx<'a> {
     }
 }
 
-/// 规则块内的一项。
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Item<'t> {
-    /// 声明（不含结尾分号）。
-    Decl(&'t str),
-    /// 无块的 at 规则（不含结尾分号）。
-    Statement(&'t str),
-    /// 带块的规则：前导与块内文本。
-    Block(&'t str, &'t str),
-}
-
 /// 规则块的上下文：决定声明能否出现、样式规则的选择器怎么解析。
 #[derive(Debug, Clone, Copy)]
 enum Mode<'p> {
@@ -161,115 +151,15 @@ enum Mode<'p> {
     Scoped,
 }
 
-/// 在 `text[from..]` 里找下一个顶层的 `;` 或 `{`（跳过字符串、括号；`stop_semicolon` 为假时
-/// 只找 `{`）。`brace_in_value` 为真时 `{…}` 视为值的一部分（自定义属性值），只找 `;`。
-fn scan(text: &str, from: usize, stop_semicolon: bool, brace_in_value: bool) -> (usize, u8) {
-    let b = text.as_bytes();
-    let mut i = from;
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    let mut brace = 0usize;
-    while i < b.len() {
-        let c = b[i];
-        match c {
-            b'\\' => {
-                i += 2;
-                continue;
-            }
-            b'"' | b'\'' => {
-                i += 1;
-                while i < b.len() && b[i] != c {
-                    if b[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-            }
-            b'(' => paren += 1,
-            b')' => paren = paren.saturating_sub(1),
-            b'[' => bracket += 1,
-            b']' => bracket = bracket.saturating_sub(1),
-            b'{' if brace_in_value => brace += 1,
-            b'}' if brace_in_value => {
-                if brace == 0 {
-                    // 块外多余的右花括号：当作值结束。
-                    return (i, b';');
-                }
-                brace -= 1;
-            }
-            b'{' if paren == 0 && bracket == 0 => return (i, b'{'),
-            b';' if stop_semicolon && paren == 0 && bracket == 0 && brace == 0 => return (i, b';'),
-            _ => {}
-        }
-        i += 1;
-    }
-    (b.len(), 0)
-}
-
-/// 把规则块拆成若干项。`decls_allowed` 为假时（规则列表）非 at 规则一律读到 `{` 为止。
-fn items(text: &str, decls_allowed: bool) -> Vec<Item<'_>> {
-    let b = text.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < b.len() {
-        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b';') {
-            i += 1;
-        }
-        if i >= b.len() {
-            break;
-        }
-        let start = i;
-        let rest = &text[start..];
-        let custom = decls_allowed && rest.starts_with("--");
-        let at = b[i] == b'@';
-        let (end, stop) = scan(text, start, at || decls_allowed, custom);
-        if stop == b'{' {
-            let body_start = end + 1;
-            let Some(len) = find_matching_brace(&text[body_start..]) else {
-                // 未闭合的块：按 CSS 语法吞到文末。
-                out.push(Item::Block(
-                    text[start..end].trim(),
-                    text[body_start..].trim(),
-                ));
-                break;
-            };
-            out.push(Item::Block(
-                text[start..end].trim(),
-                text[body_start..body_start + len].trim(),
-            ));
-            i = body_start + len + 1;
-            continue;
-        }
-        let piece = text[start..end].trim();
-        if at {
-            out.push(Item::Statement(piece));
-        } else if decls_allowed {
-            out.push(Item::Decl(piece));
-        }
-        // 规则列表里不成规则的残片直接丢弃。
-        i = end + 1;
-    }
-    out
-}
-
 /// 解析单条声明。非法（无冒号、属性名含空白、普通属性值为空）时为空。
 ///
 /// CSS Fonts 4 §2.8：`font` 简写在解析期展开成长属性（同 Blink），长属性沿用简写的位置；
 /// 含 `var()` 的简写是 pending-substitution 值，留到计算期代入后再展开（见 compute_node）。
 fn declaration(text: &str) -> Vec<Declaration> {
-    let Some(colon) = super::find_top_level_byte(text, b':') else {
+    let Some((key, val, important)) = declaration_parts(text) else {
         return Vec::new();
     };
-    let key = text[..colon].trim();
-    if key.is_empty() || key.contains(char::is_whitespace) {
-        return Vec::new();
-    }
-    let (val, important) = strip_important(text[colon + 1..].trim());
-    let custom = key.starts_with("--");
-    if val.is_empty() && !custom {
-        return Vec::new();
-    }
-    let key = if custom {
+    let key = if key.starts_with("--") {
         key.to_owned()
     } else {
         key.to_ascii_lowercase()
@@ -302,15 +192,6 @@ pub(super) fn declarations(body: &str) -> Vec<Declaration> {
             _ => Vec::new(),
         })
         .collect()
-}
-
-/// at 规则名与其余前导：`@media screen` → `("media", "screen")`。
-fn at_name(prelude: &str) -> (String, &str) {
-    let p = prelude.trim_start_matches('@');
-    let end = p
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-        .unwrap_or(p.len());
-    (p[..end].to_ascii_lowercase(), p[end..].trim())
 }
 
 /// 取 `url(...)` 或字符串形式的地址。
