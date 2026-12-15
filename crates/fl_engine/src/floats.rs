@@ -185,16 +185,6 @@ impl ExclusionSpace {
         }
     }
 
-    /// 下标 `from` 起登记的首字下沉盒的最低底边（Blink `InitialLetterClearanceOffset`）。
-    pub(super) fn initial_letter_bottom(&self, from: usize) -> Option<f64> {
-        self.list
-            .get(from..)?
-            .iter()
-            .filter(|a| a.initial_letter)
-            .map(|a| a.bottom)
-            .reduce(f64::max)
-    }
-
     /// CSS 2.1 §9.5.1 规则 5：浮动的顶边不能高于此前任何浮动的顶边。
     pub(super) fn last_float_top(&self) -> Option<f64> {
         self.list
@@ -945,11 +935,10 @@ mod tests {
         assert_eq!((slot.offset, slot.width), (40., 60.));
         let below = space.line_slot(36., 18., 0., 100., None);
         assert_eq!((below.offset, below.width), (0., 100.));
-        // 它不是浮动：clear 与规则 5 不看它，段落按 InitialLetterClearanceOffset 包含它。
+        // 它不是浮动：clear 与规则 5 不看它；BFC 根的自动高度仍包含它。
         assert_eq!(space.clearance_offset(FloatSide::Both), None);
         assert_eq!(space.last_float_top(), None);
-        assert_eq!(space.initial_letter_bottom(0), Some(36.));
-        assert_eq!(space.initial_letter_bottom(1), None);
+        assert_eq!(space.max_bottom(), Some(36.));
     }
 
     #[test]

@@ -11,8 +11,9 @@
 //!   size < sink 时文字不动，盒占满 sink 行；
 //! - 排除区：`CreateExclusionSpaceForInitialLetterBox`——外边距盒位于首行行首（含段落 text-indent），
 //!   登记在本块格式化上下文的排除区（floats.rs 的 `ExclusionSpace`）里，与浮动共用逐行避让
-//!   （`break_lines_around_floats` 的逐行区间）；它不参与 `clear`，段落高度包含它
-//!   （`InitialLetterClearanceOffset`，见 `layout_block_flow`）。
+//!   （`break_lines_around_floats` 的逐行区间）；它不参与 `clear`，所在段落的高度也不包含它：
+//!   段落比下沉盒短时，后继段落的行同样让开它（CfT 158 实测：单行段落高 15px，
+//!   下一段首行从盒右缘起排）。
 use super::{line_indent, LayoutContext, NodeId, PositionedGlyph, ShapeOptions};
 use crate::display_list::DisplayItem;
 use crate::dom::NodeKind;
@@ -164,9 +165,9 @@ impl LayoutContext<'_> {
             // 没有墨迹（空白字形）：退回字体的前进宽度与 ascent / descent。
             (x0, x1, y0, y1) = (0., pen, -metrics.ascent, metrics.descent);
         }
-        let floor = |v: f64| (v * 64.).floor() / 64.;
-        let ceil = |v: f64| (v * 64.).ceil() / 64.;
-        let (x0, x1, y0, y1) = (floor(x0), ceil(x1), floor(y0), ceil(y1));
+        // Blink `InitialLetterUtils` 取字形墨迹的外接整数矩形（`gfx::ToEnclosingRect`）：
+        // CfT 158 实测 Ahem 47.5px 的「T」盒宽 48、28.75px 的「S」盒宽 29。
+        let (x0, x1, y0, y1) = (x0.floor(), x1.ceil(), y0.floor(), y1.ceil());
         let ink_width = x1 - x0;
         let ascent = -y0;
         let indent = line_indent(&style, width, true);
@@ -258,7 +259,17 @@ impl LayoutContext<'_> {
                 y_advance: g.y_advance,
             })
             .collect();
-        // 字素簇矩形：横向取各簇前进范围，纵向取字母字体的 ascent + descent。
+        // 字素簇矩形：横向取各簇前进范围（末簇到墨迹外接矩形的右缘）；纵向按 ::first-letter 的
+        // 计算样式（字号不随下沉放大，CfT 158 的 getComputedStyle 仍是段落字号）排在首行里，
+        // 再整像素地退回首行的下移量：首行文字顶边（行顶加半行距）减去按半舍入取整的 `adjust`。
+        // CfT 158 实测（Ahem 10px，行高 13/15/17/20px，initial-letter 1.25–5）：小数部分保留，
+        // 如 15px 行高、2.5 的下移 7.5 → 文字顶边 9.5，首字矩形 y = 9.5 − 7 = 2.5；2.25 → 5.75 − 4。
+        let fm = self.resolve_font_metrics(&style);
+        let text_height = fm.ascent + fm.descent;
+        let snapped_adjust = (adjust - 0.5).ceil();
+        let text_top =
+            top + layout_unit((line_height - text_height) / 2.).floor() + adjust - snapped_adjust;
+        let box_end = content_x + ink_width;
         let dom = self.dom;
         let skipped = match &dom.node(text_node).kind {
             // 拆分出的首字母只有一个文本子节点；开头被跳过的空白不占位置。
@@ -277,16 +288,16 @@ impl LayoutContext<'_> {
                 starts
                     .iter()
                     .find(|(b, _)| *b >= byte)
-                    .map_or(pen_x + pen, |s| s.1)
+                    .map_or(box_end, |s| s.1)
             };
             for (i, slice) in clusters.slices.iter().enumerate() {
                 let start = edge(slice.byte_start);
                 let end = edge(slice.byte_start + slice.text.len());
                 clusters.rects[i] = vec![Rect {
                     x: start.min(end),
-                    y: baseline - metrics.ascent,
+                    y: text_top,
                     width: (end - start).abs(),
-                    height: metrics.ascent + metrics.descent,
+                    height: text_height,
                 }];
             }
         }

@@ -3208,12 +3208,6 @@ impl<'a> LayoutContext<'a> {
             }
         };
 
-        // 首字下沉盒总要被其后的内容越过（Blink `ClearanceOffsetIncludingInitialLetter`）：
-        // 这里让段落自身的高度包含本盒内放下的首字下沉盒。
-        let content_height = match self.exclusions.initial_letter_bottom(outer_floats) {
-            Some(bottom) if !leading => content_height.max(bottom - temp_origin_y),
-            _ => content_height,
-        };
         // 建立 BFC 的盒子在自动高度中包含本格式化上下文内全部浮动的外边距盒。
         let content_height = if is_bfc_root || self.establishes_independent_fc(container_id) {
             content_height.max(
@@ -6500,12 +6494,6 @@ impl<'a> LayoutContext<'a> {
         if let Some(saved) = letter_overlay {
             self.lines.overlay = saved;
         }
-        // 首字下沉盒总要被其后的内容越过（Blink `InitialLetterClearanceOffset`）：
-        // 段落自身的高度包含它。
-        let y = match letter.and_then(|_| self.exclusions.initial_letter_bottom(0)) {
-            Some(bottom) => y.max(bottom),
-            None => y,
-        };
 
         InlineResult {
             height: y - origin_y,
