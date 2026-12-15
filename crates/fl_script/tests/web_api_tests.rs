@@ -292,6 +292,15 @@ fn approximate_geometry_without_provider_is_unchanged() {
 }
 
 #[test]
+fn computed_style_survives_multibyte_font_names() {
+    let mut s=session("<style>p {font-family:日本語です}</style><p style='font-family:汉字字体'>A</p><script>window.family=getComputedStyle(document.querySelector('p')).fontFamily</script>");
+    let report = s.run_document_scripts().unwrap();
+    assert!(report.errors.is_empty());
+    assert!(eval(&mut s, "window.family").contains("汉字字体"));
+    assert_eq!(eval(&mut s, "1+2"), "3");
+}
+
+#[test]
 fn inline_style_declaration_keeps_priority_and_order() {
     let mut s = session("<div id=d style=\"color: red; margin: 0 !important\"></div>");
     let out = eval(

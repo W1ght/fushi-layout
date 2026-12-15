@@ -1889,12 +1889,14 @@ fn parse_declarations(raw: &str) -> Vec<Declaration> {
             continue;
         };
         let key = k.trim().to_ascii_lowercase();
-        let mut val = v.trim();
-        let mut important = false;
-        if val.len() >= 10 && val[val.len() - 10..].eq_ignore_ascii_case("!important") {
-            val = val[..val.len() - 10].trim_end();
-            important = true;
-        }
+        let value = v.trim();
+        // 按 ASCII 分隔符定位，不能假设末尾十个字节从 UTF-8 字符边界开始。
+        let (val, important) = match value.rsplit_once('!') {
+            Some((prefix, suffix)) if suffix.eq_ignore_ascii_case("important") => {
+                (prefix.trim_end(), true)
+            }
+            _ => (value, false),
+        };
         if key.is_empty() || val.is_empty() {
             continue;
         }
@@ -2531,6 +2533,23 @@ impl TreeSink for ArenaSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declaration_priority_respects_multibyte_values() {
+        for value in ["日本語です", "汉字字体", "🍎🍐🍊", "日本!語です", "ééééééa"]
+        {
+            let css = format!("font-family:{value}; color: red !ImPoRtAnT; color: blue; --x:{value}!IMPORTANT; --x: fallback");
+            let decls = parse_declarations(&css);
+            assert_eq!(
+                decls,
+                vec![
+                    ("font-family".into(), value.into(), false),
+                    ("color".into(), "red".into(), true),
+                    ("--x".into(), value.into(), true),
+                ]
+            );
+        }
+    }
 
     /// 人为构造父子环（公开 API 会拒绝成环，这里直接改 Arena）并装上「立即中断」的检查函数：
     /// 序列化、克隆与各树遍历都必须在轮询点停下，而不是无限循环、输出无限增长。
