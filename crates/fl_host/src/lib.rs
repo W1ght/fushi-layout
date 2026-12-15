@@ -1,0 +1,299 @@
+//! 静态文档会话原型，公共契约评审见 #144。所有操作由所属窗口串行调用。
+pub mod text;
+use fl_engine::{
+    dom::{DomTree, ParsedDocument},
+    fonts::FontRegistry,
+    frame::Frame,
+    layout::LayoutOutput,
+    pipeline::{render_parsed_frame, Axes},
+    style::MatrixInjection,
+    RenderOptions,
+};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(1);
+const MAX_EVENTS: usize = 256;
+
+/// 同一文档重排后保留 document，递增 revision。不可跨会话复用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub document: u64,
+    pub revision: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Closed,
+    Empty,
+    Stale,
+    Exhausted,
+    InvalidRoot,
+    InvalidPoint,
+    QueueFull,
+    Render(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    pub width: f64,
+    pub height: f64,
+    pub dpr: f64,
+    pub font_size: f64,
+    pub scale: f64,
+    pub line_height: String,
+    pub writing_mode: String,
+    pub theme: String,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            width: 360.,
+            height: 640.,
+            dpr: 1.,
+            font_size: 16.,
+            scale: 1.,
+            line_height: "normal".into(),
+            writing_mode: "horizontal-tb".into(),
+            theme: "light".into(),
+        }
+    }
+}
+
+/// 帧、布局和字体总是同一轮渲染的结果。
+pub struct Snapshot {
+    pub version: Version,
+    pub view: View,
+    pub layout: LayoutOutput,
+    pub fonts: FontRegistry,
+    pub frame: Frame,
+    pub text: text::Model,
+}
+
+struct Document {
+    parsed: ParsedDocument,
+    root: PathBuf,
+    snapshot: Snapshot,
+}
+
+fn render(
+    parsed: &ParsedDocument,
+    root: &Path,
+    view: View,
+    version: Version,
+) -> Result<Snapshot, Error> {
+    let opts = RenderOptions {
+        case_id: format!("host/{}", version.document),
+        viewport_width: view.width,
+        viewport_height: view.height,
+        device_pixel_ratio: view.dpr,
+        font_size_px: view.font_size,
+        line_height: view.line_height.clone(),
+        matrix_injection: MatrixInjection::Layer,
+        hyphen_data_dir: None,
+        resource_root: Some(root.to_owned()),
+    };
+    let axes = Axes {
+        writing_mode: &view.writing_mode,
+        theme: &view.theme,
+        scale: view.scale,
+    };
+    let (layout, fonts, frame) =
+        render_parsed_frame(parsed.clone(), root, &opts, &axes).map_err(Error::Render)?;
+    Ok(Snapshot {
+        text: text::Model::build(&parsed.dom, &layout.layout_dump.root),
+        version,
+        view,
+        layout,
+        fonts,
+        frame,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Input {
+    Tap { x: f64, y: f64 },
+    Scroll { dx: f64, dy: f64 },
+}
+
+#[derive(Default)]
+pub struct Session {
+    document: Option<Document>,
+    inputs: VecDeque<Input>,
+    closed: bool,
+}
+
+impl Session {
+    /// 仅接受宿主为当前内容指定的资源目录。脚本关闭，加载失败不改变已发布状态。
+    pub fn load(&mut self, html: &str, root: &Path, view: View) -> Result<Version, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        let root = root.canonicalize().map_err(|_| Error::InvalidRoot)?;
+        if !root.is_dir() {
+            return Err(Error::InvalidRoot);
+        }
+        let document = NEXT_DOCUMENT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .map_err(|_| Error::Exhausted)?;
+        let version = Version {
+            document,
+            revision: 0,
+        };
+        let parsed = DomTree::parse_document_scripting(html, false);
+        let snapshot = render(&parsed, &root, view, version)?;
+        self.document = Some(Document {
+            parsed,
+            root,
+            snapshot,
+        });
+        self.inputs.clear();
+        Ok(version)
+    }
+
+    fn current(&self, version: Version) -> Result<&Document, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        let doc = self.document.as_ref().ok_or(Error::Empty)?;
+        if version != doc.snapshot.version {
+            return Err(Error::Stale);
+        }
+        Ok(doc)
+    }
+
+    pub fn snapshot(&self, version: Version) -> Result<&Snapshot, Error> {
+        Ok(&self.current(version)?.snapshot)
+    }
+
+    /// 复用解析后的文档。新快照成功后才废弃旧坐标系的事件。
+    pub fn reflow(&mut self, version: Version, view: View) -> Result<Version, Error> {
+        let doc = self.current(version)?;
+        if view == doc.snapshot.view {
+            return Ok(version);
+        }
+        let next = Version {
+            revision: version.revision.checked_add(1).ok_or(Error::Exhausted)?,
+            ..version
+        };
+        let snapshot = render(&doc.parsed, &doc.root, view, next)?;
+        self.document.as_mut().ok_or(Error::Empty)?.snapshot = snapshot;
+        self.inputs.clear();
+        Ok(next)
+    }
+
+    pub fn enqueue(&mut self, version: Version, input: Input) -> Result<(), Error> {
+        self.current(version)?;
+        let (a, b) = match input {
+            Input::Tap { x, y } => (x, y),
+            Input::Scroll { dx, dy } => (dx, dy),
+        };
+        if !a.is_finite() || !b.is_finite() {
+            return Err(Error::InvalidPoint);
+        }
+        if self.inputs.len() >= MAX_EVENTS {
+            return Err(Error::QueueFull);
+        }
+        self.inputs.push_back(input);
+        Ok(())
+    }
+
+    pub fn next_input(&mut self, version: Version) -> Result<Option<Input>, Error> {
+        self.current(version)?;
+        Ok(self.inputs.pop_front())
+    }
+
+    pub fn close(&mut self) {
+        self.document = None;
+        self.inputs.clear();
+        self.closed = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const HTML: &str = "<!doctype html><style>body{margin:0}div{height:2em}</style><div></div>";
+    const TAP: Input = Input::Tap { x: 2., y: 3. };
+    fn load(s: &mut Session) -> Version {
+        s.load(HTML, Path::new("."), View::default()).unwrap()
+    }
+
+    #[test]
+    fn reflow_changes_geometry_and_invalidates_events() {
+        let mut s = Session::default();
+        let v = load(&mut s);
+        s.enqueue(v, TAP).unwrap();
+        assert_eq!(s.reflow(v, View::default()), Ok(v));
+        let height = |s: &Session, v: Version| {
+            s.snapshot(v).unwrap().layout.layout_dump.root.children[1].children[0]
+                .rect
+                .height
+        };
+        assert_eq!(height(&s, v), 32.);
+        let next = s
+            .reflow(
+                v,
+                View {
+                    width: 480.,
+                    font_size: 22.,
+                    ..View::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(height(&s, next), 44.);
+        assert_eq!(s.snapshot(next).unwrap().frame.viewport, [480., 640.]);
+        assert_eq!(v.document, next.document);
+        assert_eq!(s.next_input(next), Ok(None));
+        assert_eq!(s.enqueue(v, TAP), Err(Error::Stale));
+    }
+
+    #[test]
+    fn failure_preserves_snapshot_and_queue() {
+        let mut s = Session::default();
+        let v = load(&mut s);
+        s.enqueue(v, TAP).unwrap();
+        let invalid = View {
+            width: f64::NAN,
+            ..View::default()
+        };
+        assert!(matches!(
+            s.reflow(v, invalid.clone()),
+            Err(Error::Render(_))
+        ));
+        assert!(matches!(
+            s.load("new", Path::new("."), invalid),
+            Err(Error::Render(_))
+        ));
+        assert_eq!(s.next_input(v), Ok(Some(TAP)));
+        assert_eq!(s.snapshot(v).unwrap().view, View::default());
+    }
+
+    #[test]
+    fn windows_and_replacements_are_isolated() {
+        let mut a = Session::default();
+        let mut b = Session::default();
+        let old = load(&mut a);
+        let other = load(&mut b);
+        assert_eq!(a.enqueue(other, TAP), Err(Error::Stale));
+        for _ in 0..MAX_EVENTS {
+            a.enqueue(old, TAP).unwrap();
+        }
+        assert_eq!(a.enqueue(old, TAP), Err(Error::QueueFull));
+        let new = load(&mut a);
+        assert_eq!(a.next_input(new), Ok(None));
+        assert_eq!(a.next_input(old), Err(Error::Stale));
+        a.close();
+        a.close();
+        assert_eq!(a.next_input(new), Err(Error::Closed));
+        assert_eq!(
+            a.load(HTML, Path::new("."), View::default()),
+            Err(Error::Closed)
+        );
+        assert_eq!(b.enqueue(other, TAP), Ok(()));
+    }
+}

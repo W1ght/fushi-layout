@@ -364,6 +364,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fl_host"
+version = "0.1.0"
+dependencies = [
+ "fl_engine",
+ "fl_tree",
+]
+
+[[package]]
 name = "fl_script"
 version = "0.1.0"
 dependencies = [

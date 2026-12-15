@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fl_tree", "crates/fl_conformance", "crates/fl_engine", "crates/fl_script", "crates/fl_blur", "crates/fl_aaa", "crates/fl_selectors"]
+members = ["crates/fl_tree", "crates/fl_conformance", "crates/fl_engine", "crates/fl_script", "crates/fl_blur", "crates/fl_aaa", "crates/fl_selectors", "crates/fl_host"]
 # 内置的第三方 crate 只经下方 [patch] 使用，不作为工作区成员（不跑本仓的 fmt / clippy / lints）。
 exclude = [
     "third_party/kurbo",
