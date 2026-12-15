@@ -245,6 +245,15 @@ pub(super) struct RasterIntervals {
 }
 
 impl RasterIntervals {
+    /// Blink `CreateEmptyRasterShape`：没有任何非空行。
+    fn empty() -> Self {
+        RasterIntervals {
+            y0: 0,
+            rows: Vec::new(),
+            margin_cap: 0,
+        }
+    }
+
     fn row(&self, y: i32) -> Option<(i32, i32)> {
         let i = y.checked_sub(self.y0)?;
         usize::try_from(i)
@@ -685,6 +694,11 @@ impl LayoutContext<'_> {
         if iw < 1 || ih < 1 {
             return None;
         }
+        // Blink `IsValidRasterShapeSize` 不成立时 `CreateEmptyRasterShape`（与渐变形状同一机制）；
+        // 像素预算取图片解码的 `MAX_PIXELS`，超出时 `rasterize` 本就不能分配。
+        if u64::from(iw.unsigned_abs()) * u64::from(ih.unsigned_abs()) > crate::images::MAX_PIXELS {
+            return Some(RasterIntervals::empty());
+        }
         let pixmap = image.rasterize(iw as u32, ih as u32).ok()?;
         let threshold = (style.shape.threshold.clamp(0., 1.) * 255.) as u8;
         Some(raster_in_reference(
@@ -710,7 +724,11 @@ fn gradient_shape(
     if iw < 1 || ih < 1 {
         return None;
     }
-    let alpha = g.alpha_raster(style.current_color(), iw as u32, ih as u32);
+    // 图像过大：Blink `IsValidRasterShapeSize` 不成立时 `CreateEmptyRasterShape`，形状为空
+    // （浮动不再挤占行盒），不是退回外边距盒。
+    let Some(alpha) = g.alpha_raster(style.current_color(), iw as u32, ih as u32) else {
+        return Some(RasterIntervals::empty());
+    };
     let threshold = (style.shape.threshold.clamp(0., 1.) * 255.) as u8;
     Some(raster_in_reference(
         rect,
@@ -752,6 +770,20 @@ mod tests {
             h,
             radii: [(r, r); 4],
         })
+    }
+
+    #[test]
+    fn empty_raster_shape_excludes_nothing() {
+        // Blink CreateEmptyRasterShape：过大的图像 / 渐变得到空形状，带 shape-margin 也不挤占行盒。
+        for margin in [0., 20.] {
+            let s = ShapeExclusion::new(
+                Shape::Raster(RasterIntervals::empty()),
+                margin,
+                (0., 0.),
+                5000.,
+            );
+            assert_eq!(s.excluded_interval(0., 5000.), None);
+        }
     }
 
     #[test]

@@ -53,15 +53,28 @@ impl Gradient {
     /// 与背景绘制共用同一套求值（`resolve` 的几何与色标、`ramp::Shader` 取色），
     /// 供 `shape-outside: <gradient>` 按 alpha 阈值取形状（Blink 先把生成图片绘制成位图再扫描，
     /// `ShapeOutsideInfo::CreateShapeForImage`）。alpha 与抖动无关，不加噪声。
-    pub(crate) fn alpha_raster(&self, current: color::Color, width: u32, height: u32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(width as usize * height as usize);
-        if width == 0 || height == 0 {
-            return out;
+    ///
+    /// 位图面积超过图片像素预算 [`MAX_PIXELS`] 时返回 `None`，不分配：Blink 在
+    /// `Shape::CreateRasterShape` 里先用 `IsValidRasterShapeSize` 检查图像尺寸，过大时直接得到
+    /// 空栅格形状（`CreateEmptyRasterShape`），由调用方照此处理。
+    pub(crate) fn alpha_raster(
+        &self,
+        current: color::Color,
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<u8>> {
+        let area = u64::from(width) * u64::from(height);
+        if area > MAX_PIXELS {
+            return None;
+        }
+        let mut out = Vec::with_capacity(area as usize);
+        if area == 0 {
+            return Some(out);
         }
         let resolved = self.resolve([f64::from(width), f64::from(height)], current);
         let Some(shader) = ramp::Shader::new(&resolved.stops) else {
-            out.resize(width as usize * height as usize, 0);
-            return out;
+            out.resize(area as usize, 0);
+            return Some(out);
         };
         for y in 0..height {
             let v = f64::from(y) + 0.5;
@@ -71,7 +84,7 @@ impl Gradient {
                 out.push(ramp::store(c, 0., 1.)[3]);
             }
         }
-        out
+        Some(out)
     }
 }
 
@@ -593,6 +606,29 @@ fn enqueue_layer(scene: &mut Scene, geo: LayerGeometry, resolved: Resolved) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alpha_raster_refuses_oversized_bitmaps() {
+        // shape-outside 的渐变位图受图片像素预算约束（Blink IsValidRasterShapeSize）：
+        // 超出时不分配，返回 None 由调用方得空形状。
+        let g = Gradient::parse_image(
+            "linear-gradient(red, transparent)",
+            LengthContext {
+                em: 16.,
+                root_fs: 16.,
+                viewport_w: 200.,
+                viewport_h: 100.,
+                percent_base: None,
+            },
+        )
+        .unwrap();
+        let black = color::Color::from_rgba8([0, 0, 0, 255]);
+        assert_eq!(g.alpha_raster(black, 4097, 4096), None);
+        assert_eq!(g.alpha_raster(black, u32::MAX, u32::MAX), None);
+        let small = g.alpha_raster(black, 2, 4).unwrap();
+        assert_eq!(small.len(), 8);
+        assert!(small[0] > small[7]);
+    }
 
     #[test]
     fn raster_edges_and_repeating_image_have_distinct_origins() {
