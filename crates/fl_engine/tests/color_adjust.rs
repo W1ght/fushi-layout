@@ -19,6 +19,10 @@ fn frame(html: &str) -> Frame {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::None,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let (_, _, frame) = render_frame(
         DomTree::parse(html),

@@ -416,6 +416,10 @@ mod tests {
             line_height: "normal".into(),
             matrix_injection: MatrixInjection::Layer,
             hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
         };
         let out = render_html(&html, Path::new("."), &opts).unwrap();
         out.layout_dump.root.children[1].children[0].rect.into()
@@ -531,6 +535,10 @@ mod tests {
             line_height: "normal".into(),
             matrix_injection: MatrixInjection::Layer,
             hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
         };
         let html = "<!doctype html><style>body{margin:0}iframe{display:block;margin:10px;width:40px;\
                     height:20px;border:2px solid #000;transform:rotate(90deg);transform-origin:0 0}</style>\

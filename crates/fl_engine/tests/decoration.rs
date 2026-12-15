@@ -27,6 +27,10 @@ fn marks(css: &str, text: &str) -> Vec<Mark> {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let output = render_html(&html, Path::new(env!("CARGO_MANIFEST_DIR")), &opts).unwrap();
     let mut baseline = None;
@@ -186,6 +190,10 @@ fn patterned_text_uses_inert_vectors_without_changing_legacy_commands() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let (legacy, _, frame) = render_frame(
         DomTree::parse(html),
@@ -269,6 +277,10 @@ fn native_waves_are_bounded_repeat_patterns_and_keep_legacy_output() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let (legacy, _, frame) = render_parsed_frame_windows(
         DomTree::parse_document(html),
@@ -337,6 +349,10 @@ fn fractional_superscript_does_not_shift_the_link_rule_off_grid() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let (out, _, frame) = render_frame(
         DomTree::parse(html),
@@ -392,6 +408,10 @@ fn dash_intercepts_clip_ink_without_resetting_the_period() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let (_, _, frame) = render_parsed_frame_windows(
         DomTree::parse_document(html),
@@ -507,6 +527,10 @@ fn text_stroke_follows_its_glyph_run() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let (_, _, frame) = render_frame(
         DomTree::parse(html),
@@ -548,6 +572,10 @@ fn vertical_text_gets_vertical_rules() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let output = render_html(html, Path::new(env!("CARGO_MANIFEST_DIR")), &opts).unwrap();
     let rules: Vec<_> = output

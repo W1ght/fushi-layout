@@ -12,6 +12,7 @@
 //! - 条件规则不在解析时求值（`@supports` 除外）：规则记下条件编号，级联时按环境判定。
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use fl_selectors::Complex;
 
@@ -91,6 +92,10 @@ pub fn snapshot_at_rules() -> impl Iterator<Item = &'static str> {
 
 /// `@import` 的最大嵌套层数（防止循环或过深的导入）。
 const MAX_IMPORT_DEPTH: usize = 16;
+/// 一个文档里处理的 `@import` 规则总数上限（全部样式表、全部嵌套层合计）。环检测只挡住导入链上的
+/// 重复，不同文件之间互相多次导入（每层导入同一张表两次）仍会按层数指数展开；Blink 按 URL 共享
+/// `StyleSheetContents`，展开的代价不随导入次数增长，这里用总数上限给出同样有界的开销。
+pub(super) const MAX_IMPORTS: usize = 256;
 /// 规则块最大嵌套层数。
 const MAX_NESTING: usize = 64;
 
@@ -323,24 +328,43 @@ fn import_url(token: &str) -> Option<String> {
     None
 }
 
-/// 按 `<link>` 的离线规则取样式表文本：`data:` 需为 `text/css`，远程地址视为加载失败，
-/// 本地文件相对 `base_dir` 解析。返回文本与它所在目录（解析其中相对地址用）。
-pub(super) fn fetch_stylesheet(href: &str, base_dir: &Path) -> Option<(String, PathBuf)> {
-    if is_data_url(href) {
-        let data = parse_data_url(href).ok()?;
-        return (data.media_type == "text/css")
-            .then(|| (data.decode_text(), base_dir.to_path_buf()));
-    }
-    if is_remote_or_unsupported_scheme(href) {
-        return None;
-    }
-    let path = resolve_local_path(base_dir, href);
-    let text = std::fs::read_to_string(&path).ok()?;
-    let dir = path.parent().unwrap_or(base_dir).to_path_buf();
-    Some((text, dir))
-}
-
 impl StyleEngine {
+    /// 按 `<link>` 的离线规则取样式表文本：`data:` 需为 `text/css`，远程地址视为加载失败，本地文件
+    /// 相对 `base_dir` 解析并限定在资源根之下（[`crate::local_resource`]）。返回文本、它所在目录（解析
+    /// 其中相对地址用）与本地文件的规范路径（`data:` 为 `None`）。同一文件按规范路径缓存，只读一次。
+    pub(super) fn fetch_stylesheet(
+        &mut self,
+        href: &str,
+        base_dir: &Path,
+    ) -> Option<(Rc<str>, PathBuf, Option<PathBuf>)> {
+        if is_data_url(href) {
+            let data = parse_data_url(href).ok()?;
+            return (data.media_type == "text/css")
+                .then(|| (Rc::from(data.decode_text()), base_dir.to_path_buf(), None));
+        }
+        if is_remote_or_unsupported_scheme(href) {
+            return None;
+        }
+        let path = resolve_local_path(base_dir, href);
+        let canonical = self
+            .resource_root
+            .check(&path, crate::local_resource::MAX_DOCUMENT_BYTES)?;
+        let text = match self.sheet_cache.get(&canonical) {
+            Some(cached) => cached.clone(),
+            None => {
+                let text = self
+                    .resource_root
+                    .read(&canonical, crate::local_resource::MAX_DOCUMENT_BYTES)
+                    .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
+                    .map(Rc::from);
+                self.sheet_cache.insert(canonical.clone(), text.clone());
+                text
+            }
+        }?;
+        let dir = path.parent().unwrap_or(base_dir).to_path_buf();
+        Some((text, dir, Some(canonical)))
+    }
+
     /// 解析一整张样式表。
     pub(super) fn parse_sheet(&mut self, css: &str, ctx: &SheetCtx<'_>, fonts: &mut FontRegistry) {
         let cleaned = strip_css_comments(css);
@@ -416,11 +440,19 @@ impl StyleEngine {
             }
         }
         let media = rest.join(" ");
-        let Some((text, dir)) = fetch_stylesheet(&url, ctx.css_dir) else {
+        if self.imports_left == 0 {
+            return;
+        }
+        self.imports_left -= 1;
+        let Some((text, dir, canonical)) = self.fetch_stylesheet(&url, ctx.css_dir) else {
             return;
         };
-        let canonical = dir.join(url.rsplit('/').next().unwrap_or(&url));
-        if !is_data_url(&url) && ctx.import_chain.contains(&canonical) {
+        // 环检测按规范路径（已去掉 `?query` / `#fragment`、消去 `..` 与符号链接）：
+        // `a.css?0` 与 `a.css?1` 是同一个文件。
+        if canonical
+            .as_ref()
+            .is_some_and(|c| ctx.import_chain.contains(c))
+        {
             return;
         }
         let mut sub = SheetCtx {
@@ -429,7 +461,7 @@ impl StyleEngine {
             depth: ctx.depth + 1,
             ..ctx.clone()
         };
-        sub.import_chain.push(canonical);
+        sub.import_chain.extend(canonical);
         if !media.trim().is_empty() {
             sub.conds
                 .push(self.add_condition(RuleCondition::Media(MediaQueryList::parse(&media))));
@@ -544,7 +576,9 @@ impl StyleEngine {
                 sub.scope = Some(self.scopes.len() - 1);
                 self.body(body, Mode::Scoped, &sub, fonts);
             }
-            AtRule::FontFace if !nested => load_font_face_rule(body, ctx.css_dir, fonts),
+            AtRule::FontFace if !nested => {
+                load_font_face_rule(body, ctx.css_dir, &self.resource_root, fonts)
+            }
             AtRule::Property if !nested => self.registry.register(rest, body),
             AtRule::FontFeatureValues if !nested => fonts.add_feature_values(rest, body),
             AtRule::CounterStyle if !nested => self.counter_style_rule(rest, body, ctx),
@@ -678,6 +712,87 @@ impl StyleEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 在临时目录里写好样式表文件，返回目录。
+    fn sheet_dir(name: &str, files: &[(&str, String)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fl_import_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        dir
+    }
+
+    fn load(dir: &Path, html: &str) -> StyleEngine {
+        let dom = crate::dom::DomTree::parse(html);
+        crate::style::load_document_styles(&dom, dir, None, &mut FontRegistry::new()).unwrap()
+    }
+
+    /// 环检测按规范路径：`a.css?0` … `a.css?15` 都是 a.css 本身，不会按 16! 展开。
+    #[test]
+    fn import_cycles_ignore_query_and_fragment() {
+        let imports: String = (0..16)
+            .map(|i| format!("@import \"a.css?{i}#f\";"))
+            .collect();
+        let dir = sheet_dir(
+            "cycle",
+            &[("a.css", format!("{imports} p {{ width: 1px }}"))],
+        );
+        let ua = load(&dir, "<p></p>").rules.len();
+        let engine = load(&dir, "<link rel=stylesheet href='a.css'><p></p>");
+        // 链接的 a.css 一份规则；16 条 @import 都指回自己，全部判为环。
+        assert_eq!(engine.rules.len(), ua + 1);
+        assert_eq!(engine.imports_left, MAX_IMPORTS - 16);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 不同文件之间每层导入两次会按层数指数展开：全文档的导入总数有上限，同一文件只读一次。
+    #[test]
+    fn repeated_imports_are_bounded_per_document() {
+        let mut files = Vec::new();
+        for level in 0..14 {
+            let next = format!("s{}.css", level + 1);
+            files.push((
+                format!("s{level}.css"),
+                format!("@import \"{next}\"; @import \"{next}\"; p {{ width: {level}px }}"),
+            ));
+        }
+        files.push(("s14.css".to_owned(), "p { width: 99px }".to_owned()));
+        let refs: Vec<(&str, String)> =
+            files.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
+        let dir = sheet_dir("fanout", &refs);
+        let ua = load(&dir, "<p></p>").rules.len();
+        let engine = load(&dir, "<link rel=stylesheet href='s0.css'><p></p>");
+        assert_eq!(engine.imports_left, 0);
+        // 不设上限时是 2^15 − 1 张表；上限之内最多 MAX_IMPORTS + 1 张。
+        assert!(engine.rules.len() - ua <= MAX_IMPORTS + 1);
+        assert_eq!(engine.sheet_cache.len(), 15, "每个文件只读一次");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `<link>` 与 `@import` 限定在资源根之下：`../` 逃出根目录、绝对路径的样式表不加载。
+    #[test]
+    fn stylesheets_outside_the_resource_root_are_not_loaded() {
+        let dir = sheet_dir("root", &[("outside.css", "p { width: 5px }".to_owned())]);
+        std::fs::create_dir_all(dir.join("root")).unwrap();
+        std::fs::write(dir.join("root/in.css"), "p { width: 3px }").unwrap();
+        let outside = dir.join("outside.css");
+        let root = dir.join("root");
+        let ua = load(&root, "<p></p>").rules.len();
+        let engine = load(&root, "<link rel=stylesheet href='in.css'><p></p>");
+        assert_eq!(engine.rules.len(), ua + 1);
+        for href in [
+            "../outside.css".to_owned(),
+            outside.to_string_lossy().into_owned(),
+        ] {
+            let html = format!(
+                "<link rel=stylesheet href='{href}'><style>@import '{href}';</style><p></p>"
+            );
+            assert_eq!(load(&root, &html).rules.len(), ua, "{href}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn items_split_declarations_and_nested_rules() {

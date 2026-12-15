@@ -272,6 +272,10 @@ fn quirks_mode_uses_quirks_keyword_table() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::None,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let dump = render_html(&html, Path::new("."), &opts)
         .unwrap()

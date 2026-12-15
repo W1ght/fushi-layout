@@ -836,6 +836,10 @@ mod tests {
             line_height: "normal".into(),
             matrix_injection: MatrixInjection::Layer,
             hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
         };
         let html = format!(
             r#"<!doctype html><style>body{{width:240px;margin:0}}</style><body><img src="{SVG}" width="60"><img src="{SVG}" width="72" style="width:auto;height:12px"><canvas width="100px" height="40px"></canvas><img style="display:block;max-width:120px" src="{SVG}"></body>"#
@@ -864,6 +868,10 @@ mod tests {
             line_height: "normal".into(),
             matrix_injection: MatrixInjection::Layer,
             hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
         };
         let html = r#"<!doctype html><style>body{width:240px;margin:0}div{display:block}</style><body><iframe></iframe><iframe width="60" height="20"></iframe><iframe width="50%"></iframe><iframe width="400" style="width:30px;border:0"></iframe><iframe srcdoc="<p>x</p>" style="display:block;height:auto">fallback</iframe></body>"#;
         let out = render_html(html, Path::new("."), &opts).unwrap();

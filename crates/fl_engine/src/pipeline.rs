@@ -10,7 +10,7 @@ use crate::{
     layout::{layout_scene_paged, LayoutConfig, LayoutOutput},
     paged::{Page, PageModel, PageOptions, PagedOutput},
     style::{
-        load_document_styles, measure_containers, AdoptedSheet, ComputedStyle, ContainerSizes,
+        load_document_styles_in, measure_containers, AdoptedSheet, ComputedStyle, ContainerSizes,
         MatrixInjection, StyleEngine,
     },
     RenderOptions,
@@ -352,6 +352,9 @@ struct FrameEnv<'a> {
     hyphenation: HyphenationRegistry,
     /// 还能加载的子框架数（[`crate::subframe::MAX_FRAMES`]）。
     frames_left: Cell<usize>,
+    /// 本次渲染的本地资源根（[`RenderOptions::resource_root`]，缺省为顶层文档的基准目录）：
+    /// 子框架文档与全部文档的样式表、字体都限定在它之下。
+    root: crate::local_resource::ResourceRoot,
 }
 
 /// 层叠完成、尚未排版的文档：注入矩阵样式后的 DOM、各节点计算样式与样式表加载的字体。
@@ -380,7 +383,7 @@ pub(crate) fn layout_for_script(
     axes: &Axes<'_>,
 ) -> Result<(LayoutOutput, DomTree, BTreeMap<NodeId, ComputedStyle>), String> {
     check_matrix(opts, axes)?;
-    let env = FrameEnv::new(axes, RasterMode::Portable, opts)?;
+    let env = FrameEnv::new(axes, RasterMode::Portable, opts, base_dir)?;
     let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), None)?;
     let computed = styled.styles.clone();
     let (output, _scene, _) =
@@ -409,7 +412,7 @@ pub fn render_paged(
     page: &PageOptions,
 ) -> Result<PagedOutput, String> {
     check_matrix(opts, axes)?;
-    let env = FrameEnv::new(axes, RasterMode::Portable, opts)?;
+    let env = FrameEnv::new(axes, RasterMode::Portable, opts, base_dir)?;
     let frames = Frames::Static {
         ancestors: Vec::new(),
         sandbox: crate::subframe::Sandbox::NONE,
@@ -459,7 +462,7 @@ fn layout(
     document_path: Option<&Path>,
 ) -> Result<(LayoutOutput, FontRegistry, Scene), String> {
     check_matrix(opts, axes)?;
-    let env = FrameEnv::new(axes, raster, opts)?;
+    let env = FrameEnv::new(axes, raster, opts, base_dir)?;
     let frames = match frames {
         Some(list) => Frames::Given(list),
         // 主文档来自本地文件时，它的 URL 是祖先链的最后一环（Blink 从父框架一直查到主框架）。
@@ -475,7 +478,12 @@ fn layout(
 }
 
 impl<'a> FrameEnv<'a> {
-    fn new(axes: &'a Axes<'a>, raster: RasterMode, opts: &RenderOptions) -> Result<Self, String> {
+    fn new(
+        axes: &'a Axes<'a>,
+        raster: RasterMode,
+        opts: &RenderOptions,
+        base_dir: &Path,
+    ) -> Result<Self, String> {
         let hyphenation = match &opts.hyphen_data_dir {
             Some(dir) => HyphenationRegistry::builtin_with_dir(dir)?,
             None => HyphenationRegistry::builtin(),
@@ -485,6 +493,9 @@ impl<'a> FrameEnv<'a> {
             raster,
             hyphenation,
             frames_left: Cell::new(crate::subframe::MAX_FRAMES),
+            root: crate::local_resource::ResourceRoot::new(
+                opts.resource_root.as_deref().unwrap_or(base_dir),
+            ),
         })
     }
 
@@ -530,8 +541,13 @@ impl<'a> FrameEnv<'a> {
             css: axes.css(opts.font_size_px, &opts.line_height),
             predeclared_layer: Some(MatrixInjection::LAYER_NAME),
         });
-        let mut style_engine =
-            load_document_styles(&dom, base_dir, adopted.as_ref(), &mut font_registry)?;
+        let mut style_engine = load_document_styles_in(
+            &dom,
+            base_dir,
+            &self.root,
+            adopted.as_ref(),
+            &mut font_registry,
+        )?;
         style_engine.quirks = mode == QuirksMode::Quirks;
         style_engine.scripting = scripting;
         // 媒体查询的 `resolution` 取参考端的 DPR（见 MediaEnv::reference）。
@@ -756,7 +772,11 @@ impl<'a> FrameEnv<'a> {
                         if !crate::subframe::recursion_allowed(&normalized, ancestors) {
                             return Ok(None);
                         }
-                        let Ok(bytes) = std::fs::read(&path) else {
+                        // 子框架文档同样限定在资源根之下（UNC、设备路径、根外与超限的文件不加载）。
+                        let Some((bytes, _)) = self
+                            .root
+                            .read(&path, crate::local_resource::MAX_DOCUMENT_BYTES)
+                        else {
                             return Ok(None);
                         };
                         let html = String::from_utf8_lossy(

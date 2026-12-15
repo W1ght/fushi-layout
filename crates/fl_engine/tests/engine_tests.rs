@@ -40,6 +40,10 @@ fn html5_parser_preserves_paths_entities_and_implicit_structure() {
         line_height: "normal".to_owned(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let out = render_html(
         "<!DOCTYPE html><html><head><title>T</title></head><body><p>Hello</p></body></html>",
@@ -185,6 +189,10 @@ fn vertical_rl_logical_margins_and_root_right_alignment() {
         line_height: "normal".to_owned(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let html = r#"<!DOCTYPE html><html><head><style>
         body { margin: 8px; writing-mode: vertical-rl; height: 20em; }
@@ -213,6 +221,10 @@ fn unit_opts(case_id: &str) -> RenderOptions {
         line_height: "normal".to_owned(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     }
 }
 
@@ -2068,6 +2080,10 @@ fn conformance_all_cases_all_core_variants_strict() {
                 line_height: lh.to_owned(),
                 matrix_injection: injection,
                 hyphen_data_dir: hyphen_data_dir.clone(),
+                resource_root: Some(std::path::PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../.."
+                ))),
             };
             let base = case.trim_end_matches(".html");
             let ref_path = case_ref_root.join(base).join(format!("{}.json", v.id));

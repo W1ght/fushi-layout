@@ -787,6 +787,10 @@ mod tests {
             line_height: "normal".into(),
             matrix_injection: MatrixInjection::Layer,
             hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
         };
         let html = r##"<!doctype html><style>
         body {margin:0}body::after{content:"";display:block}
@@ -830,6 +834,10 @@ mod tests {
             line_height: "normal".into(),
             matrix_injection: MatrixInjection::Layer,
             hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
         };
         let html = format!(
             "<!doctype html><style>body{{margin:0}}svg{{display:block}}</style><body>{body}</body>"

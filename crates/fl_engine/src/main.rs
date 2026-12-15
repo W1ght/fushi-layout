@@ -85,12 +85,21 @@ fn select_painter(name: &str) -> Result<(FrameBuilder, Painter), String> {
 const USAGE: &str = "用法：
   fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--scripts [--step N | --step-count]]
             [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype]
+            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype] [--resource-root <目录>]
   fl-engine --batch-jsonl  (标准输入逐行传入渲染 argv 数组，须带 --out 或 --step-count)
   已废弃：--display-list-out <dl.json> 输出旧版简化显示列表，请改用 --frame-out。
   fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
   默认导出整段候选断点；--zero-width 依次取最早可断位置，并像实际排版一样重判行首连字符。
-  此选项只模拟行首上下文，不度量字形；完整行结构由 layout_probe.mjs 验证。";
+  此选项只模拟行首上下文，不度量字形；完整行结构由 layout_probe.mjs 验证。
+  --resource-root 限定本地资源（子框架、样式表、@import、字体）必须位于的目录；命令行是开发者
+  工具，缺省取用例文件所在卷的根（只做 UNC / 设备路径 / 普通文件 / 字节上限检查）。产品宿主经库 API
+  调用，缺省资源根是文档基准目录（见 RenderOptions::resource_root）。";
+
+/// `path`（规范化后）所在卷的根目录（Windows 为 `\\?\D:\`，Unix 为 `/`）。
+fn volume_root(path: &Path) -> Option<std::path::PathBuf> {
+    let canonical = fs::canonicalize(path).ok()?;
+    canonical.ancestors().last().map(Path::to_path_buf)
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -165,6 +174,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let mut line_height = "normal".to_owned();
     let mut matrix_injection = MatrixInjection::Layer;
     let mut hyphen_data_dir: Option<std::path::PathBuf> = None;
+    let mut resource_root: Option<std::path::PathBuf> = None;
     // 环境变量非法时报错退出，而不是在首次排版初始化线程后端时 panic。
     let mut glyph_metrics = fl_engine::glyph_metrics::try_initial_backend()?;
 
@@ -229,6 +239,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
                 })?;
             }
             "--hyphen-data" => hyphen_data_dir = Some(next(&mut i)?.into()),
+            "--resource-root" => resource_root = Some(next(&mut i)?.into()),
             "--glyph-metrics" => {
                 let raw = next(&mut i)?;
                 glyph_metrics = GlyphMetricsBackend::parse(raw).ok_or_else(|| {
@@ -263,6 +274,8 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
         line_height,
         matrix_injection,
         hyphen_data_dir,
+        // 命令行缺省取用例文件所在卷的根：语料按 `../../../fonts/fonts.css` 引用仓库里的锁定字体。
+        resource_root: resource_root.or_else(|| volume_root(path)),
     };
 
     if ((step.is_some() || count_steps) && !scripts)

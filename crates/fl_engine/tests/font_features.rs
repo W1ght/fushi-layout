@@ -20,6 +20,10 @@ fn runs(css: &str, body: &str) -> Vec<(f64, usize, f64)> {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let output = render_html(&html, Path::new(env!("CARGO_MANIFEST_DIR")), &opts).unwrap();
     output

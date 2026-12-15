@@ -23,6 +23,7 @@ pub mod images;
 mod incb_data;
 mod inline_svg;
 pub mod layout;
+pub mod local_resource;
 mod page_margins;
 pub mod paged;
 pub mod paint_hints;
@@ -61,6 +62,12 @@ pub struct RenderOptions {
     /// `hyphens: auto` 额外的断字词典目录（Chromium `hyphen-data` 格式 `hyph-<locale>.hyb`），
     /// 同名覆盖内置词典；`None` 时只用内置词典（见 `data/hyphenation/README.md`）。
     pub hyphen_data_dir: Option<PathBuf>,
+    /// 本地资源根（[`local_resource`]）：子框架文档、`<link>` 样式表、`@import` 与 `@font-face` 本地字体
+    /// 规范化后必须位于这个目录之下（且是普通文件、不超过字节上限，UNC 与设备路径一律拒绝），否则按
+    /// 加载失败处理。`None` 时取顶层文档的基准目录（`render_html` 等的 `base_dir`、`render_file` 的
+    /// 文件所在目录）。同一次渲染里的子框架文档共用顶层的资源根：子文档的基准目录变了，资源根不变。
+    /// 宿主按内容的边界设置它，例如 EPUB 阅读器取解包后的书根目录、词典取词典资源目录。
+    pub resource_root: Option<PathBuf>,
 }
 
 impl RenderOptions {

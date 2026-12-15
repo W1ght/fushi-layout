@@ -23,6 +23,10 @@ fn render(doctype: &str, body: &str) -> LayoutOutput {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     render_html(&html, Path::new("."), &opts).unwrap()
 }

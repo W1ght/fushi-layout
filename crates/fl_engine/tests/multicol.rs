@@ -18,6 +18,10 @@ fn layout(container: &str, children: &str) -> BoxNode {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let root = render_html(&html, Path::new("."), &opts)
         .unwrap()
@@ -97,6 +101,10 @@ fn tall_avoid_paragraph_splits_at_real_lines_with_paint_and_following_box() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let html = r#"<!doctype html><style>
@@ -273,6 +281,10 @@ fn ahem_columns(section: &str, body: &str) -> BoxNode {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let html = format!(
@@ -515,6 +527,10 @@ fn vertical_inline_boxes_follow_their_own_lines_across_columns() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let html = r#"<!doctype html><style>

@@ -1856,6 +1856,10 @@ mod tests {
             line_height: "normal".into(),
             matrix_injection: MatrixInjection::Layer,
             hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
         };
         let run = |name: &str| {
             let (build, paint) = crate::select_painter(name).unwrap();
@@ -1901,6 +1905,10 @@ mod tests {
                 line_height: "normal".into(),
                 matrix_injection: MatrixInjection::Layer,
                 hyphen_data_dir: None,
+                resource_root: Some(std::path::PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../.."
+                ))),
             };
             let (build, paint) = crate::select_painter("windows-skia").unwrap();
             let (_, fonts, frame) = build(
@@ -2044,6 +2052,10 @@ mod tests {
             line_height: "normal".into(),
             matrix_injection: MatrixInjection::Layer,
             hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
         };
         let (_, fonts, frame) = pipeline::render_frame(
             DomTree::parse(html),

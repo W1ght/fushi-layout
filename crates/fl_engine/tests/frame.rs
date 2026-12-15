@@ -18,6 +18,10 @@ fn options() -> RenderOptions {
         line_height: "1.5".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     }
 }
 

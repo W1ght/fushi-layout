@@ -95,6 +95,10 @@ fn emphasis_marks_are_separate_from_text_and_follow_axis_and_color() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let html = r#"<style>
         @font-face {font-family:square;src:url(ahem.woff)}
@@ -145,6 +149,10 @@ fn emphasis_overflow_reserves_only_the_missing_space() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let html = r#"<!doctype html><html lang="ja"><meta charset="utf-8">
         <style>

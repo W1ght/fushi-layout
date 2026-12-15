@@ -79,6 +79,10 @@ fn fragments_of_a_thai_cluster_share_one_dom_offset() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let html = r#"<!doctype html><html lang="th"><link rel="stylesheet" href="fonts.css">
         <style>div{font-family:var(--fl-font-thai);word-break:break-all}</style>
@@ -110,6 +114,10 @@ fn unitless_line_height_rounds_font_before_multiplication() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let html = r#"<!doctype html><html><link rel="stylesheet" href="fonts.css">
         <style>div{font-family:var(--fl-font-latin);line-height:1.75}</style>
@@ -227,6 +235,10 @@ fn hyphen_can_end_a_fitting_line_but_cannot_stand_alone_at_its_start() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
     let positions = |width: f64| {

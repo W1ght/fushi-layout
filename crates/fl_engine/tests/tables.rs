@@ -12,6 +12,10 @@ fn run(html: &str) -> BoxNode {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     render_html(html, Path::new("."), &opts)
         .unwrap()
@@ -30,6 +34,10 @@ fn run_with_fonts(html: &str) -> BoxNode {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
     render_html(html, &base, &opts).unwrap().layout_dump.root
@@ -102,6 +110,10 @@ fn collapsed_border_is_owned_by_grid() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let (_, _, frame) = render_frame(
         DomTree::parse(html),
@@ -149,6 +161,10 @@ fn row_group_background_uses_cell_fragments() {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let (_, _, frame) = render_frame(
         DomTree::parse(html),

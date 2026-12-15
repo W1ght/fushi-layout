@@ -23,6 +23,10 @@ fn frame_for(contents: &str) -> Frame {
         line_height: "normal".to_owned(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let html = format!("<!doctype html><body style='margin:0'>{contents}</body>");
     let (_, _, frame) = render_frame(

@@ -22,6 +22,10 @@ fn positions(text: &str) -> Vec<(String, f64, f64)> {
             line_height: "normal".into(),
             matrix_injection: MatrixInjection::Layer,
             hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
         },
     )
     .unwrap();

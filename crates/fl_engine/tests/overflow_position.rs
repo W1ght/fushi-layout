@@ -14,6 +14,10 @@ fn body(content: &str) -> BoxNode {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     // 行数相关的用例在同一锁定字体下互相比较：引擎没有隐式的系统后备字体，
     // 不声明字体的文字前进量为零（整段落在一行）。

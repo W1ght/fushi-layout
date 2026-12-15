@@ -70,6 +70,8 @@ Chrome for Testing 158.0.8127.88，七维两两覆盖矩阵 30 组。每组包�
 cargo run --release -p fl_engine -- conformance/corpus/dict/mdx/jquery-entry.html --scripts --step 2 --viewport 390x844 --dpr 3 --font-size 20 --line-height 1.5 --writing-mode vertical-rl --theme dark --ui-scale 1 --out target/page.json --frame-out target/frame.json --png-out target/page.png
 ```
 
+本地资源（子框架文档、`<link>` 样式表、`@import`、`@font-face` 字体）统一经 `src/local_resource.rs` 读取：规范化后必须位于资源根之下、是普通文件、不超过字节上限，UNC 与设备路径在访问文件系统之前就拒绝。库 API 的资源根是 `RenderOptions::resource_root`，缺省为顶层文档的基准目录（宿主按内容边界设置，例如 EPUB 书根）；命令行缺省取用例文件所在卷的根，可用 `--resource-root <目录>` 收紧。`@import` 环检测按规范路径（`a.css?1` 与 `a.css` 是同一文件），每个文档最多处理 256 条 `@import`，同一文件只读一次。
+
 默认关闭脚本。`--scripts` 用于仓库离线词典语料，外链脚本仅从锁定资源读取。`--step-count` 读取加载完成后的交互步数，`--step N` 执行前 N 步。宿主的音频和查词动作不在测试工具中触发。脚本运行时见 [fl_script](../fl_script/README.md)。
 
 ### 兼容性

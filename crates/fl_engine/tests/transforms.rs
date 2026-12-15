@@ -22,6 +22,10 @@ fn render(css: &str, body: &str) -> LayoutOutput {
             line_height: "normal".into(),
             matrix_injection: MatrixInjection::Layer,
             hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
         },
     )
     .unwrap()
@@ -127,6 +131,10 @@ fn group_layers(css: &str, body: &str) -> Vec<bool> {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let (_, _, frame) = render_frame(
         DomTree::parse(&html),

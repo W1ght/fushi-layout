@@ -998,6 +998,10 @@ mod tests {
             line_height: "normal".into(),
             matrix_injection: MatrixInjection::Layer,
             hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
         };
         let html = "<!doctype html><style>body{margin:0}iframe{margin:5px;width:60px;height:30px;\
                     border:3px solid #000;padding:2px}</style>\

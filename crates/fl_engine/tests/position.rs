@@ -13,6 +13,10 @@ fn body(content: &str) -> BoxNode {
         line_height: "normal".into(),
         matrix_injection: MatrixInjection::Layer,
         hyphen_data_dir: None,
+        resource_root: Some(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))),
     };
     let html = format!("<!doctype html><body style='margin:0'>{content}</body>");
     render_html(&html, Path::new("."), &options)

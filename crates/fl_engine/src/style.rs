@@ -7,7 +7,7 @@
 //! 对照矩阵的基准字号 / 行高不在引擎里写死优先级：调用方按参考端提取器实际的注入方式
 //! （[`MatrixInjection`]）把同一段 CSS 交给本模块，由层叠规则自然决定谁覆盖谁。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 #[path = "table_hints.rs"]
@@ -1227,6 +1227,13 @@ pub struct StyleEngine {
     container_dependent: std::cell::Cell<bool>,
     /// 媒体查询求值用的设备像素比（`resolution`），由调用方按渲染参数设置。
     pub(crate) device_pixel_ratio: f64,
+    /// 本地资源根：`<link>`、`@import` 与 `@font-face` 本地文件都经它解析（[`crate::local_resource`]）。
+    pub(crate) resource_root: crate::local_resource::ResourceRoot,
+    /// 本文档还能处理的 `@import` 规则数（全部样式表、全部嵌套层合计，见 [`stylesheet::MAX_IMPORTS`]）。
+    pub(crate) imports_left: usize,
+    /// 按规范路径缓存的外部样式表文本：同一文件被多处导入只读一次（Blink 按 URL 共享
+    /// `StyleSheetContents`）。读取失败也缓存（`None`）。
+    pub(crate) sheet_cache: HashMap<PathBuf, Option<std::rc::Rc<str>>>,
 }
 
 /// 按文档顺序解析 `<link>` 与 `<style>`，加载 `@font-face` 锁定字体并返回样式引擎。
@@ -1234,13 +1241,31 @@ pub struct StyleEngine {
 /// `adopted` 对应 `document.adoptedStyleSheets`：作者来源，出现顺序排在全部文档样式表之后；
 /// 它的 [`AdoptedSheet::predeclared_layer`] 在文档样式表之前登记为最早的层
 /// （由 [`MatrixInjection::adopted_sheet`] 给出，见 `docs/matrix-injection.md`）。
+///
+/// 本地资源根取 `base_dir`（见 [`crate::RenderOptions::resource_root`]）；要另给资源根用
+/// [`load_document_styles_in`]。
 pub fn load_document_styles(
     dom: &DomTree,
     base_dir: &Path,
     adopted: Option<&AdoptedSheet>,
     fonts: &mut FontRegistry,
 ) -> Result<StyleEngine, String> {
+    let root = crate::local_resource::ResourceRoot::new(base_dir);
+    load_document_styles_in(dom, base_dir, &root, adopted, fonts)
+}
+
+/// 同 [`load_document_styles`]，本地资源限定在 `root` 之下。
+pub fn load_document_styles_in(
+    dom: &DomTree,
+    base_dir: &Path,
+    root: &crate::local_resource::ResourceRoot,
+    adopted: Option<&AdoptedSheet>,
+    fonts: &mut FontRegistry,
+) -> Result<StyleEngine, String> {
     let mut engine = StyleEngine {
+        resource_root: root.clone(),
+        imports_left: stylesheet::MAX_IMPORTS,
+        sheet_cache: HashMap::new(),
         quirks: false,
         scripting: true,
         rules: Vec::new(),
@@ -1267,16 +1292,19 @@ pub fn load_document_styles(
 
     // 2. 文档样式表，严格按文档顺序（含 style-element 方式插入到 <head> 最前的 <style>）。
     for (owner, source) in dom.stylesheet_owners() {
-        let (css_text, css_dir) = match source {
+        let (css_text, css_dir, canonical) = match source {
             // RFC 2397 + HTML Living Standard §4.2.4：data: 样式表需 text/css；远程地址按离线
             // 确定性视为加载失败跳过。
-            StyleSource::Link(href) => match stylesheet::fetch_stylesheet(&href, base_dir) {
-                Some(loaded) => loaded,
+            StyleSource::Link(href) => match engine.fetch_stylesheet(&href, base_dir) {
+                Some((text, dir, canonical)) => (text.to_string(), dir, canonical),
                 None => continue,
             },
-            StyleSource::Inline(css_text) => (css_text, base_dir.to_path_buf()),
+            StyleSource::Inline(css_text) => (css_text, base_dir.to_path_buf(), None),
         };
         let mut ctx = stylesheet::SheetCtx::new(Origin::Author, UNLAYERED, &css_dir);
+        // 链接的样式表本身也在导入链上：它导入自己（含只差 `?query` 的地址）判为环（Blink
+        // `StyleRuleImport::RequestStyleSheet` 沿父链比较）。
+        ctx.import_chain.extend(canonical);
         // 无前导 `@scope` 的作用域根：所属元素的父元素。
         ctx.implicit_scope_root = dom.parent_element(owner);
         // HTML §4.2.4 / §4.2.6：`media` 属性是整张样式表的媒体查询列表。
@@ -2328,7 +2356,12 @@ fn parse_unicode_ranges(value: &str) -> Option<Vec<(u32, u32)>> {
 /// 按 CSS Fonts 4 §4.3 / §4.5 解析单个 `@font-face` 规则：
 /// 依次尝试 `src` 列表中的各个 `url(...)` 候选源，遇到远程 URL、文件缺失或不支持格式时跳过
 /// 并尝试下一个源；全部失败时视为该 face 不可用（不注册、不覆盖已有面、不中断文档渲染）。
-fn load_font_face_rule(body: &str, css_dir: &Path, fonts: &mut FontRegistry) {
+fn load_font_face_rule(
+    body: &str,
+    css_dir: &Path,
+    root: &crate::local_resource::ResourceRoot,
+    fonts: &mut FontRegistry,
+) {
     let decls = parse_declarations(body);
     let mut family: Option<String> = None;
     let mut src_val: Option<String> = None;
@@ -2377,7 +2410,11 @@ fn load_font_face_rule(body: &str, css_dir: &Path, fonts: &mut FontRegistry) {
         if is_remote_or_unsupported_scheme(&url) {
             continue;
         }
-        let font_path = resolve_local_path(css_dir, &url);
+        // 本地字体同样限定在资源根之下（UNC、设备路径、根外的文件按加载失败跳过）。
+        let Some(font_path) = root.resolve(css_dir, &url, crate::local_resource::MAX_FONT_BYTES)
+        else {
+            continue;
+        };
         if fonts
             .load_file_with_capabilities(&fam, &font_path, &ranges, caps)
             .is_ok()

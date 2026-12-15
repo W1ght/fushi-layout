@@ -349,6 +349,10 @@ mod tests {
             line_height: "normal".into(),
             matrix_injection: crate::style::MatrixInjection::Layer,
             hyphen_data_dir: None,
+            resource_root: Some(std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../.."
+            ))),
         };
         crate::pipeline::render_parsed_frame(
             crate::dom::DomTree::parse_document(html),
