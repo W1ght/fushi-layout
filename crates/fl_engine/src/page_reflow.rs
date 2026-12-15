@@ -38,7 +38,13 @@
 //!   所以由窗口内内容开出的页与整份排版逐位相同。窗口内找不到本段的下一张不同宽度的页时加倍
 //!   窗口重排本段（`extend`），直到找到或排到文档末尾。
 //!
-//! 降级（按整份文档重排，结果与续排相同，只是代价不再线性）：主书写模式为竖排（块流沿 x 轴、
+//! 分段没有次数上限：每轮要么结束，要么把寻找起点推进到本轮找到的页之后（`from = k + 1`），
+//! 而 k 小于末段的页数；每段排版的页数有限，所以循环终止，且每张页都按自己的行内尺寸排过，
+//! 不会有页静默沿用前一段的视口。行内尺寸相同的各段共用同一视口下记下的摘要（`Shared::memo`
+//! 按视口分键），左右页交替时同一宽度的段落在后续段里按摘要推进，不重复排版。
+//!
+//! 降级（按整份文档重排，结果与续排相同，只是代价不再线性：每段整份排版一次，P 张页、
+//! N 个节点时最坏 O(P·N)，例如左右页宽度交替的长竖排文档；为保持结果精确不设上限）：主书写模式为竖排（块流沿 x 轴、
 //! `vertical-rl` 的根元素按整份内容的宽度平移），文档里有脱流定位、粘性定位或按百分比偏移的相对定位
 //! 元素（偏移按包含块碎片化后的尺寸求，取决于窗口之外的内容）。块流之外的容器（表格、弹性、
 //! 网格、多栏、浮动、独立格式化上下文、列表项）不在 `chain` 里：它们整体作为一个兄弟按摘要跳过
@@ -58,8 +64,6 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-/// 分段次数上限。每段至少前进一页，正常远达不到；仅用于保证终止。
-const MAX_RUNS: usize = 256;
 /// 行内尺寸相同的判定容差（页面区域由同一组声明求得，相同的页逐位相等）。
 const SAME_SIZE: f64 = 1e-6;
 /// 拼接裁剪的有限边界（2^22 px）。前导区在胶片带外 2^23 px 处，总在裁剪范围之外。
@@ -681,9 +685,10 @@ pub(super) fn layout_pages(
         run: first,
         resume: None,
     }];
-    // 在最后一段里从这一页起寻找行内尺寸不同的页。
+    // 在最后一段里从这一页起寻找行内尺寸不同的页。每轮 `from` 严格增大且不超过末段页数，
+    // 循环必然终止（见模块注释）。
     let mut from = 1;
-    while segments.len() < MAX_RUNS {
+    loop {
         let last = segments.last_mut().expect("至少有一段");
         // 窗口里找不到时加倍窗口重排末段（由窗口内内容开出的页与整份排版相同）。
         let k = loop {
@@ -985,6 +990,7 @@ mod tests {
     use crate::paged::PageOptions;
     use crate::style::MatrixInjection;
     use crate::{render_html_paged, RenderOptions};
+    use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
 
     fn options() -> RenderOptions {
@@ -1222,6 +1228,71 @@ p {{ margin: 0 0 8px; text-align: justify; }}
             }
         }
         assert!(windowed > 0);
+    }
+
+    /// 渲染并取出各页与显示列表（不比对整份重排）。
+    fn paged(html: &str) -> crate::paged::PagedOutput {
+        render_html_paged(html, &corpus_dir(), &options(), &PageOptions::default())
+            .expect("分页渲染成功")
+    }
+
+    /// 约 300 页、左右页页边距不同：每张页都按自己的页面区域排版，第 256 页之后也不例外
+    /// （旧实现分段满 256 次后静默沿用末段视口，其后的页宽错）。按错误宽度排版的段落片段
+    /// 与所在页的页面区域差 36px（左右页面区域的宽度差）。
+    #[test]
+    fn every_page_of_a_long_alternating_document_uses_its_own_inline_size() {
+        // 矮页让页数多而内容少：页面区域只容约 4 行。
+        let html = doc(
+            &format!("@page {{ size: 360px 150px; }} {ALTERNATE}"),
+            &chapter(1000),
+        );
+        STATS.with(|s| s.set((0, 0, 0)));
+        let out = paged(&html);
+        let (segments, replays, _) = STATS.with(|s| s.get());
+        assert!(out.pages.len() >= 290, "页数 {}", out.pages.len());
+        // L1 里各段落的逐页片段（胶片带坐标）。
+        fn paragraphs(node: &fl_tree::BoxNode, acc: &mut Vec<fl_tree::Rect>) {
+            if node.tag == "p" {
+                acc.extend(node.fragment_rects().iter().cloned());
+            }
+            for child in &node.children {
+                paragraphs(child, acc);
+            }
+        }
+        let mut parts: Vec<fl_tree::Rect> = Vec::new();
+        paragraphs(&out.output.layout_dump.root, &mut parts);
+        let widths: BTreeSet<u64> = out
+            .pages
+            .iter()
+            .map(|p| p.page_area.width.to_bits())
+            .collect();
+        assert_eq!(widths.len(), 2, "左右页的页面区域宽度不同");
+        // 每张页上的段落片段都按本页页面区域的宽度排版，左缘对齐页面区域。
+        let mut seen = vec![false; out.pages.len()];
+        for r in &parts {
+            if r.width <= 0. {
+                continue;
+            }
+            let mid = r.x + r.width / 2.;
+            let page = out
+                .pages
+                .iter()
+                .find(|p| p.page_box.x <= mid && mid < p.page_box.x + p.page_box.width)
+                .unwrap_or_else(|| panic!("段落片段 {r:?} 不在任何页上"));
+            let area = page.page_area;
+            assert!(
+                (r.x - area.x).abs() < 0.01 && (r.width - area.width).abs() < 0.01,
+                "第 {} 页（{:?}）的段落片段 {r:?} 与页面区域 {area:?} 不符",
+                page.index,
+                page.side
+            );
+            seen[page.index] = true;
+        }
+        let checked = seen.iter().filter(|&&s| s).count();
+        assert!(checked + 1 >= out.pages.len(), "有文字的页 {checked} 张");
+        // 左右页交替：首页之后每页都开一段续排，且后续段按摘要推进。
+        assert!(segments + 1 >= out.pages.len() - 1, "续排 {segments} 段");
+        assert!(replays > 0);
     }
 
     /// 全部对照语料与回归语料按左右页宽度交替分页：续排与整份重排逐字节相同。
