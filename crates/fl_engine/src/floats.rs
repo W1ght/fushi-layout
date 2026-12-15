@@ -379,6 +379,22 @@ impl LayoutContext<'_> {
     }
 
     /// 断行读取第 `line` 行可用宽度的唯一入口：没有逐行区间时返回整个内容宽度。
+    /// 第 `line` 行因浮动让出的行起始侧偏移（Blink `LineBreaker::ComputeFloatOffset`：
+    /// LTR 为行左缘到内容区左缘的距离，RTL 为行右缘到内容区右缘的距离），制表位从内容区
+    /// 起点量起时要加上它。`width` 为不计浮动的内容区行内尺寸。
+    pub(super) fn line_float_offset(&self, line: usize, width: f64, rtl: bool) -> f64 {
+        self.line_slots
+            .as_ref()
+            .and_then(|slots| slots.get(line))
+            .map_or(0.0, |s| {
+                if rtl {
+                    (width - s.offset - s.width).max(0.0)
+                } else {
+                    s.offset.max(0.0)
+                }
+            })
+    }
+
     pub(super) fn line_width_at(&self, line: usize, width: f64) -> f64 {
         self.line_slots
             .as_ref()

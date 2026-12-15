@@ -412,3 +412,50 @@ fn variation_mark_anchor_precision_is_retained_without_changing_advance() {
         assert_eq!(glyphs[1].x_advance, 0.);
     }
 }
+
+/// 各字形的绘制横坐标（制表符不绘制字形，只剩 `X`）。
+fn glyph_xs(frame: LayoutOutput) -> Vec<f64> {
+    let mut xs = Vec::new();
+    for item in frame.display_list.items {
+        if let DisplayItem::GlyphRun { glyphs, .. } = item {
+            xs.extend(glyphs.into_iter().map(|g| g.x));
+        }
+    }
+    xs
+}
+
+#[test]
+fn many_tabs_in_a_line_advance_left_to_right_in_linear_time() {
+    // Ahem 16px：空格宽 16，`tab-size: 8` 的制表位间距 128。旧实现为每个制表符重测其前
+    // 整行（而前缀里的制表符又各自重测），40 个制表符时指数级展开、无法完成。
+    let body = format!("<pre>{}</pre>", "X\t".repeat(40));
+    let xs = glyph_xs(render("pre{margin:0; font:16px/1 test}", &body));
+    assert_eq!(xs.len(), 40);
+    for (k, x) in xs.iter().enumerate() {
+        assert_eq!(*x, 128.0 * k as f64, "第 {k} 个 X");
+    }
+}
+
+#[test]
+fn tab_stops_count_from_text_indent_and_float_offset() {
+    let css = "pre{margin:0; font:16px/1 test}";
+    // Blink `position_` 从 text-indent 起算：40 + 16 = 56，下一制表位 128。
+    let xs = glyph_xs(render(
+        &format!("{css} pre{{text-indent:40px}}"),
+        "<pre>X\tX</pre>",
+    ));
+    assert_eq!(xs, [40.0, 128.0]);
+    // 负缩进：行首位置 -20 + 16 = -4，`fmodf` 为负时加一个间距得 124，距下一制表位 4，
+    // 不足半个空格再跳一格（Blink `Font::TabWidth`）。
+    let xs = glyph_xs(render(
+        &format!("{css} pre{{text-indent:-20px}}"),
+        "<pre>X\tX</pre>",
+    ));
+    assert_eq!(xs, [-20.0, 128.0]);
+    // 浮动让出的 50px 计入制表位（`ComputeFloatOffset`）：50 + 16 = 66，下一制表位 128。
+    let xs = glyph_xs(render(
+        css,
+        "<div style=\"float:left;width:50px;height:20px\"></div><pre>X\tX</pre>",
+    ));
+    assert_eq!(xs, [50.0, 128.0]);
+}

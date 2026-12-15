@@ -68,6 +68,8 @@ impl LayoutContext<'_> {
         if base <= 0.0 {
             return root.letter_spacing.max(0.0);
         }
+        // Blink 取 `fmodf(position, base)`，为负时再加 `base`：与 `rem_euclid` 同义
+        // （负缩进使行首位置为负时，制表位仍落在 `base` 的整数倍上）。
         let mut distance = base - position.rem_euclid(base);
         if distance < space_width / 2.0 {
             distance += base;
@@ -75,18 +77,12 @@ impl LayoutContext<'_> {
         (distance * 65536.0).round() / 65536.0
     }
 
-    /// 横排行内 `line_items[k]`（制表符）的行内位置：此前各项的前进量之和（不提交其后才出现的
-    /// ruby 末端探出），再加本项起始侧的盒边。
-    pub(super) fn tab_position(&self, line_items: &[InlineItem], k: usize) -> f64 {
-        let before = &line_items[..k];
-        let prefix =
-            self.measure_line_inline_size(before, false, ParagraphContext::around(before, 0, k));
-        prefix + line_items[k].edge_width(3)
-    }
-
     /// 横排行内 `line_items[k]`（制表符）的字形前进量（未取整，见 [`Self::tab_distance`]）。
+    /// 位置由 `line_items[..=k]` 从左到右一趟累加（见 `measure_line_with_tabs`），行首为
+    /// 制表位原点；需要整行各制表符时用 `line_tab_distances` 一次求齐。
     pub(super) fn tab_distance_in_line(&self, line_items: &[InlineItem], k: usize) -> f64 {
-        self.tab_distance(&line_items[k], self.tab_position(line_items, k))
+        let upto = &line_items[..=k];
+        self.line_tab_distances(upto, ParagraphContext::around(upto, 0, upto.len()), false)[k]
     }
 
     /// 横排行内 `line_items[k]`（制表符）作为文本项的行内尺寸（`SnappedWidth()`）。

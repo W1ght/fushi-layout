@@ -6320,6 +6320,15 @@ impl<'a> LayoutContext<'a> {
                     _ => base_style,
                 };
             let indent = line_indent(container_style, max_width, line_idx == 0);
+            // 制表位原点：缩进 + 浮动让出的偏移（与断行一致，见 `tab_stops`）。
+            let tab_origin = indent
+                + slots.get(line_idx).map_or(0., |slot| {
+                    if container_style.direction == Direction::Rtl {
+                        (max_width - slot.offset - slot.width).max(0.)
+                    } else {
+                        slot.offset.max(0.)
+                    }
+                });
             // 浮动逐行排除区：本行在自己的可用区间内对齐与两端对齐。
             let (origin_x, max_width) = match slots.get(line_idx) {
                 Some(slot) => (origin_x + slot.offset, slot.width),
@@ -6358,7 +6367,8 @@ impl<'a> LayoutContext<'a> {
                 let before = self.cluster_rect_counts(line_items);
                 let edges = self.place_single_line_with_ruby(
                     line_items,
-                    ParagraphContext::around(&items, line.range.start, trim_end),
+                    ParagraphContext::around(&items, line.range.start, trim_end)
+                        .with_tab_origin(tab_origin),
                     container_style,
                     origin_x,
                     geoms[line_idx],
@@ -6370,7 +6380,8 @@ impl<'a> LayoutContext<'a> {
             } else {
                 self.place_single_line(
                     line_items,
-                    ParagraphContext::around(&items, line.range.start, trim_end),
+                    ParagraphContext::around(&items, line.range.start, trim_end)
+                        .with_tab_origin(tab_origin),
                     items.get(line.range.end),
                     container_id,
                     container_style,
@@ -7636,13 +7647,14 @@ impl<'a> LayoutContext<'a> {
             let mut w: f64 = 0.0;
             for line in &lines {
                 let end = trim_trailing_spaces(&items, line.range.start, line.range.end);
+                let indent = line_indent(&container_style, limit, line.range.start == 0);
                 let mut lw = ctx.measure_line_inline_size_at(
                     &items[line.range.start..end],
                     false,
-                    ParagraphContext::around(&items, line.range.start, end),
+                    ParagraphContext::around(&items, line.range.start, end).with_tab_origin(indent),
                     line.trim_start,
                 );
-                lw += line_indent(&container_style, limit, line.range.start == 0);
+                lw += indent;
                 if let Some(o) = line.hyphen_owner {
                     lw += ctx.hyphen_advance(o);
                 }
@@ -8438,14 +8450,26 @@ impl<'a> LayoutContext<'a> {
                 // 竖排同样经由逐行区间读取本列的可用高度（vertical_floats.rs）。
                 self.line_width_at(lines.len(), max_inline_size)
             };
+            // 制表位原点：缩进 + 浮动让出的偏移（Blink `position_` 从缩进起算，见 `tab_stops`）。
+            let float_offset = if for_min_content || vertical {
+                0.
+            } else {
+                self.line_float_offset(
+                    lines.len(),
+                    max_inline_size,
+                    container_style.direction == Direction::Rtl,
+                )
+            };
             let max_inline_size = (line_size - indent).max(0.);
             // `box-decoration-break: clone`：续行开头先放下仍开着的行内盒的起始边
             // （Blink `RecalcClonedBoxDecorations` 把它计入 position_）。
-            let max_inline_size = if vertical || lines.is_empty() {
-                max_inline_size
+            let cloned_start = if vertical || lines.is_empty() {
+                0.
             } else {
-                (max_inline_size - self.cloned_start_size(container_id, items, line_start)).max(0.)
+                self.cloned_start_size(container_id, items, line_start)
             };
+            let max_inline_size = (max_inline_size - cloned_start).max(0.);
+            let tab_origin = indent + float_offset + cloned_start;
             let fits = |w: f64| w <= max_inline_size + (1.0 / 64.0);
             // 行首开标点挤压会改变整行宽度，候选测量与最终排布使用同一判定。
             let trim_start = self.line_start_trim(items, line_start);
@@ -8512,7 +8536,8 @@ impl<'a> LayoutContext<'a> {
                     let mut w = self.measure_line_inline_size_at(
                         &items[line_start..fit_end],
                         vertical,
-                        ParagraphContext::around(items, line_start, fit_end),
+                        ParagraphContext::around(items, line_start, fit_end)
+                            .with_tab_origin(tab_origin),
                         trim_start,
                     );
                     if let Some(owner) = hyphen {
@@ -8597,7 +8622,8 @@ impl<'a> LayoutContext<'a> {
                             let w = self.measure_line_inline_size_at(
                                 &items[line_start..=fit_end],
                                 vertical,
-                                ParagraphContext::around(items, line_start, fit_end + 1),
+                                ParagraphContext::around(items, line_start, fit_end + 1)
+                                    .with_tab_origin(tab_origin),
                                 trim_start,
                             );
                             if fits(w) {
@@ -9626,10 +9652,9 @@ impl<'a> LayoutContext<'a> {
         while i < lines.len() {
             let line = lines[i].range.clone();
             // Blink `AvailableWidthToFit()`：可用宽度另加 1 个 LayoutUnit 的容差。
-            let available = (self.line_width_at(i, width)
-                - line_indent(style, indent_base, line.start == 0))
-            .max(0.0)
-                + 1.0 / 64.0;
+            let indent = line_indent(style, indent_base, line.start == 0);
+            let tab_origin = if vertical { 0.0 } else { indent };
+            let available = (self.line_width_at(i, width) - indent).max(0.0) + 1.0 / 64.0;
             let mut split: Option<(usize, InlineItem, InlineItem)> = None;
             // 行首 ruby 柱：自身比整行宽，或其后不可断开的内容使本行溢出。
             if is_ruby(&items[line.start]) {
@@ -9637,7 +9662,7 @@ impl<'a> LayoutContext<'a> {
                 let used = self.measure_line_inline_size(
                     &items[line.start..end],
                     vertical,
-                    ParagraphContext::around(items, line.start, end),
+                    ParagraphContext::around(items, line.start, end).with_tab_origin(tab_origin),
                 );
                 split = self
                     .split_ruby_column(
@@ -9664,7 +9689,8 @@ impl<'a> LayoutContext<'a> {
                     - self.measure_line_inline_size_at(
                         &items[line.clone()],
                         vertical,
-                        ParagraphContext::around(items, line.start, line.end),
+                        ParagraphContext::around(items, line.start, line.end)
+                            .with_tab_origin(tab_origin),
                         lines[i].trim_start,
                     );
                 if remaining > 0.0 {
@@ -10381,18 +10407,57 @@ impl<'a> LayoutContext<'a> {
         para: ParagraphContext<'_>,
         trim_start: bool,
     ) -> f64 {
+        self.measure_line_with_tabs(line_items, vertical, para, trim_start, None)
+    }
+
+    /// 横排一行内各制表符的字形前进量（未取整，见 [`Self::tab_distance`]），按 `line_items`
+    /// 下标对齐，非制表符为 0。与 [`Self::measure_line_inline_size_at`] 同一趟从左到右累加。
+    fn line_tab_distances(
+        &self,
+        line_items: &[InlineItem],
+        para: ParagraphContext<'_>,
+        trim_start: bool,
+    ) -> Vec<f64> {
+        let mut tabs = vec![0.0; line_items.len()];
+        if !line_items.iter().any(tab_stops::is_preserved_tab) {
+            return tabs;
+        }
+        self.measure_line_with_tabs(line_items, false, para, trim_start, Some(&mut tabs));
+        tabs
+    }
+
+    /// 测量的实现。制表符的位置对齐 Blink 断行器的 `position_`：从左到右累加此前各项的
+    /// 行内尺寸（含盒边），起点为 `para.tab_origin`；每个制表符只求一次，整行线性。
+    /// `tabs` 给出时记下各制表符未取整的前进量。
+    fn measure_line_with_tabs(
+        &self,
+        line_items: &[InlineItem],
+        vertical: bool,
+        para: ParagraphContext<'_>,
+        trim_start: bool,
+        mut tabs: Option<&mut [f64]>,
+    ) -> f64 {
         if line_items.is_empty() {
             return 0.0;
         }
-        let mut total: f64 = line_items
-            .iter()
-            .flat_map(|item| &item.edges)
-            .map(|edge| edge.advance)
-            .sum();
+        let edges_of = |item: &InlineItem| -> f64 { item.edges.iter().map(|e| e.advance).sum() };
+        let edge_total: f64 = line_items.iter().map(edges_of).sum();
+        // `total` 只累加内容尺寸；`edge_prefix` 为 `line_items[..edge_upto]` 的盒边之和。
+        let mut total = 0.0;
+        let (mut edge_prefix, mut edge_upto) = (0.0, 0_usize);
         let mut i: usize = 0;
         while i < line_items.len() {
             if !vertical && tab_stops::is_preserved_tab(&line_items[i]) {
-                total += self.tab_advance_in_line(line_items, i);
+                while edge_upto < i {
+                    edge_prefix += edges_of(&line_items[edge_upto]);
+                    edge_upto += 1;
+                }
+                let position = para.tab_origin + edge_prefix + total + line_items[i].edge_width(3);
+                let distance = self.tab_distance(&line_items[i], position);
+                if let Some(tabs) = tabs.as_deref_mut() {
+                    tabs[i] = distance;
+                }
+                total += ceil_layout_unit(distance);
                 i += 1;
                 continue;
             }
@@ -10491,7 +10556,7 @@ impl<'a> LayoutContext<'a> {
                 }
             }
         }
-        total
+        edge_total + total
     }
 
     /// 切分双向段后从原始文本节点回溯首个有明确 Script 的字符，跨越软换行。
@@ -11252,6 +11317,8 @@ impl<'a> LayoutContext<'a> {
             max_width,
             false,
         );
+        // 制表符前进量随行内位置变化，整行一趟求齐。
+        let tab_distances = self.line_tab_distances(line_items, para, trim_start);
         let mut pieces: Vec<(bool, bool, PlacedVisualPiece)> = Vec::new();
         let mut line_width: f64 = 0.0;
 
@@ -11459,7 +11526,7 @@ impl<'a> LayoutContext<'a> {
                             .unwrap_or_default();
                         let (font_size, font_weight, color) =
                             (style.font_size, style.font_weight, style.glyph_color());
-                        let w = self.tab_advance_in_line(line_items, li);
+                        let w = ceil_layout_unit(tab_distances[li]);
                         run_pieces.push(PlacedVisualPiece {
                             edges: [line_items[li].edge_width(3), line_items[li].edge_width(1)],
                             kind: PieceKind::Text {
@@ -11603,6 +11670,12 @@ impl<'a> LayoutContext<'a> {
                 paint_pen = None;
             }
             let piece_start_x = cursor_x + piece.edges[0];
+            // 制表符是独立的控制项（Blink `kControl`），不绘制字形；其后的文字另起片段原点，
+            // 不能沿用制表符之前的笔尖（笔尖只随字形前进，跨过制表符会丢掉它的宽度）。
+            let is_tab_piece = piece
+                .cluster_advances
+                .first()
+                .is_some_and(|&(li, _)| tab_stops::is_preserved_tab(&line_items[li]));
             match piece.kind {
                 PieceKind::Atomic(elem_id, li) => {
                     let a = self.atomic_boxes.get(&elem_id).copied();
@@ -11870,7 +11943,12 @@ impl<'a> LayoutContext<'a> {
                 piece_start_x + piece.total_advance + piece.edges[1]
             };
             previous_face = face;
-            paint_pen = (piece.edges[1] == 0.0).then_some((owner, paint_owner, piece_origin, gx));
+            paint_pen = (piece.edges[1] == 0.0 && !is_tab_piece).then_some((
+                owner,
+                paint_owner,
+                piece_origin,
+                gx,
+            ));
 
             let mut decorations = decoration_paint::Lines::default();
             // 装饰由发起元素决定，后代声明 none 不会取消祖先的线；传播规则见 decoration_scope。
@@ -12187,6 +12265,7 @@ impl<'a> LayoutContext<'a> {
         inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
     ) -> (f64, f64) {
         let line_width = self.measure_line_inline_size(line_items, false, para);
+        let tab_distances = self.line_tab_distances(line_items, para, false);
         let start_x = compute_horizontal_start_x(
             origin_x,
             max_width,
@@ -12201,7 +12280,7 @@ impl<'a> LayoutContext<'a> {
             if tab_stops::is_preserved_tab(&line_items[i]) {
                 // 制表符独立成项，按制表位前进，不绘制字形。
                 let run = RubyRun {
-                    advances: vec![self.tab_advance_in_line(line_items, i)],
+                    advances: vec![ceil_layout_unit(tab_distances[i])],
                     ..Default::default()
                 };
                 let end = self.place_ruby_run(
@@ -14262,6 +14341,10 @@ struct ParagraphContext<'a> {
     before: &'a [InlineItem],
     /// 行尾之后的整段项（含行尾被裁掉的空格）。
     after: &'a [InlineItem],
+    /// 行内起点在制表位坐标系里的位置：Blink 断行器的 `position_` 从 `text-indent` 起算
+    /// （`LineBreaker::PrepareNextLine`），制表位再加上浮动让出的偏移
+    /// （`ComputeFloatOffset`，`TabAlignmentWithFloats` 已稳定）。只影响制表符前进量。
+    tab_origin: f64,
 }
 
 impl<'a> ParagraphContext<'a> {
@@ -14271,6 +14354,15 @@ impl<'a> ParagraphContext<'a> {
         Self {
             before: &items[..start],
             after: items.get(end.max(start)..).unwrap_or(&[]),
+            tab_origin: 0.0,
+        }
+    }
+
+    /// 同一上下文，制表位起点改为 `origin`（缩进 + 浮动偏移）。
+    fn with_tab_origin(self, origin: f64) -> Self {
+        Self {
+            tab_origin: origin,
+            ..self
         }
     }
 }

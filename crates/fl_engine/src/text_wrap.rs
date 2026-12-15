@@ -298,11 +298,13 @@ impl LayoutContext<'_> {
         vertical: bool,
     ) -> i64 {
         let end = trim_trailing_spaces(items, line.range.start, line.range.end);
-        let mut used = line_indent(style, width, first)
+        let indent = line_indent(style, width, first);
+        let tab_origin = if vertical { 0.0 } else { indent };
+        let mut used = indent
             + self.measure_line_inline_size_at(
                 &items[line.range.start..end],
                 vertical,
-                ParagraphContext::around(items, line.range.start, end),
+                ParagraphContext::around(items, line.range.start, end).with_tab_origin(tab_origin),
                 line.trim_start,
             );
         if let Some(owner) = line.hyphen_owner {
