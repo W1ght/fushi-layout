@@ -18,6 +18,7 @@ mod webp;
 use crate::data_url::{parse_data_url, DataUrl};
 use crate::dom::{DomTree, NodeId};
 use crate::style::LengthOrAuto;
+pub use decode::{png_ihdr, PngIhdr};
 use resvg::usvg::{self, roxmltree};
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
@@ -42,26 +43,12 @@ fn data(src: &str) -> Result<DataUrl, String> {
     Ok(url)
 }
 
-fn png_size(bytes: &[u8]) -> Result<(u32, u32), String> {
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") || bytes.len() < 24 {
-        return Err("PNG 缺少合法 IHDR".into());
-    }
-    let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-    let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
-    check_size(w, h)?;
-    Ok((w, h))
-}
-
 /// 位图像素尺寸。按签名识别格式，与 MIME 无关（Chromium 同样嗅探内容）。
 fn bitmap_size(bytes: &[u8]) -> Result<Option<(u32, u32)>, String> {
     let Some(kind) = decode::sniff(bytes) else {
         return Ok(None);
     };
-    let (w, h) = if kind == decode::Kind::Png {
-        png_size(bytes)?
-    } else {
-        decode::size(kind, bytes)?
-    };
+    let (w, h) = decode::size(kind, bytes)?;
     check_size(w, h)?;
     Ok(Some((w, h)))
 }
@@ -324,14 +311,6 @@ impl Image {
             return Err("仅支持内嵌 PNG、GIF、JPEG 与 SVG 图片".into());
         };
         Ok(Self(source))
-    }
-
-    /// 已解码的位图；SVG 返回 None。
-    pub fn bitmap(&self) -> Option<&Pixmap> {
-        match &self.0 {
-            Source::Png(bitmap) => Some(bitmap),
-            Source::Svg(_) => None,
-        }
     }
 
     /// 自然尺寸：位图为像素数；SVG 取根元素的 width / height，缺失时依次用 viewBox

@@ -129,14 +129,10 @@ fn decode(pixels: &Pixels<'_>) -> Option<Raster> {
 }
 
 /// `SkImages::DeferredFromEncodedData` 只读 PNG 头就得到尺寸（IHDR 的宽高）。
+/// 不要求 IHDR 声明长度为 13：Chrome 的 Rust PNG 解码器（png crate `parse_ihdr`）只按需读 13 字节。
 fn png_size(data: &[u8]) -> Option<(usize, usize)> {
-    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-    if data.len() < 24 || data[..8] != SIGNATURE || &data[12..16] != b"IHDR" {
-        return None;
-    }
-    let width = u32::from_be_bytes(data[16..20].try_into().ok()?) as usize;
-    let height = u32::from_be_bytes(data[20..24].try_into().ok()?) as usize;
-    (width > 0 && height > 0).then_some((width, height))
+    let h = fl_engine::images::png_ihdr(data)?;
+    (h.width > 0 && h.height > 0).then_some((h.width as usize, h.height as usize))
 }
 
 /// `SkCanvas` 的当前矩阵（`SkM44`）。只保留 2D 仿射分量，运算顺序照 `SkM44` 的列向量求值：

@@ -36,17 +36,39 @@ pub(crate) fn sniff(bytes: &[u8]) -> Option<Kind> {
     }
 }
 
+/// PNG 首块：签名之后紧跟的 IHDR 的声明长度与宽高（不校验宽高取值）。
+#[derive(Clone, Copy)]
+pub struct PngIhdr {
+    /// 块头里声明的数据长度（合法 IHDR 为 13）。
+    pub chunk_len: u32,
+    /// IHDR 宽。
+    pub width: u32,
+    /// IHDR 高。
+    pub height: u32,
+}
+
+/// 读 PNG 签名与首块 IHDR 的头部；签名不符、首块不是 IHDR 或不足 24 字节时为 None。
+/// 是否要求声明长度为 13、宽高是否须非零由调用方按各自对照的解码器决定。
+pub fn png_ihdr(bytes: &[u8]) -> Option<PngIhdr> {
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let be =
+        |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    Some(PngIhdr {
+        chunk_len: be(8),
+        width: be(16),
+        height: be(20),
+    })
+}
+
 /// 只读头部得到的像素尺寸，排版阶段不解码整幅图。
 pub(crate) fn size(kind: Kind, bytes: &[u8]) -> Result<(u32, u32), String> {
     match kind {
-        Kind::Png => {
-            if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
-                return Err("PNG 缺少合法 IHDR".into());
-            }
-            let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-            let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-            Ok((w, h))
-        }
+        Kind::Png => png_ihdr(bytes)
+            .filter(|h| h.chunk_len == 13)
+            .map(|h| (h.width, h.height))
+            .ok_or_else(|| "PNG 缺少合法 IHDR".into()),
         Kind::Gif => {
             if bytes.len() < 10 {
                 return Err("GIF 头部不完整".into());
@@ -994,6 +1016,26 @@ mod tests {
         assert_eq!(sniff(b"GIF89a...."), Some(Kind::Gif));
         assert_eq!(sniff(&[0xFF, 0xD8, 0xFF, 0xE0]), Some(Kind::Jpeg));
         assert_eq!(sniff(b"<svg"), None);
+    }
+
+    #[test]
+    fn png_ihdr_header_is_shared_by_all_size_readers() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(13u32.to_be_bytes());
+        png.extend(b"IHDR");
+        png.extend(3u32.to_be_bytes());
+        png.extend(5u32.to_be_bytes());
+        assert_eq!(size(Kind::Png, &png), Ok((3, 5)));
+        let h = png_ihdr(&png).unwrap();
+        assert_eq!((h.chunk_len, h.width, h.height), (13, 3, 5));
+        // 声明长度不是 13：排版尺寸按 IHDR 非法拒绝，位图字形（png crate 语义）照常取宽高。
+        png[11] = 14;
+        assert_eq!(size(Kind::Png, &png), Err("PNG 缺少合法 IHDR".into()));
+        assert_eq!(png_ihdr(&png).map(|h| h.width), Some(3));
+        // 首块不是 IHDR、或不足 24 字节。
+        png[12] = b'X';
+        assert!(png_ihdr(&png).is_none());
+        assert!(png_ihdr(&png[..23]).is_none());
     }
 
     #[test]
