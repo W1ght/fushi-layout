@@ -10,7 +10,7 @@ pub enum Role {
     Image,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Entry {
     pub role: Role,
     pub path: String,

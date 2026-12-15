@@ -14,7 +14,7 @@ pub struct Position {
     pub offset: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Span {
     pub range: Range<usize>,
     pub source: Position,
@@ -28,7 +28,7 @@ struct Axis {
     reversed: bool,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Text {
     pub value: String,
     pub spans: Vec<Span>,
@@ -141,7 +141,7 @@ impl Text {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Model {
     pub body: Text,
     pub ruby: Text,
@@ -150,6 +150,23 @@ pub struct Model {
 }
 
 impl Model {
+    pub(crate) fn translated(&self, dx: f64, dy: f64) -> Self {
+        let mut model = self.clone();
+        let shift = |r: &mut Rect| {
+            r.x += dx;
+            r.y += dy;
+        };
+        for text in [&mut model.body, &mut model.ruby] {
+            for span in &mut text.spans {
+                span.rects.iter_mut().for_each(shift);
+            }
+        }
+        for entry in &mut model.semantics {
+            shift(&mut entry.bounds);
+        }
+        model
+    }
+
     pub(crate) fn build(
         dom: &DomTree,
         root: &BoxNode,

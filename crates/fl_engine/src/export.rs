@@ -149,6 +149,197 @@ fn build_box_node(tree: &mut FragmentTree<'_>, id: NodeId, path: String) -> BoxN
     }
 }
 
+/// 静态页的视口平移方案。仅保留可整体移动的图元，其他页面继续走完整排版。
+#[derive(Debug, Clone)]
+pub struct ScrollPlan {
+    canvas: usize,
+    // 未生成盒的节点（例如 head）必须保留原来的零矩形。
+    stationary: std::collections::HashSet<String>,
+    fixed_ids: std::collections::HashSet<NodeId>,
+}
+
+impl ScrollPlan {
+    pub(crate) fn build(
+        dom: &crate::dom::DomTree,
+        styles: &std::collections::BTreeMap<NodeId, crate::style::ComputedStyle>,
+        layout: &LayoutOutput,
+        frame: &crate::frame::Frame,
+        canvas: usize,
+    ) -> Option<Self> {
+        use crate::frame::Command;
+        if layout.script_geometry.viewport_scroll_range == [[0.; 2]; 2]
+            || !frame.images.is_empty()
+            || !styles.values().all(|s| s.follows_viewport_scroll())
+            || !frame.commands.iter().all(|c| {
+                matches!(
+                    c,
+                    Command::GlyphRun { .. }
+                        | Command::GlyphStroke { .. }
+                        | Command::Box {
+                            transformed: false,
+                            bleed: None,
+                            ..
+                        }
+                )
+            })
+        {
+            return None;
+        }
+        let mut fixed_ids = std::collections::HashSet::new();
+        let stationary = crate::script_layout::element_paths(dom)
+            .into_iter()
+            .filter_map(|(path, id)| {
+                let present = layout.script_geometry.layout_rects.contains_key(&id)
+                    && styles.get(&id).is_some_and(|s| {
+                        !matches!(
+                            s.display,
+                            crate::style::Display::Contents | crate::style::Display::None
+                        )
+                    });
+                if !present {
+                    fixed_ids.insert(id);
+                }
+                (!present).then_some(path)
+            })
+            .collect();
+        Some(Self {
+            canvas,
+            stationary,
+            fixed_ids,
+        })
+    }
+
+    fn translate_frame(&self, frame: &mut crate::frame::Frame, dx: f64, dy: f64) -> Option<()> {
+        use crate::frame::Command;
+        for command in frame.commands.iter_mut().skip(self.canvas) {
+            match command {
+                Command::Box { rect, .. } => {
+                    rect.x += dx;
+                    rect.y += dy;
+                }
+                Command::GlyphRun { glyphs, .. } | Command::GlyphStroke { glyphs, .. } => {
+                    for g in glyphs {
+                        g.x += dx;
+                        g.y += dy;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    /// 生成与原画布同像素相位的可见矩形。仅裁切可整体平移的静态帧。
+    pub fn strip(
+        &self,
+        frame: &crate::frame::Frame,
+        [x, y, w, h]: [f64; 4],
+    ) -> Option<crate::frame::Frame> {
+        if x < 0.
+            || y < 0.
+            || w <= 0.
+            || h <= 0.
+            || x + w > frame.viewport[0]
+            || y + h > frame.viewport[1]
+            || [x, y, w, h]
+                .iter()
+                .any(|v| !v.is_finite() || v.fract() != 0. || (*v * frame.dpr).fract() != 0.)
+        {
+            return None;
+        }
+        let mut clipped = frame.clone();
+        self.translate_frame(&mut clipped, -x, -y)?;
+        clipped.viewport = [w, h];
+        Some(clipped)
+    }
+
+    /// 只在像素相位不变时复用。调用方传入同一快照的几何与帧，不修改原有快照。
+    pub fn project(
+        &self,
+        source: &LayoutOutput,
+        frame: &crate::frame::Frame,
+        to: [f64; 2],
+    ) -> Option<(LayoutOutput, crate::frame::Frame)> {
+        use crate::display_list::DisplayItem;
+        let geometry = &source.script_geometry;
+        let [x, y] = geometry.viewport_scroll;
+        let (dx, dy) = (x - to[0], y - to[1]);
+        if [dx, dy]
+            .iter()
+            .any(|v| !v.is_finite() || v.fract() != 0. || (*v * frame.dpr).fract() != 0.)
+            || to
+                .iter()
+                .zip(geometry.viewport_scroll_range)
+                .any(|(&v, [lo, hi])| v < lo || v > hi)
+        {
+            return None;
+        }
+        let mut out = source.clone();
+        let mut moved = frame.clone();
+        let shift = |r: &mut Rect| {
+            r.x += dx;
+            r.y += dy;
+        };
+        let glyphs = |items: &mut Vec<crate::display_list::PositionedGlyph>| {
+            for g in items {
+                g.x += dx;
+                g.y += dy;
+            }
+        };
+        self.translate_frame(&mut moved, dx, dy)?;
+        for item in out.display_list.items.iter_mut().skip(self.canvas) {
+            match item {
+                DisplayItem::FillRect { rect, .. } | DisplayItem::BorderRect { rect, .. } => {
+                    shift(rect)
+                }
+                DisplayItem::GlyphRun {
+                    baseline_y,
+                    glyphs: g,
+                    ..
+                } => {
+                    *baseline_y += dy;
+                    glyphs(g);
+                }
+                DisplayItem::TextDecoration { x, y, .. } => {
+                    *x += dx;
+                    *y += dy;
+                }
+            }
+        }
+        let move_rect = |r: &mut fl_tree::Rect| {
+            r.x += dx;
+            r.y += dy;
+        };
+        let mut stack = vec![&mut out.layout_dump.root];
+        while let Some(node) = stack.pop() {
+            if !self.stationary.contains(&node.path) {
+                move_rect(&mut node.rect);
+                node.fragments.iter_mut().for_each(move_rect);
+            }
+            for run in &mut node.texts {
+                for c in &mut run.clusters {
+                    c.rects.iter_mut().for_each(move_rect);
+                }
+            }
+            stack.extend(&mut node.children);
+        }
+        out.hit_map.translate_viewport(dx, dy);
+        let g = &mut out.script_geometry;
+        g.viewport_scroll = to;
+        for (id, r) in &mut g.layout_rects {
+            if !self.fixed_ids.contains(id) {
+                shift(r);
+            }
+        }
+        for (id, rects) in &mut g.fragments {
+            if !self.fixed_ids.contains(id) {
+                rects.iter_mut().for_each(shift);
+            }
+        }
+        Some((out, moved))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

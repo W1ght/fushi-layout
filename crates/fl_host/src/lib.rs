@@ -92,6 +92,28 @@ pub struct Snapshot {
     pub fonts: FontRegistry,
     pub frame: Frame,
     pub text: text::Model,
+    scroll_plan: Option<fl_engine::ScrollPlan>,
+    layout_revision: u64,
+}
+
+impl Snapshot {
+    fn project(&self, version: Version, scroll: [f64; 2]) -> Option<Self> {
+        let (layout, frame) =
+            self.scroll_plan
+                .as_ref()?
+                .project(&self.layout, &self.frame, scroll)?;
+        let [x, y] = self.layout.script_geometry.viewport_scroll;
+        Some(Self {
+            layout,
+            frame,
+            version,
+            text: self.text.translated(x - scroll[0], y - scroll[1]),
+            view: self.view.clone(),
+            fonts: self.fonts.clone(),
+            scroll_plan: self.scroll_plan.clone(),
+            layout_revision: self.layout_revision,
+        })
+    }
 }
 
 struct Document {
@@ -130,12 +152,15 @@ fn render(
             .map_err(Error::Render)?;
     }
     let HostFrame {
+        scroll_plan,
         layout,
         fonts,
         frame,
         styles,
     } = render_host_frame(document, root, &opts, &axes).map_err(Error::Render)?;
     Ok(Snapshot {
+        layout_revision: version.revision,
+        scroll_plan,
         text: text::Model::build(&parsed.dom, &layout.layout_dump.root, &styles),
         version,
         view,
@@ -271,7 +296,15 @@ impl Session {
             revision: version.revision.checked_add(1).ok_or(Error::Exhausted)?,
             ..version
         };
-        let snapshot = render(&doc.parsed, &doc.root, view, next, scroll)?;
+        let projected = if doc.snapshot.view == view {
+            doc.snapshot.project(next, scroll)
+        } else {
+            None
+        };
+        let snapshot = match projected {
+            Some(snapshot) => snapshot,
+            None => render(&doc.parsed, &doc.root, view, next, scroll)?,
+        };
         let reply = prepare(&snapshot)?;
         self.document.as_mut().ok_or(Error::Empty)?.snapshot = snapshot;
         self.inputs.clear();
@@ -436,5 +469,92 @@ mod tests {
             Err(Error::Closed)
         );
         assert_eq!(b.enqueue(other, TAP), Ok(()));
+    }
+    fn assert_projected_matches_layout(html: &str, mode: &str, delta: [f64; 2]) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+        let mut s = Session::default();
+        let view = View {
+            width: 240.,
+            height: 220.,
+            dpr: 2.,
+            font_size: 18.,
+            writing_mode: mode.into(),
+            ..View::default()
+        };
+        let mut v = s.load(html, &root, view.clone()).unwrap();
+        assert!(
+            s.snapshot(v).unwrap().scroll_plan.is_some(),
+            "该用例应复用已有排版"
+        );
+        for offset in [delta, [delta[0] * 2., delta[1] * 2.], [0., 0.]] {
+            let previous = v;
+            v = s.scroll_to(v, offset).unwrap();
+            assert_ne!(v, previous);
+            let doc = s.current(v).unwrap();
+            let full = render(&doc.parsed, &doc.root, view.clone(), v, offset).unwrap();
+            let fast = s.snapshot(v).unwrap();
+            assert_eq!(fast.layout.script_geometry.viewport_scroll, offset);
+            assert_eq!(fast.layout.layout_dump, full.layout.layout_dump);
+            assert_eq!(
+                fast.layout.script_geometry.layout_rects,
+                full.layout.script_geometry.layout_rects
+            );
+            assert_eq!(
+                fast.layout.script_geometry.fragments,
+                full.layout.script_geometry.fragments
+            );
+            assert_eq!(fast.frame, full.frame);
+            assert_eq!(fast.layout.display_list, full.layout.display_list);
+            assert_eq!(fast.text.body.value, full.text.body.value);
+            for (a, b) in fast.text.body.spans.iter().zip(&full.text.body.spans) {
+                assert_eq!(a.rects, b.rects);
+            }
+            assert_eq!(fast.text.semantics.len(), full.text.semantics.len());
+            for (a, b) in fast.text.semantics.iter().zip(&full.text.semantics) {
+                assert_eq!(a.bounds, b.bounds);
+            }
+            for x in (0..240).step_by(11) {
+                for y in (0..220).step_by(13) {
+                    assert_eq!(
+                        fast.layout.hit_map.hit_test(x as f64, y as f64),
+                        full.layout.hit_map.hit_test(x as f64, y as f64)
+                    );
+                }
+            }
+            assert_eq!(fast.png().unwrap(), full.png().unwrap());
+        }
+    }
+
+    #[test]
+    fn scroll_reuses_layout_across_axes_and_preserves_frame() {
+        let html=format!(r#"<!doctype html><html lang="ja" data-fl-flow="neutral"><link rel="stylesheet" href="fonts.css"><style>body{{font-family:var(--fl-font-japanese);margin:20px;line-height:1.85}}p{{background:#eef}}rt{{font-size:0.55em}}</style><body>{}"#,
+        "<p>朝の<ruby>東京<rt>とうきょう</rt></ruby>は、<a href='entry://word'>静か</a>だった。</p>".repeat(12));
+        assert_projected_matches_layout(&html, "horizontal-tb", [0., 113.]);
+        assert_projected_matches_layout(&html, "vertical-rl", [-103., 0.]);
+        assert_projected_matches_layout(&html, "vertical-lr", [103., 0.]);
+    }
+
+    #[test]
+    fn viewport_dependent_styles_use_full_layout() {
+        for css in [
+            "position:fixed;top:0",
+            "position:sticky;top:0",
+            "content-visibility:auto",
+            "transform:translateX(12px)",
+        ] {
+            let html=format!("<!doctype html><div style='{css};height:24px;background:red'></div><div style='height:1800px'></div>");
+            let mut s = Session::default();
+            let v = s.load(&html, Path::new("."), View::default()).unwrap();
+            assert!(s.snapshot(v).unwrap().scroll_plan.is_none(), "{css}");
+            let next = s.scroll_to(v, [0., 80.]).unwrap();
+            assert_eq!(
+                s.snapshot(next)
+                    .unwrap()
+                    .layout
+                    .script_geometry
+                    .viewport_scroll,
+                [0., 80.]
+            );
+        }
     }
 }

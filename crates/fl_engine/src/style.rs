@@ -933,6 +933,18 @@ impl ComputedStyle {
         }
     }
 
+    /// 视口移动时，固定定位、粘性定位和交叉观察结果需要重新求值。
+    pub(crate) fn follows_viewport_scroll(&self) -> bool {
+        !matches!(self.position, Position::Fixed | Position::Sticky)
+            && self.overflow_ext.content_visibility != overflow_style::ContentVisibility::Auto
+            && self.transforms.is_empty()
+            && self.transform3d.is_none()
+            && self
+                .generated
+                .iter()
+                .all(|(_, _, s)| s.follows_viewport_scroll())
+    }
+
     /// 伪元素（::before / ::after / ::marker 等）各自的计算样式，供字体匹配逐个改写族栈。
     pub(crate) fn pseudo_styles_mut(&mut self) -> impl Iterator<Item = &mut ComputedStyle> {
         self.generated.iter_mut().map(|(_, _, style)| style)

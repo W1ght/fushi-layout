@@ -24,6 +24,7 @@ pub mod display_list;
 pub mod document_mode;
 pub mod dom;
 mod export;
+pub use export::ScrollPlan;
 pub mod font_features;
 pub mod fonts;
 pub mod fragments;

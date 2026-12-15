@@ -78,6 +78,7 @@ impl<'a> LayoutContext<'a> {
                 color,
             );
         }
+        scene.canvas_prefix = scene.command_count();
         // 画布背景的图片层铺满整个画布，按根元素的盒定位（各层的 background-clip 不起作用）。
         let root_box = self
             .paint_boxes

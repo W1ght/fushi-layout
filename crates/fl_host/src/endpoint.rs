@@ -49,6 +49,14 @@ impl Settings {
     }
 }
 
+/// 客户端仍持有的解码位图，按最近使用顺序排列。只能在同一个排版版本内拼接。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retained {
+    generation: u64,
+    offsets: Vec<[f64; 2]>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
 enum Request {
@@ -62,6 +70,7 @@ enum Request {
     },
     Scroll {
         version: Version,
+        retained: Option<Retained>,
         x: f64,
         y: f64,
     },
@@ -107,10 +116,14 @@ impl Snapshot {
                 json!({"role":role,"level":level,"label":e.label,"path":e.path,"rect":e.bounds})
             })
             .collect();
-        json!({"scroll":self.layout.script_geometry.viewport_scroll,
+        let mut result = json!({"scroll":self.layout.script_geometry.viewport_scroll,
             "limits":self.layout.script_geometry.viewport_scroll_range,
             "semantics":entries,"document":self.version.document,"revision":self.version.revision,
-            "schema":self.frame.schema,"viewport":self.frame.viewport,"dpr":self.frame.dpr})
+            "schema":self.frame.schema,"viewport":self.frame.viewport,"dpr":self.frame.dpr});
+        if self.scroll_plan.is_some() {
+            result["generation"] = json!(self.layout_revision);
+        }
+        result
     }
 
     pub fn png(&self) -> Result<Vec<u8>, Error> {
@@ -156,9 +169,14 @@ impl Endpoint {
                 self.session
                     .reflow_with(version, view.checked()?, Self::frame)
             }
-            Request::Scroll { version, x, y } => {
-                self.session.scroll_with(version, [x, y], Self::frame)
-            }
+            Request::Scroll {
+                version,
+                x,
+                y,
+                retained,
+            } => self.session.scroll_with(version, [x, y], |snapshot| {
+                Self::scrolled(snapshot, retained.as_ref())
+            }),
             Request::Frame { version } => Self::frame(self.session.snapshot(version)?),
             Request::Hit { version, x, y } => {
                 let hit = self.session.hit(version, x, y)?;
@@ -215,6 +233,55 @@ impl Endpoint {
                 })
             }
         }
+    }
+
+    fn scrolled(s: &Snapshot, retained: Option<&Retained>) -> Result<Reply, Error> {
+        let (Some(plan), Some(cache)) = (&s.scroll_plan, retained) else {
+            return Self::frame(s);
+        };
+        if cache.generation != s.layout_revision || cache.offsets.len() > 8 {
+            return Self::frame(s);
+        }
+        let [x, y] = s.layout.script_geometry.viewport_scroll;
+        let [w, h] = s.frame.viewport;
+        // 在可复用图像里选择覆盖面积最大的一个。斜向滚动需要两条补片，先走完整帧。
+        let mut best = None;
+        let mut min_area = w * h;
+        for (index, [cx, cy]) in cache.offsets.iter().copied().enumerate() {
+            let (dx, dy) = (cx - x, cy - y);
+            if !dx.is_finite() || !dy.is_finite() || (dx != 0. && dy != 0.) {
+                continue;
+            }
+            let strip = if dy == 0. {
+                [if dx < 0. { w + dx } else { 0. }, 0., dx.abs(), h]
+            } else {
+                [0., if dy < 0. { h + dy } else { 0. }, w, dy.abs()]
+            };
+            let area = strip[2] * strip[3];
+            if area < min_area {
+                min_area = area;
+                best = Some((index, dx, dy, strip));
+            }
+        }
+        let Some((index, dx, dy, strip)) = best else {
+            return Self::frame(s);
+        };
+        let png = if dx == 0. && dy == 0. {
+            Vec::new()
+        } else {
+            let Some(part) = plan.strip(&s.frame, strip) else {
+                return Self::frame(s);
+            };
+            fl_engine::rasterize(&part, &s.fonts)
+                .map_err(Error::Render)?
+                .encode_png()
+                .map_err(|e| Error::Render(e.to_string()))?
+        };
+        let dpr = s.frame.dpr;
+        let mut metadata = s.metadata();
+        metadata["reuse"] =
+            json!({"index":index,"delta":[dx*dpr,dy*dpr],"strip":strip.map(|v|v*dpr)});
+        Ok(Reply { metadata, png })
     }
 
     fn frame(s: &Snapshot) -> Result<Reply, Error> {

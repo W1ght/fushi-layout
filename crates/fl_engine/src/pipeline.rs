@@ -185,6 +185,7 @@ pub fn render_frame(
 /// 宿主一次取回绘制结果与同一轮级联的元素样式。样式按源节点索引，
 /// 字体族是绑定后的实例键，不写入 fl-tree 或 fl-display。
 pub struct HostFrame {
+    pub scroll_plan: Option<crate::export::ScrollPlan>,
     pub layout: LayoutOutput,
     pub fonts: FontRegistry,
     pub frame: Frame,
@@ -206,12 +207,21 @@ pub fn render_host_frame(
         None,
         None,
     )?;
+    let canvas_prefix = scene.canvas_prefix;
     let frame = scene.frame(
         [opts.viewport_width, opts.viewport_height],
         opts.device_pixel_ratio,
         &styled.fonts,
     )?;
+    let scroll_plan = crate::export::ScrollPlan::build(
+        &styled.dom,
+        &styled.styles,
+        &layout,
+        &frame,
+        canvas_prefix,
+    );
     Ok(HostFrame {
+        scroll_plan,
         layout,
         fonts: styled.fonts,
         frame,

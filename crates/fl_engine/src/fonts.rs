@@ -84,6 +84,8 @@ struct ShapeCache {
 /// 这些结果都是字体字节与输入的纯函数，共享不改变任何排版结果。
 #[derive(Debug, Default)]
 struct FaceCaches {
+    // 跨字号、字重和滚动帧共享。弱引用校验字节对象，防止公开字段 data 被替换后复用旧摘要。
+    digest: OnceLock<(std::sync::Weak<Vec<u8>>, String)>,
     han_kerning: Mutex<BTreeMap<(bool, String), HanKerningFontData>>,
     /// 见 [`LoadedFont::advance_probe_face`]：`None` 表示字体没有 GPOS 连笔附着。
     /// 同一字节的字体在进程内共用一个 [`AdvanceProbe`]（见 [`AdvanceProbe::shared`]），
@@ -642,6 +644,18 @@ impl FontRegistry {
 }
 
 impl LoadedFont {
+    pub(crate) fn frame_digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = || format!("{:x}", Sha256::digest(self.data.as_slice()));
+        let bytes = Arc::downgrade(&self.data);
+        let (original, hash) = self.caches.digest.get_or_init(|| (bytes.clone(), digest()));
+        if original.ptr_eq(&bytes) {
+            hash.clone()
+        } else {
+            digest()
+        }
+    }
+
     /// 构建指定字重（可变字体 `wght` 轴）的 `rustybuzz::Face`。
     /// 匹配得到的实例自带完整的轴坐标，此时忽略 `weight`。
     pub fn rustybuzz_face(&self, weight: u16) -> Option<Face<'_>> {
@@ -1128,6 +1142,24 @@ fn can_shape_decomposition(face: ttf_parser::Face<'_>, ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_is_bound_to_font_bytes_not_a_shared_family_or_cache() {
+        let mut registry = FontRegistry::new();
+        registry
+            .load_bytes(
+                "Square",
+                include_bytes!("../tests/corpus/assets/ahem.woff2").to_vec(),
+            )
+            .unwrap();
+        let original = registry.get("Square").unwrap();
+        let mut replaced = original.clone();
+        let hash = original.frame_digest();
+        assert_eq!(replaced.frame_digest(), hash);
+        Arc::make_mut(&mut replaced.data).push(0);
+        assert_ne!(replaced.frame_digest(), hash);
+        assert_eq!(original.frame_digest(), hash);
+    }
 
     #[test]
     fn font_cache_truncates_after_single_precision_scaling() {

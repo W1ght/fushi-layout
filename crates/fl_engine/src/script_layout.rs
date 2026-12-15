@@ -131,7 +131,7 @@ impl LayoutProvider for EngineLayout {
 }
 
 /// 元素路径 → 节点（从 `<html>` 起，每层取「在父元素的元素子节点里的下标」）。
-fn element_paths(dom: &DomTree) -> HashMap<String, NodeId> {
+pub(crate) fn element_paths(dom: &DomTree) -> HashMap<String, NodeId> {
     let mut out = HashMap::new();
     let Some(root) = dom.document_element() else {
         return out;

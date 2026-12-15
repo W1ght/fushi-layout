@@ -48,3 +48,7 @@
 `Endpoint::dispatch` 接收协议版本 1 和 UTF-8 JSON 请求。load 由调用方提供 HTML 与 view，资源根只在端点创建时指定。reflow、scroll、frame、search、hit 和 highlight 都要传入 document 与 revision，旧版拒绝。静态会话关闭脚本。close 释放文档。一次请求上限 1 MiB，限制 DPR、字号和视口面积；这些上限不能代替不可信内容的完整沙箱。
 
 加载、重排和滚动在绘制、PNG 编码成功后才发布快照。返回元数据和 PNG，搜索、点击与选区只回传覆盖层，减少重复绘制。搜索按字素边界匹配，不跨语义段。桌面试验用一行一条 JSON 的标准流传输，PNG 经 Base64 包装。正式 C ABI 的句柄、所有权、错误码和跨端测试仍需按 #145 实施。进程桥不计作 ABI 通过。
+
+## 滚动请求的可选复用字段
+
+兼容原版仅传位置的请求。可复用的快照另给 generation，即最近一次真实重排的修订号。版本中的 revision 每次移动仍递增，过期请求仍拒绝。客户端在 scroll 中通过 retained 传回同一文档与 generation 的 offsets 数组，按最近使用顺序排列。回复中的 reuse.index 指向该次请求的数组，delta 为旧图在新视口中的设备像素位移，strip 给出新图补片的左、上、宽、高。完全重合时不再传 PNG。未提供 reuse 时必须按整图处理。客户端应校验索引、范围、版本和物理尺寸。参见 [Flutter 实现](../bindings/flutter/README.md)。

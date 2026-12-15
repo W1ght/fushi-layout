@@ -464,6 +464,17 @@ impl HitMap {
         });
     }
 
+    /// 先把新视口坐标映回保留帧，再沿用原来的局部矩阵与裁剪。
+    pub(crate) fn translate_viewport(&mut self, dx: f64, dy: f64) {
+        let back = [1., 0., -dx, 0., 1., -dy, 0., 0., 1.];
+        for hit in &mut self.regions {
+            hit.inverse = projective_mul(&hit.inverse, &back);
+            for (inverse, _) in &mut hit.clips {
+                *inverse = projective_mul(inverse, &back);
+            }
+        }
+    }
+
     pub fn regions(&self) -> &[HitRegion] {
         &self.regions
     }
