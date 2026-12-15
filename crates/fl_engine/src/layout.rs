@@ -6406,7 +6406,8 @@ impl<'a> LayoutContext<'a> {
             } else {
                 // 行尾被折叠空白里打开、生成盒片段的行内盒仍在本行留下起始边片段。
                 self.record_trailing_open_edges(
-                    &items[trim_end..line.range.end],
+                    &items,
+                    trim_end..line.range.end,
                     container_id,
                     container_style.direction,
                     edges,
@@ -6473,11 +6474,14 @@ impl<'a> LayoutContext<'a> {
         );
 
         for (id, parts) in fragments {
+            // Blink `getBoundingClientRect()` 用 `gfx::RectF::Union` 合并各片段，空矩形（零宽或零高，
+            // 如行尾折叠空白里只有起始标签的片段）不参与；全部为空时取第一段。
             let bounds = parts
                 .iter()
                 .copied()
+                .filter(|r| r.width > 0. && r.height > 0.)
                 .reduce(union_rect)
-                .expect("行内片段非空");
+                .unwrap_or_else(|| *parts.first().expect("行内片段非空"));
             self.box_rects.insert(id, bounds);
             // 被剔除的行内盒在全部排版结束后改由后代片段项决定（见 `client_rects`）。
             // ruby / `<rt>` 跨行时同样每行一个片段。

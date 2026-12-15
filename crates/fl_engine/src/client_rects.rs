@@ -227,42 +227,61 @@ impl LayoutContext<'_> {
     }
 
     /// 行尾被折叠的空白里打开的行内盒：生成盒片段时在本行行尾留下起始边片段。
-    /// `trimmed` 是本行被裁掉的行尾空白项（逻辑顺序），`line_edges` 为本行内容的左右端。
+    /// `trimmed` 是本行被裁掉的行尾空白项在 `items` 里的区间（逻辑顺序），`line_edges` 为本行
+    /// 内容的左右端。
+    ///
+    /// Blink 的起始标签是独立的行内项（`kOpenTag`），落在哪一行就在哪一行生成盒片段，与盒有没有
+    /// 起始侧的边框、内边距或外边距无关；`InlineEdge` 只记非零宽的盒边，所以这里按项的行内盒链
+    /// 判定：某盒在前一项的链上没有、在本项的链上出现，它的起始标签就落在本项之前。
+    /// 同一位置打开的多个盒按起始标签的顺序（由外到内）排列。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_trailing_open_edges(
         &self,
-        trimmed: &[InlineItem],
+        items: &[InlineItem],
+        trimmed: std::ops::Range<usize>,
         container: NodeId,
         direction: Direction,
         line_edges: (f64, f64),
         geom: LineGeom,
         frags: &mut LineFragments,
     ) {
+        // 项所在的行内盒链，由外到内。
+        let boxes_of = |idx: usize| -> Vec<NodeId> {
+            let mut chain = self.inline_chain(items[idx].owner_elem, container);
+            chain.retain(|&elem| self.style(elem).display == Display::Inline);
+            chain.reverse();
+            chain
+        };
+        // 结束标签也落在这段空白里的盒（下一项已不在盒内）。
+        let after = items
+            .get(trimmed.end)
+            .map_or_else(Vec::new, |_| boxes_of(trimmed.end));
         let ltr = direction == Direction::Ltr;
         let mut pen = if ltr { line_edges.1 } else { line_edges.0 };
         let mut opened: Vec<NodeId> = Vec::new();
-        for item in trimmed {
-            for edge in &item.edges {
-                let elem = edge.elem;
+        for idx in trimmed {
+            let before = if idx > 0 {
+                boxes_of(idx - 1)
+            } else {
+                Vec::new()
+            };
+            for elem in boxes_of(idx) {
+                if before.contains(&elem)
+                    || frags.boxes.contains_key(&elem)
+                    || !self.creates_box_fragment(elem)
+                {
+                    continue;
+                }
                 let style = self.style(elem);
                 let start = if style.direction == Direction::Ltr {
                     3
                 } else {
                     1
                 };
-                if edge.side != start
-                    || frags.boxes.contains_key(&elem)
-                    || !self.creates_box_fragment(elem)
-                {
-                    continue;
-                }
                 // 同一段空白里也闭合时，结束侧边框与内边距一并计入。
                 let end = 4 - start;
-                let closes = trimmed
-                    .iter()
-                    .flat_map(|it| &it.edges)
-                    .any(|e| e.elem == elem && e.side == end);
                 let mut width = style.padding[start] + style.border_width[start];
-                if closes {
+                if !after.contains(&elem) {
                     width += style.padding[end] + style.border_width[end];
                 }
                 let margin = style.margin[start];
