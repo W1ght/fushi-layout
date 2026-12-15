@@ -738,10 +738,7 @@ fn validity_of_control<T: Tree>(t: &T, id: T::Id) -> Option<bool> {
             return Some(false);
         }
     }
-    if range_state(t, id) == Some(false) {
-        return Some(false);
-    }
-    Some(true)
+    Some(range_state(t, id) != Some(false))
 }
 
 /// `:defined`：内置元素恒为真；自主自定义元素（名字含 `-`）没有注册表可查，为假。

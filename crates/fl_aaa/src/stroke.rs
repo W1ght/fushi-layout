@@ -1857,10 +1857,8 @@ impl Stroker {
             return false;
         }
         let y_max = quad[0].y.max(quad[1].y).max(quad[2].y);
-        if p.y - self.inv_res_scale > y_max {
-            return false;
-        }
-        true
+        // 等价于 Skia 的 `!(pt.fY - fInvResScale > yMax)`，NaN 时仍返回 true。
+        (p.y - self.inv_res_scale).partial_cmp(&y_max) != Some(core::cmp::Ordering::Greater)
     }
 
     /// `strokeCloseEnough`。

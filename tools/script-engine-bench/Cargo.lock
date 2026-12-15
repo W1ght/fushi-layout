@@ -272,10 +272,18 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 name = "fl_script"
 version = "0.1.0"
 dependencies = [
+ "fl_selectors",
  "html5ever",
  "rquickjs",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "fl_selectors"
+version = "0.1.0"
+dependencies = [
+ "unicode-bidi",
 ]
 
 [[package]]
@@ -1240,6 +1248,12 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
+
+[[package]]
+name = "unicode-bidi"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
 
 [[package]]
 name = "unicode-ident"

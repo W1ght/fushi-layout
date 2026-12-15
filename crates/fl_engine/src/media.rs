@@ -236,10 +236,8 @@ fn parse_resolution(v: &str) -> Option<f64> {
         (n, 2.54 / 96.)
     } else if let Some(n) = v.strip_suffix("dpi") {
         (n, 1. / 96.)
-    } else if let Some(n) = v.strip_suffix('x') {
-        (n, 1.)
     } else {
-        return None;
+        (v.strip_suffix('x')?, 1.)
     };
     num.trim()
         .parse::<f64>()

@@ -2875,9 +2875,7 @@ impl RleBlitter {
             if self.alpha[..w].iter().any(|&a| a != 0) {
                 dev.blit_anti_h(self.left, self.curr_y, &self.alpha[..w]);
             }
-            for a in &mut self.alpha {
-                *a = 0;
-            }
+            self.alpha.fill(0);
             self.curr_y = self.top.wrapping_sub(1);
         }
     }

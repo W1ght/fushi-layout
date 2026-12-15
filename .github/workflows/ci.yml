@@ -258,7 +258,8 @@ jobs:
           native=()
           if [ "$SKIA" = true ]; then
             shopt -s nullglob
-            for lib in "$BIN_DIR"/build/skia-bindings-*/out/skia/*.lib; do native+=(--native-lib "$lib"); done
+            # cargo 1.100 起 build 目录改为 build/<包名>/<哈希>/，旧版是 build/<包名>-<哈希>/，两种都认。
+            for lib in "$BIN_DIR"/build/skia-bindings-*/out/skia/*.lib "$BIN_DIR"/build/skia-bindings/*/out/skia/*.lib; do native+=(--native-lib "$lib"); done
             [ ${#native[@]} -gt 0 ] || { echo "找不到 skia-bindings 的静态库" >&2; exit 2; }
           fi
           node crates/fl_engine/scripts/check_imports.mjs "$engine" "${native[@]}"

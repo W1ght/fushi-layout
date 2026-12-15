@@ -519,14 +519,16 @@ impl Shader {
         let first_implicit = needs_first;
         let mut last_implicit = needs_last;
         for i in start..count {
-            let curr = if i == n {
-                1.
-            } else {
-                let curr = stops.pos[i].clamp(prev, 1.);
-                if curr == 1. {
-                    last_implicit = false;
+            // i == n 是末尾补的隐式色标，位置恒为 1。
+            let curr = match stops.pos.get(i) {
+                Some(&p) if i < n => {
+                    let curr = p.clamp(prev, 1.);
+                    if curr == 1. {
+                        last_implicit = false;
+                    }
+                    curr
                 }
-                curr
+                _ => 1.,
             };
             uniform &= (step - (curr - prev)).abs() <= 1. / 4096.;
             pos.push(curr);

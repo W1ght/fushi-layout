@@ -1369,16 +1369,14 @@ impl LayoutContext<'_> {
                         }
                     }
                 }
-                Some(_) => match self.tracks.lines.get(&id) {
-                    Some(lines) => {
-                        let text_top = y + flow.start_inset(self.style(id));
-                        if let Some(w) = lines.windows(2).find(|w| text_top + w[1].0 > end) {
-                            return Some(text_top + w[1].0 - end);
-                        }
-                    }
+                Some(_) => {
                     // 空块按块向尺寸断开，没有不可分片段。
-                    None => return None,
-                },
+                    let lines = self.tracks.lines.get(&id)?;
+                    let text_top = y + flow.start_inset(self.style(id));
+                    if let Some(w) = lines.windows(2).find(|w| text_top + w[1].0 > end) {
+                        return Some(text_top + w[1].0 - end);
+                    }
+                }
                 None => {}
             }
         }

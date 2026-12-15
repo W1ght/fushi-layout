@@ -304,10 +304,8 @@ fn parse_time(s: &str) -> Option<f64> {
     let lower = s.trim().to_ascii_lowercase();
     let (num, scale) = if let Some(n) = lower.strip_suffix("ms") {
         (n.to_owned(), 1.0)
-    } else if let Some(n) = lower.strip_suffix('s') {
-        (n.to_owned(), 1000.0)
     } else {
-        return None;
+        (lower.strip_suffix('s')?.to_owned(), 1000.0)
     };
     if num.is_empty()
         || !num
