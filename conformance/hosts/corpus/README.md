@@ -8,6 +8,8 @@ node --test conformance/hosts/corpus/report.test.mjs
 node conformance/hosts/corpus/report.mjs <manifest.local.json> <fl-conformance 可执行文件>
 ```
 
+默认只读取仓库的 `conformance/local-dict/` 下以 `.local.json` 结尾的清单。若语料在仓库外，先将环境变量 `FL_CORPUS_ROOT` 设为该批语料的绝对目录。清单内的 JSON 文件使用相对路径，不允许跨出清单目录。比对器限 Cargo 目标目录的 release 或 debug 下的 fl-conformance，省略时使用 release。自定义目标目录请设置 `CARGO_TARGET_DIR`。报告只含固定枚举与计数。
+
 同一入口支持 `popup`、`reader`、`srs`、`lyrics`、`manga`、`tools`。一类一份清单，分组顺序由清单预先确定，输出只包含组序号、最低数量和计数。下面的 `v` 在实际使用时须替换为完整 variant。每个文档只出现一次，必测组合全过才计通过。缺样本、坏文件和工具错误返回 2，有失败或缺断点返回 1，静态检查全过返回 0。
 
 ```json

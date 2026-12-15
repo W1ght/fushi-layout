@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { aggregate, visibleRuns, breaks } from './report.mjs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { aggregate, visibleRuns, breaks, manifestPath, publicSummary } from './report.mjs';
 
 const ok = { q0Text: true, q1Geometry: true, q1: true, q2: true };
 const group = { minimum: 1, variants: ['one', 'two'],
@@ -47,4 +52,42 @@ test('段数相同但断行位置不同，缺失、重复及隐藏锚点均不�
   const starts = offsets => breaks(offsets.map(offset => ['1', 0, offset]), tree);
   assert.notDeepEqual(starts([0, 1]), starts([0, 2]));
   for (const bad of [[], [0, 0], [0, 3], [0, 4]]) assert.throws(() => starts(bad));
+});
+
+test('清单必须在指定根内，拒绝越界、目录和非本机清单', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'fl-corpus-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = join(dir, 'inputs');
+  mkdirSync(root);
+  const good = join(root, 'ok.local.json');
+  writeFileSync(good, '{}');
+  assert.ok(manifestPath(good, root).endsWith('ok.local.json'));
+  const other = join(dir, 'other.local.json');
+  writeFileSync(other, '{}');
+  const folder = join(root, 'folder.local.json');
+  mkdirSync(folder);
+  assert.throws(() => manifestPath(other, root));
+  assert.throws(() => manifestPath(folder, root));
+  assert.throws(() => manifestPath(good, '.'));
+  assert.throws(() => manifestPath(join(root, 'ok.json'), root));
+  const cli = fileURLToPath(new URL('report.mjs', import.meta.url));
+  for (const input of [other, good]) {
+    const child = spawnSync(process.execPath, [cli, input, process.execPath], {
+      env: { ...process.env, FL_CORPUS_ROOT: root }, encoding: 'utf8', windowsHide: true,
+    });
+    assert.equal(child.status, 2);
+    assert.equal(child.stdout, '');
+    assert.ok(!child.stderr.includes(dir));
+  }
+});
+
+test('报告只允许已知类别和整数，不输出正文、错误消息及额外字段', () => {
+  const data = aggregate(plan, sample => sample);
+  data.secret = 'private-body';
+  data.groups[0].label = 'private-label';
+  data.q1.secret = 'private-note';
+  assert.ok(!JSON.stringify(publicSummary(data)).includes('private'));
+  assert.throws(() => publicSummary({ ...data, category: 'private-label' }));
+  assert.throws(() => publicSummary({ ...data, errors: 'private-error' }));
+  assert.throws(() => publicSummary({ ...data, documents: -1 }));
 });

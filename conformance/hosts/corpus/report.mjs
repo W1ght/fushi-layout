@@ -1,10 +1,11 @@
 // 按文档汇总静态快照。真实正文、文件名和属性名只在本机使用。
 // 复用与 hosts/reader、hosts/fushi 相同的 fl-tree/2 与 Rust 比对器。
 import { spawnSync } from 'node:child_process';
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
+const repo = fileURLToPath(new URL('../../../', import.meta.url));
 const categories = ['popup', 'reader', 'srs', 'lyrics', 'manga', 'tools'];
 const stages = ['q0Text', 'q1Geometry', 'q1', 'q2'];
 function requireValid(ok) {
@@ -30,12 +31,39 @@ export function visibleRuns(root) {
   return runs;
 }
 
-function file(root, name) {
-  requireValid(typeof name === 'string' && name && !isAbsolute(name));
-  const path = realpathSync(resolve(root, name));
+function inside(root, path) {
   const local = relative(root, path);
-  requireValid(local && !isAbsolute(local) && local.split(sep)[0] !== '..');
+  return local !== '' && !isAbsolute(local) && local.split(sep)[0] !== '..';
+}
+
+function file(root, name) {
+  requireValid(typeof name === 'string' && name.endsWith('.json') &&
+    !isAbsolute(name) && !name.includes(':') && !name.split(/[\\/]/).includes('..'));
+  const path = realpathSync(resolve(root, name));
+  requireValid(inside(root, path) && path.endsWith('.json') && statSync(path).isFile());
   return path;
+}
+
+// 根目录由操作者事先指定，不能把清单参数的父目录直接当作授权范围。
+export function manifestPath(name, configured = process.env.FL_CORPUS_ROOT) {
+  const dir = configured ?? resolve(repo, 'conformance/local-dict');
+  requireValid(isAbsolute(dir) && typeof name === 'string' && name.endsWith('.local.json'));
+  const root = realpathSync(dir);
+  const resolved = resolve(name);
+  requireValid(inside(root, resolved));
+  const path = file(root, relative(root, resolved));
+  requireValid(path.endsWith('.local.json'));
+  return path;
+}
+
+function executable(requested) {
+  const target = resolve(process.env.CARGO_TARGET_DIR || resolve(repo, 'target'));
+  const name = process.platform === 'win32' ? 'fl-conformance.exe' : 'fl-conformance';
+  const allowed = ['release', 'debug'].map(profile => resolve(target, profile, name));
+  const selected = requested == null ? allowed[0] : resolve(requested);
+  const tool = allowed.find(path => path === selected);
+  requireValid(tool && inside(realpathSync(target), realpathSync(tool)) && statSync(tool).isFile());
+  return tool;
 }
 
 // 独立证据以每行/栏起始字素的三元组表示。未取到时不能把几何候选算成通过。
@@ -130,13 +158,37 @@ export function aggregate(plan, run) {
     q0Runtime: null, q3: null, interaction: null, performance: null };
 }
 
+// 输出边界重新构造固定字段，只允许枚举值、计数及布尔状态，不序列化输入对象。
+export function publicSummary(report) {
+  function number(n) {
+    requireValid(Number.isSafeInteger(n) && n >= 0);
+    return Number(n);
+  }
+  function scores(row) {
+    const clean = { documents: number(row.documents) };
+    for (const key of stages) {
+      const { pass, fail, unverified } = row[key];
+      clean[key] = { pass: number(pass), fail: number(fail), unverified: number(unverified) };
+      requireValid(pass + fail + unverified === clean.documents);
+    }
+    return clean;
+  }
+  const category = categories.find(name => name === report.category);
+  requireValid(category);
+  const groups = report.groups.map((row, index) => ({
+    index, minimum: number(row.minimum), insufficient: row.documents < row.minimum, ...scores(row),
+  }));
+  return { category, errors: number(report.errors), ...scores(report), groups,
+    q0Runtime: null, q3: null, interaction: null, performance: null };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const [, , manifest, binary] = process.argv;
-    const root = dirname(realpathSync(manifest));
-    const report = aggregate(read(manifest), (sample, variant) =>
-      measure(resolve(binary), root, sample, variant));
-    console.log(JSON.stringify(report, null, 2));
+    const manifest = manifestPath(process.argv[2]);
+    const tool = executable(process.argv[3]);
+    const report = publicSummary(aggregate(read(manifest), (sample, variant) =>
+      measure(tool, dirname(manifest), sample, variant)));
+    process.stdout.write(JSON.stringify(report, null, 2) + '\n');
     if (report.errors || report.groups.some(g => g.insufficient)) process.exitCode = 2;
     else if (stages.some(k => report[k].fail || report[k].unverified)) process.exitCode = 1;
   } catch {
