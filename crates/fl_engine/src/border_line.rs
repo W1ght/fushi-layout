@@ -211,6 +211,49 @@ pub(super) fn dash_effect(
     None
 }
 
+/// Skia `SkDashPath::kMaxDashCount`：一条路径展开超过这么多段就放弃虚线（crbug.com/165432）。
+const MAX_DASH_COUNT: f32 = 1_000_000.;
+
+/// Skia `SkDashPath::ValidDashPath` + `InternalFilter`（两个间隔、相位 0、开放直线）：沿长度
+/// `length` 依次交替取实段与空段，返回各实段的 `(起点, 终点)`，终点截到 `length`
+/// （`SpecialLineRec::addSegment`）。间隔非法（有负值、总长不为正或不是有限值）或段数超过
+/// `kMaxDashCount` 时 Skia 不加虚线效果，返回 `None`，调用方按原描边实画。
+///
+/// 距离按 Skia 用 `double` 累加（单精度累加在长度 / 段长比极大时会卡住不前），段号为整数，
+/// 循环次数不超过 `kMaxDashCount` 决定的上限，不会死循环。Blink 绘制时还带裁剪矩形，Skia 会先把
+/// 直线裁到可见范围（`cull_path`）再计段数；帧在这里不知道裁剪，按整段计。
+fn dash_segments(on: f32, off: f32, length: f32) -> Option<Vec<(f32, f32)>> {
+    let interval_length = on + off;
+    if on < 0. || off < 0. || interval_length <= 0. || !interval_length.is_finite() {
+        return None;
+    }
+    // `dashCount += length * (count >> 1) / intervalLength`，两个间隔时 `count >> 1` 为 1。
+    let dash_count = length / interval_length;
+    if dash_count.is_nan() || dash_count > MAX_DASH_COUNT {
+        return None;
+    }
+    let intervals = [f64::from(on), f64::from(off)];
+    let length64 = f64::from(length);
+    // 每段实段之后都跟一个空段，实段数不超过 ⌈dash_count⌉ + 1。
+    let max_steps = 2 * (dash_count.max(0.).ceil() as usize + 1);
+    let mut segments = Vec::new();
+    let mut distance = 0_f64;
+    for step in 0..max_steps {
+        if distance >= length64 {
+            break;
+        }
+        let dlen = intervals[step % 2];
+        if step % 2 == 0 {
+            // `SkDoubleToScalar(distance)` / `SkDoubleToScalar(distance + dlen)`，终点截到全长。
+            let d0 = distance as f32;
+            let d1 = ((distance + dlen) as f32).min(length);
+            segments.push((d0, d1));
+        }
+        distance += dlen;
+    }
+    Some(segments)
+}
+
 /// 沿一条边的设备像素几何：`along` 是边方向的坐标，`across` 是垂直方向的坐标。
 #[derive(Clone, Copy)]
 struct SideAxis {
@@ -469,36 +512,34 @@ impl Scene {
         }
         let direction = if p2 >= p1 { 1. } else { -1. };
         let span = (p2 - p1).abs();
-        let Some(dash) = dash else {
-            self.box_item(
-                axis.rect([f64::from(p1), f64::from(p2)], band),
-                [[0.; 2]; 4],
-                None,
-                color,
-            );
-            return;
-        };
-        // SkDashPath：从相位 0 起交替取实段与空段，实段起点在全长之内才画，末段截到终点。
-        let period = dash.on + dash.off;
-        if period <= 0. || !period.is_finite() {
-            return;
-        }
         let half = f64::from(thickness) / 2.;
         let center = (band[0] + band[1]) / 2.;
-        let mut distance: f32 = 0.;
-        while distance < span {
-            let stop = (distance + dash.on).min(span);
-            let a = f64::from(p1 + direction * distance);
-            let b = f64::from(p1 + direction * stop);
-            if dash.round {
+        let round = dash.is_some_and(|d| d.round);
+        let segments = dash.and_then(|d| dash_segments(d.on, d.off, span));
+        let Some(segments) = segments else {
+            // 不加虚线效果，或 Skia 拒绝 / 放弃这组间隔（见 `dash_segments`）：按原描边整段实画。
+            // `SetupPaintDashPathEffect` 的端帽照样生效：粗点线的圆头各伸出半个线宽。
+            let (a, b) = (f64::from(p1), f64::from(p2));
+            if round {
+                let r = axis.rect([a - half, b + half], [center - half, center + half]);
+                let corner = half / scale;
+                self.box_item(r, [[corner; 2]; 4], None, color);
+            } else {
+                self.box_item(axis.rect([a, b], band), [[0.; 2]; 4], None, color);
+            }
+            return;
+        };
+        for (d0, d1) in segments {
+            let a = f64::from(p1 + direction * d0);
+            let b = f64::from(p1 + direction * d1);
+            if round {
                 // 零长度实段配圆头端点：以该点为圆心、直径为线宽的圆。
                 let r = axis.rect([a - half, a + half], [center - half, center + half]);
                 let corner = half / scale;
                 self.box_item(r, [[corner; 2]; 4], None, color);
-            } else if stop > distance {
+            } else if d1 > d0 {
                 self.box_item(axis.rect([a, b], band), [[0.; 2]; 4], None, color);
             }
-            distance += period;
         }
     }
 
@@ -547,6 +588,62 @@ mod tests {
         let (dots, p1, p2) = enforce_dots_at_endpoints(10, 1, 0., 10.);
         assert_eq!(dots, [Some([0., 2.]), None]);
         assert_eq!((p1, p2), (3., 10.));
+    }
+
+    #[test]
+    fn dash_segments_alternate_like_sk_dash_path() {
+        // 实段 3、空段 2，全长 12：[0, 3]、[5, 8]、[10, 12]（末段截到全长）。
+        assert_eq!(
+            dash_segments(3., 2., 12.),
+            Some(vec![(0., 3.), (5., 8.), (10., 12.)])
+        );
+        // 零长实段（圆点）：起点落在全长之内才画。
+        assert_eq!(dash_segments(0., 4., 8.), Some(vec![(0., 0.), (4., 4.)]));
+    }
+
+    #[test]
+    fn invalid_or_excessive_dashes_fall_back_to_solid() {
+        // `ValidDashPath`：间隔无穷大（开放路径只放得下一段时 `SelectBestDashGap` 除以零）、
+        // 全为 0 或为负都不加虚线效果。
+        assert_eq!(dash_segments(0., f32::INFINITY, 8.), None);
+        assert_eq!(dash_segments(0., 0., 8.), None);
+        assert_eq!(dash_segments(-1., 3., 8.), None);
+        // 段数超过 `kMaxDashCount`：极小的间隔或极长的线都直接放弃，不逐段累加。
+        assert_eq!(dash_segments(0., 1e-30, 1.), None);
+        assert_eq!(dash_segments(1., 1., 1e9), None);
+    }
+
+    #[test]
+    fn huge_dashed_side_terminates_with_a_solid_fill() {
+        // 回归：单精度累加 `distance += period` 在 2^25 之后加不动 2 像素的周期，原来会死循环。
+        // 1 亿像素长的 1px 虚线超过 `kMaxDashCount`，按 Skia 放弃虚线、整段实画。
+        let mut scene = Scene::new(1., super::super::RasterMode::Portable);
+        scene.stroked_side(
+            0,
+            [0, 0, 100_000_000, 1],
+            BorderLine::Dashed,
+            [0, 0, 0, 255],
+            1.,
+        );
+        assert_eq!(scene.commands.len(), 1);
+        assert!(matches!(
+            &scene.commands[0],
+            Command::Box { rect, widths: None, .. } if rect.width == 100_000_000.
+        ));
+        // 圆点线放弃虚线时保留圆头端帽：实画的长条两端各伸出半个线宽并带圆角。
+        let mut scene = Scene::new(1., super::super::RasterMode::Portable);
+        scene.stroked_side(
+            0,
+            [0, 0, 100_000_000, 6],
+            BorderLine::Dotted,
+            [0, 0, 0, 255],
+            1.,
+        );
+        assert_eq!(scene.commands.len(), 1);
+        assert!(matches!(
+            &scene.commands[0],
+            Command::Box { rect, radii, .. } if rect.x == 0. && radii[0] == [3., 3.]
+        ));
     }
 
     #[test]
