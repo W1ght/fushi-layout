@@ -194,7 +194,9 @@ pub(super) struct RowspanCell {
 }
 
 impl RowspanCell {
-    /// `RowspanCell::operator<`（沿用旧版 `CompareRowspanCellsInHeightDistributionOrder`）。
+    /// `RowspanCell::operator<`（沿用旧版 `CompareRowspanCellsInHeightDistributionOrder`）的
+    /// 逐字转写，供单测核对 [`RowspanCell::order_key`]。
+    #[cfg(test)]
     fn before(&self, other: &Self) -> bool {
         let enclosed =
             |a: &Self, b: &Self| a.start >= b.start && a.start + a.rows <= b.start + b.rows;
@@ -209,18 +211,25 @@ impl RowspanCell {
         }
         self.start < other.start
     }
+
+    /// 与 `operator<` 等价的排序键：区间末端升序、起点降序、最小尺寸降序。
+    ///
+    /// `operator<` 是严格弱序：被包含的区间末端不更大，末端相同时起点更大；互不包含的两个
+    /// 区间起点小者末端也小；同区间按最小尺寸降序。所以 `a < b` 当且仅当键 `a` 小于键 `b`，
+    /// 键相等的元素三个字段全同，排序结果与 `std::stable_sort` 逐位相同。
+    fn order_key(&self) -> (usize, std::cmp::Reverse<usize>, std::cmp::Reverse<Lu>) {
+        (
+            self.start + self.rows,
+            std::cmp::Reverse(self.start),
+            std::cmp::Reverse(self.min),
+        )
+    }
 }
 
-/// 稳定排序（`std::stable_sort`）。比较关系不一定是全序，用插入排序避免
-/// `sort_by` 对非全序比较的未定义行为。
+/// `std::stable_sort(rowspan_cells.begin(), rowspan_cells.end())`
+/// （`ComputeSectionMinimumRowBlockSizes`）：按 [`RowspanCell::order_key`] 稳定排序。
 pub(super) fn sort_rowspans(cells: &mut [RowspanCell]) {
-    for i in 1..cells.len() {
-        let mut j = i;
-        while j > 0 && cells[j].before(&cells[j - 1]) {
-            cells.swap(j, j - 1);
-            j -= 1;
-        }
-    }
+    cells.sort_by_key(RowspanCell::order_key);
 }
 
 /// 一个行组（Blink `TableTypes::Section`）。
@@ -451,6 +460,37 @@ mod tests {
         let mut cells = [outer, inner, big];
         sort_rowspans(&mut cells);
         assert_eq!(cells, [big, inner, outer]);
+    }
+
+    /// 排序键与 `operator<` 在小范围的全部组合上逐对一致（因而 `operator<` 是严格弱序）。
+    #[test]
+    fn rowspan_order_key_matches_blink_comparator() {
+        let cells: Vec<RowspanCell> = (0..5)
+            .flat_map(|start| {
+                (1..5).flat_map(move |rows| {
+                    (0..3).map(move |m| RowspanCell {
+                        start,
+                        rows,
+                        min: m * 10,
+                    })
+                })
+            })
+            .collect();
+        for a in &cells {
+            for b in &cells {
+                assert_eq!(a.before(b), a.order_key() < b.order_key(), "{a:?} 对 {b:?}");
+            }
+        }
+        // 大量单元格也按同一顺序：结果相邻两两满足 !(next < prev)。
+        let mut many: Vec<RowspanCell> = (0..2000)
+            .map(|i| RowspanCell {
+                start: (i * 7919) % 97,
+                rows: 1 + (i * 104_729) % 13,
+                min: ((i * 31) % 50) as Lu,
+            })
+            .collect();
+        sort_rowspans(&mut many);
+        assert!(many.windows(2).all(|w| !w[1].before(&w[0])));
     }
 
     /// 表格高度优先分给 tbody，不分给 thead。
