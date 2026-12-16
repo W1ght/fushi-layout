@@ -504,8 +504,13 @@ impl<'a> LayoutContext<'a> {
                     font: crate::font_features::FontContext::new(style, self.fonts),
                 },
             );
-            let advs =
-                distribute_glyph_advances(&shaped.glyphs, &sub.local_ranges, false, shape_vert);
+            let advs = distribute_glyph_advances(
+                |pos| items[sub.item_indices[pos]].paint_owner(),
+                &shaped.glyphs,
+                &sub.local_ranges,
+                false,
+                shape_vert,
+            );
             for (&li, adv) in sub.item_indices.iter().zip(advs) {
                 out.advances[li] = adv;
             }

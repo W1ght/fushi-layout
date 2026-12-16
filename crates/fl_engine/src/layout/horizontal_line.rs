@@ -179,6 +179,7 @@ impl<'a> LayoutContext<'a> {
                             bidi_run.rtl,
                         );
                         let item_advs = distribute_glyph_advances(
+                            |pos| line_items[sub.item_indices[pos]].paint_owner(),
                             &shaped.glyphs,
                             &sub.local_ranges,
                             bidi_run.rtl,

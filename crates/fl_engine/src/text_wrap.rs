@@ -398,8 +398,13 @@ impl LayoutContext<'_> {
             {
                 return None;
             }
-            let advances =
-                super::distribute_glyph_advances(&shaped.glyphs, &sub.local_ranges, false, false);
+            let advances = super::distribute_glyph_advances(
+                |pos| items[sub.item_indices[pos]].paint_owner(),
+                &shaped.glyphs,
+                &sub.local_ranges,
+                false,
+                false,
+            );
             for (&li, adv) in sub.item_indices.iter().zip(advances) {
                 total += adv;
                 if positions.len() != li + 1 {

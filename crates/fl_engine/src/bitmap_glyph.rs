@@ -212,6 +212,30 @@ fn strike_close_enough(strike: f32, requested: f32) -> bool {
     libm::roundf(strike) == libm::roundf(requested)
 }
 
+/// 读取嵌入字形自己的水平前进，不为度量分配或解码像素。
+/// sbix 没有前进字段。灰度字形和绘制端一样只在原生档位使用。
+pub(crate) fn horizontal_advance(font: &FontRef<'_>, glyph: GlyphId, size: f32) -> Option<f32> {
+    if sbix_glyph(font, glyph, None).is_some() || table_glyph(font, glyph, None).is_none() {
+        return None;
+    }
+    let table = table_glyph(font, glyph, Some(size))?;
+    let ppem = f32::from(table.ppem_y);
+    if ppem == 0. {
+        return None;
+    }
+    match table.data.content {
+        BitmapContent::Data(BitmapDataFormat::Png, data) if !data.is_empty() => {}
+        BitmapContent::Data(BitmapDataFormat::ByteAligned | BitmapDataFormat::BitAligned, data)
+            if !data.is_empty() && strike_close_enough(ppem, size) => {}
+        _ => return None,
+    }
+    let advance = match table.data.metrics {
+        BitmapMetrics::Small(m) => m.advance(),
+        BitmapMetrics::Big(m) => m.hori_advance(),
+    };
+    Some(f32::from(advance) * size / ppem)
+}
+
 /// `generateMetrics` 的取舍：字形在 `ppem`（`fScale.y()`）下按位图绘制时返回位图。
 /// `has_outlines` 为字体是否有 glyf / CFF / CFF2 轮廓；`embedded_bitmaps` 对应 `kEmbeddedBitmapText_Flag`。
 pub(crate) fn select<'a>(

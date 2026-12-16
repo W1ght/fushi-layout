@@ -333,8 +333,13 @@ impl<'a> LayoutContext<'a> {
                 shaped.glyphs.reverse();
             }
             // 每项的前进量按逻辑顺序；RTL 段的字形是视觉顺序。
-            let advs =
-                distribute_glyph_advances(&shaped.glyphs, &sub.local_ranges, rtl, shape_vert);
+            let advs = distribute_glyph_advances(
+                |pos| col_items[sub.item_indices[pos]].paint_owner(),
+                &shaped.glyphs,
+                &sub.local_ranges,
+                rtl,
+                shape_vert,
+            );
             // 摆放顺序：RTL 段逻辑倒序。
             let placed: Vec<(usize, f64)> = if rtl {
                 sub.item_indices.iter().copied().zip(advs).rev().collect()

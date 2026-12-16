@@ -18,30 +18,8 @@
 //! 再经下面的 `argb` / `a8` 以精灵贴入。
 use crate::colr::ColorImage;
 use crate::glyph_mask::{blend_lcd, MaskSink};
+pub(super) use crate::glyph_metrics::fontations_routed;
 use skia_safe::{images, AlphaType, Canvas, Color, ColorType, Data, Image, ImageInfo, Paint};
-use skrifa::raw::types::Tag;
-use skrifa::raw::{FileRef, TableProvider};
-
-/// `WebFontTypefaceFactory::CreateTypeface` 在 Windows 上是否把这份字体文件交给 Fontations。
-pub(super) fn fontations_routed(data: &[u8]) -> bool {
-    let font = match FileRef::new(data) {
-        Ok(FileRef::Font(font)) => font,
-        Ok(FileRef::Collection(collection)) => match collection.get(0) {
-            Ok(font) => font,
-            Err(_) => return false,
-        },
-        Err(_) => return false,
-    };
-    let has = |tag: &[u8; 4]| font.table_data(Tag::new(tag)).is_some();
-    let colr_version = font.colr().ok().map(|c| c.version());
-    // `FontFormatAvar2` 在 Chrome 158 为 stable。
-    let avar2 = font.avar().ok().is_some_and(|a| a.version().major >= 2);
-    (has(b"CBDT") && has(b"CBLC"))
-        || colr_version == Some(1)
-        || has(b"sbix")
-        || has(b"CFF2")
-        || avar2
-}
 
 /// 画到 Skia 画布上的蒙版去处。调用方只在没有透明图层时让 `glyph_mask` 出 LCD 蒙版。
 pub(super) struct SkiaSink<'c> {

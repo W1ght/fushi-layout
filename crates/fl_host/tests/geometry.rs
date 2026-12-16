@@ -71,3 +71,41 @@ fn visibility_inherits_but_descendants_can_restore_it() {
     let v = s.load(html, &root, View::default()).unwrap();
     assert_eq!(s.snapshot(v).unwrap().text.body.value, "一二三");
 }
+
+#[test]
+fn split_shaping_clusters_keep_their_text_and_hit_owner() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    for (family, start, rest) in [
+        ("latin", "f", "i"),
+        ("myanmar", "စ", "ာ"),
+        ("emoji", "👩", "\u{200d}💻"),
+    ] {
+        let mut session = Session::default();
+        let html = format!(
+            r#"<!doctype html><link rel="stylesheet" href="fonts.css"><style>body{{margin:0;font:40px var(--fl-font-{family})}}</style><a href="entry://word">{start}<span style="color:red">{rest}</span></a>"#
+        );
+        let version = session.load(&html, &root, View::default()).unwrap();
+        let text = &session.snapshot(version).unwrap().text.body;
+        let value = format!("{start}{rest}");
+        assert_eq!(text.value, value);
+        let end = value.encode_utf16().count();
+        assert_eq!(text.find_ranges(&value), vec![0..end]);
+        let rects = text.rects(0..end).unwrap();
+        let first = &rects[0];
+        assert!(first.width > 0. && rects.len() > 1, "{family}");
+        assert!(
+            rects[1..].iter().all(|r| r.width == 0.),
+            "{family}: {rects:?}"
+        );
+        let hit = session
+            .hit(
+                version,
+                first.x + 0.8 * first.width,
+                first.y + 0.5 * first.height,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.position, text.position(0), "{family}");
+        assert_eq!(hit.href, Some("entry://word"));
+    }
+}

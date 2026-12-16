@@ -1685,8 +1685,9 @@ fn line_shape_context(
 }
 
 /// 将 HarfBuzz 整形字形的前进宽度按 cluster 映射到子段内的每个字素簇；
-/// 当单个连字字形覆盖多个连续字素簇（如 `ff`、`fi`）时，均分给所跨非空字素簇。
+/// 当单个连字字形覆盖多个连续字素簇（如 `ff`、`fi`）时，仅在起始文本节点内均分给所跨非空字素簇。
 fn distribute_glyph_advances(
+    owner: impl Fn(usize) -> NodeId,
     glyphs: &[crate::text::ShapedGlyph],
     ranges: &[(usize, usize)],
     rtl: bool,
@@ -1721,9 +1722,16 @@ fn distribute_glyph_advances(
 
     for (gi, &(start_pos, total_adv)) in groups.iter().enumerate() {
         let end_pos = groups.get(gi + 1).map_or(n, |&(next_pos, _)| next_pos);
-        // 仅向真实含字节的非空字素簇（跳过零宽软连字符）均分连字宽度。
-        let spanned: Vec<usize> = (start_pos..end_pos.max(start_pos + 1).min(n))
+        if end_pos <= start_pos + 1 {
+            advs[start_pos] += total_adv;
+            continue;
+        }
+        // 连字可以跨文本节点整形，但归第一个文本片段绘制。后续节点没有自己的
+        // 字形，不应分走前进宽度。只在第一个节点内按非空字素分配插入位置。
+        let first = owner(start_pos);
+        let spanned: Vec<usize> = (start_pos..end_pos.min(n))
             .filter(|&p| ranges[p].0 < ranges[p].1)
+            .take_while(|&p| owner(p) == first)
             .collect();
         if spanned.is_empty() {
             advs[start_pos] += total_adv;
@@ -1867,5 +1875,50 @@ fn union_rect(a: Rect, b: Rect) -> Rect {
         y: y0,
         width: snap_layout_unit(x1 - x0),
         height: snap_layout_unit(y1 - y0),
+    }
+}
+
+#[cfg(test)]
+mod advance_tests {
+    use super::distribute_glyph_advances;
+    use crate::text::ShapedGlyph;
+
+    #[test]
+    fn advance_belongs_to_first_text_fragment_of_a_shaping_cluster() {
+        for (text, owners, expected) in [
+            ("👩‍💻", vec![0, 1, 1], vec![24., 0., 0.]),
+            ("🇯🇵", vec![0, 1], vec![24., 0.]),
+            ("စာ", vec![0, 1], vec![24., 0.]),
+            ("စာ", vec![0, 0], vec![12., 12.]),
+            ("fi", vec![0, 0], vec![12., 12.]),
+            ("fi", vec![0, 1], vec![24., 0.]),
+            ("ffi", vec![0, 0, 1], vec![12., 12., 0.]),
+        ] {
+            let ranges: Vec<_> = text
+                .char_indices()
+                .map(|(i, c)| (i, i + c.len_utf8()))
+                .collect();
+            let glyph = ShapedGlyph {
+                glyph_id: 1,
+                cluster_byte: 0,
+                x_advance: 24.,
+                y_advance: -24.,
+                x_offset: 0.,
+                y_offset: 0.,
+                synthetic_size: None,
+            };
+            for (rtl, vertical) in [(false, false), (true, false), (false, true)] {
+                assert_eq!(
+                    distribute_glyph_advances(
+                        |pos| owners[pos],
+                        std::slice::from_ref(&glyph),
+                        &ranges,
+                        rtl,
+                        vertical
+                    ),
+                    expected
+                );
+            }
+        }
     }
 }

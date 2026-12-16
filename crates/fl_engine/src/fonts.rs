@@ -91,6 +91,7 @@ struct FaceCaches {
     /// 同一字节的字体在进程内共用一个 [`AdvanceProbe`]（见 [`AdvanceProbe::shared`]），
     /// 这里只记住取到的那一个，免得每次都按内容哈希查找。
     advance_probe: OnceLock<Option<Arc<AdvanceProbe>>>,
+    windows_color_metrics: OnceLock<bool>,
     /// cmap 是否含某字符。
     glyphs: Mutex<HashMap<char, bool>>,
     /// 预组字符能否由同一字体的基字与附加符号整形得到（见 [`can_shape_decomposition`]）。
@@ -655,6 +656,15 @@ impl FontRegistry {
 }
 
 impl LoadedFont {
+    pub(crate) fn windows_color_face(&self) -> Option<skrifa::FontRef<'_>> {
+        if !*self.caches.windows_color_metrics.get_or_init(|| {
+            self.has_color_table() && crate::glyph_metrics::fontations_routed(&self.data)
+        }) {
+            return None;
+        }
+        skrifa::FontRef::from_index(&self.data, self.face_index).ok()
+    }
+
     /// 宿主显式选择的 SFNT 或字体集合字面。每个字面独享派生缓存，避免同一 TTC 的
     /// 两种语言复用字形覆盖或整形结果。设备文件路径和用户字体名不进入文档。
     pub fn device_face(data: Arc<Vec<u8>>, face_index: u32) -> Result<Self, String> {
