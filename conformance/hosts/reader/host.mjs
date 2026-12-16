@@ -62,7 +62,7 @@ import {
   stripEngineUnloadableFontFaces,
 } from './fontlock.mjs';
 import { commandLine, resolveExecutable } from '../../reference/proc.mjs';
-import { anchorExpression, compareStudy } from './anchors.mjs';
+import { anchorExpression, compareStudy, validBookmarks } from './anchors.mjs';
 import { expandProfiles, variantId } from './profiles.mjs';
 import { htmlDocumentMode, toStandardsMode } from './static_page.mjs';
 import { resolveGlyphMetrics } from '../../../crates/fl_engine/scripts/glyph_metrics.mjs';
@@ -662,7 +662,7 @@ async function renderPage(cdp, job) {
     let study;
     if (job.offsets) {
       const reply = await cdp.send('Runtime.evaluate', {
-        expression: anchorExpression(job.offsets), returnByValue: true, awaitPromise: true,
+        expression: anchorExpression(job.offsets, job.profile.staticPage), returnByValue: true, awaitPromise: true,
       }, sid, job.timeout);
       if (reply.exceptionDetails || !reply.result?.value) throw new Error('无法读取阅读器学习单位');
       study = reply.result.value;
@@ -1460,10 +1460,12 @@ async function anchors(argv) {
         row.visits += result.visits;
         if (live.restored) row.restored++;
         if (result.valid) row.valid++;
-        const pass = live.restored && !live.problems.length && !live.errors.length && result.pass;
+        const pass = live.restored && !live.problems.length && !live.errors.length && result.pass &&
+          validBookmarks(live.study.bookmarks, chapter.study.total, p.staticPage);
         // 为静态章节宿主保留同批次的 DOM 坐标，不保存脚本原文、字符值或截图。
         writeJson(join(dir, 'anchor-map.json'), {
           caseId: id, version: info.version, pass,
+          bookmarks: pass ? live.study.bookmarks : [],
           positions: pass ? live.study.points.map(/** @param {any} p */ p => [p.index, p.path, p.node, p.offset]) : [],
         });
         if (pass) row.passed++;

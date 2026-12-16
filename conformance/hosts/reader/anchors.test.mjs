@@ -1,7 +1,7 @@
 // 位置对照按 DOM 路径、文本节点和 UTF-16 字素起点判断，不能搜索同字代替。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { anchorExpression, compareStudy } from './anchors.mjs';
+import { anchorExpression, compareStudy, validBookmarks } from './anchors.mjs';
 
 function fixture() {
   const anchors = [[0, 0x20000], [1, 0x6c34], [2, 0x6c34]];
@@ -52,6 +52,23 @@ test('不完整样本、总数漂移、错误恢复或空章不得算通过', ()
   assert.throws(() => compareStudy({ ...study, anchors: study.anchors.slice(1) }, live, root));
   assert.throws(() => compareStudy(study, live, root, 0));
   assert.throws(() => compareStudy(study, live, root, 65));
+});
+
+test('旧进度参考要求四个有序样本，无目标必须原位，分页组不得混入', () => {
+  const marks = [2500, 5000, 7500, 9899].map(norm => ({
+    norm, before: [0, 0], after: [-45, 0], unit: 0, path: '1/0', node: 1,
+  }));
+  assert.ok(validBookmarks(marks, 3, true));
+  assert.ok(validBookmarks([], 3, false));
+  assert.ok(!validBookmarks(marks, 3, false));
+  assert.ok(!validBookmarks(marks.slice(1), 3, true));
+  const missing = { ...marks[3], unit: null, path: null, node: null };
+  const first = marks.slice(0, 3);
+  assert.ok(!validBookmarks([...first, missing], 3, true));
+  assert.ok(validBookmarks([...first, { ...missing, after: [0, 0] }], 3, true));
+  for (const change of [{ unit: 3 }, { norm: 7500 }, { node: -1 }, { after: [Infinity, 0] }, { path: 'x' }]) {
+    assert.ok(!validBookmarks([...first, { ...marks[3], ...change }], 3, true));
+  }
 });
 
 test('注入只接受单调递增的非负整数学习位置', () => {

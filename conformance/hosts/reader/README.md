@@ -53,7 +53,7 @@ node "$reader/host.mjs" anchors --out $out --chrome $env:CHROME
 
 ### 连续阅读宿主实测
 
-anchors 会在每个用例目录额外写入 anchor-map.json，只含本次渲染标识、核验状态与抽样位置的 DOM 坐标。仍作为本机材料处理。复跑下列测试前，先用上面的两本原创书执行完整导出与 anchors。测试只接受这两本书的固定目录和章节文件名，资源回调只提供仓库锁定字体。
+anchors 会在每个用例目录额外写入 anchor-map.json，包含本次渲染标识、核验状态、抽样位置的 DOM 坐标及旧进度的目标节点和滚动坐标。仍作为本机材料处理。复跑下列测试前，先用上面的两本原创书执行完整导出与 anchors。测试只接受这两本书的固定目录和章节文件名，资源回调只提供仓库锁定字体。
 
 ```powershell
 cargo build --locked --release -p fl_host --example fl_view_host
@@ -62,7 +62,7 @@ Set-Location bindings/flutter/example
 flutter test --no-pub -r expanded tool/chapter_test.dart
 ```
 
-检查 render、baseline、anchor-map 的版本一致后，逐项比较原生首码点、Fushi 阅读器 DOM 坐标和 fl_host 返回的字素。首个视图保存的定位记录跨视图复用。每次恢复后再用字素中心点点击，确认仍映射到同一学习单位。分页定格组不计入连续阅读。
+检查 render、baseline、anchor-map 的版本一致后，逐项比较原生首码点、Fushi 阅读器 DOM 坐标和 fl_host 返回的字素。首个视图保存的定位记录跨视图复用。每次恢复后再用字素中心点点击，确认仍映射到同一学习单位。另以 2500、5000、7500、9899 为归一化旧进度，在 Chrome 的同一阅读器会话中调用 findNodeAtProgress 和 restoreProgress。按顺序重放到 Flutter，比较目标节点的首个学习单位、路径和节点序号。Chrome 窗口滚动取整，连续阅读实测要求两端滚动向量差的长度不超过 0.5 CSS px。没有目标时两端都须保持原位。分页定格组不计入连续阅读。
 
 ## 原生分页验收草案
 

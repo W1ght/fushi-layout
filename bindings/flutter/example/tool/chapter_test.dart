@@ -104,6 +104,7 @@ void main() {
     addTearDown(page.image.dispose);
     for (final (unit, norm, landing) in [
       (-1, 5001, FlBookmarkLanding.approximate),
+      (-1, 9899, FlBookmarkLanding.unresolved),
       (-1, 9900, FlBookmarkLanding.end),
       (0, 10000, FlBookmarkLanding.start),
       (39, 0, FlBookmarkLanding.exact),
@@ -117,6 +118,8 @@ void main() {
       addTearDown(page.image.dispose);
       expect(next.landing, landing);
       switch (landing) {
+        case FlBookmarkLanding.unresolved:
+          expect(next.point, isNull);
         case FlBookmarkLanding.end:
           expect(page.offset.dy, page.limits.bottom);
         case FlBookmarkLanding.start || FlBookmarkLanding.invalidStart:
@@ -156,6 +159,8 @@ void main() {
         }));
     addTearDown(session.close);
     int cases = 0, matched = 0, visits = 0, moves = 0;
+    int resolved = 0, unchanged = 0;
+    final differences = <double>[];
     final saved = <String, String>{};
     const profiles = {
       'desktop-horizontal',
@@ -236,6 +241,45 @@ void main() {
               if (before.offset != page.offset) moves++;
               visits++;
             }
+            final bookmarks = ref['bookmarks'] as List;
+            expect(bookmarks.map((v) => v['norm']), [2500, 5000, 7500, 9899]);
+            for (final mark in bookmarks) {
+              final before = page;
+              final next = await session.restoreBookmark(page,
+                  chapter: key,
+                  charOffset: -1,
+                  normCharOffset: mark['norm'] as int);
+              page = next.page;
+              before.image.dispose();
+              if (mark['unit'] == null) {
+                expect(mark['before'], mark['after']);
+                expect(next.landing, FlBookmarkLanding.unresolved);
+                expect(page.offset, before.offset);
+                expect(page.version, before.version);
+                unchanged++;
+              } else {
+                expect(next.landing, FlBookmarkLanding.approximate);
+                final point = next.point!;
+                expect([
+                  point.anchor.unit,
+                  point.path,
+                  point.nodeIndex
+                ], [
+                  mark['unit'],
+                  mark['path'],
+                  mark['node']
+                ], reason: caseId);
+                final after = mark['after'] as List;
+                final delta = page.offset -
+                    ui.Offset((after[0] as num).toDouble(),
+                        (after[1] as num).toDouble());
+                differences.add(delta.distance);
+                // Chrome 将窗口滚动量取整。这里单独核对连续阅读落点，不改变布局容差。
+                expect(delta.distance, lessThanOrEqualTo(0.5),
+                    reason: '$caseId ${mark["norm"]} ${page.offset} $after');
+                resolved++;
+              }
+            }
             cases++;
           } finally {
             page.image.dispose();
@@ -243,6 +287,10 @@ void main() {
         }
       }
     }
+    expect(resolved, 84);
+    expect(unchanged, 12);
+    differences.sort();
+    print('旧进度目标 $resolved，保留原位 $unchanged，滚动最大差（CSS px） ${differences.last}');
     expect(cases, 24);
     expect(matched, 876);
     expect(visits, 96);

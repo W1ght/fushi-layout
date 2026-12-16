@@ -1,6 +1,22 @@
 // 只在本地阅读器回归里使用。传给页面的是抽样序号，原生首码点不注入参考端。
-/** @param {number[]} offsets */
-export function anchorExpression(offsets) {
+const norms = [2500, 5000, 7500, 9899];
+
+/** @param {any} records @param {number} total @param {boolean} continuous */
+export function validBookmarks(records, total, continuous) {
+  if (!Array.isArray(records) || records.length !== (continuous ? norms.length : 0)) return false;
+  return records.every((m, i) => {
+    if (m?.norm !== norms[i] || ![m.before, m.after].every(a =>
+      Array.isArray(a) && a.length === 2 && a.every(Number.isFinite))) return false;
+    if (m.unit === null) return m.path === null && m.node === null &&
+      m.before[0] === m.after[0] && m.before[1] === m.after[1];
+    return Number.isSafeInteger(m.unit) && m.unit >= 0 && m.unit < total &&
+      typeof m.path === 'string' && /^\d+(?:\/\d+)*$/.test(m.path) &&
+      Number.isSafeInteger(m.node) && m.node >= 0;
+  });
+}
+
+/** @param {number[]} offsets @param {boolean} [continuous] */
+export function anchorExpression(offsets, continuous = false) {
   if (!Array.isArray(offsets) || offsets.length > 64 ||
       offsets.some((v, i) => !Number.isSafeInteger(v) || v < 0 || (i && v <= offsets[i - 1]))) {
     throw new Error('阅读位置样本无效');
@@ -49,7 +65,23 @@ export function anchorExpression(offsets) {
           current.node === before.node && current.offset === before.offset && current.cp === before.cp));
       }
     }
-    return { total, points, visits, bounds: !reader.charOffsetInRange(-1) &&
+    const bookmarks = [];
+    if (${continuous === true}) {
+      for (const norm of ${JSON.stringify(norms)}) {
+        const progress = norm / 10000;
+        const node = reader.findNodeAtProgress(progress);
+        const before = [scrollX, scrollY];
+        await reader.restoreProgress(progress);
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        const unit = node ? reader.nodeStartOffsets.get(node) : null;
+        const point = node ? locate(unit) : null;
+        if (node && (!point || !point.drawn || reader.textNodeAtCharOffset(unit).node !== node))
+          throw new Error('进度目标缺少正文坐标');
+        bookmarks.push({ norm, unit, path: point?.path ?? null, node: point?.node ?? null,
+          before, after: [scrollX, scrollY] });
+      }
+    }
+    return { total, points, visits, bookmarks, bounds: !reader.charOffsetInRange(-1) &&
       !reader.charOffsetInRange(total) && reader.textNodeAtCharOffset(total) === null,
       mismatch: window.__flCalls.includes('onTextMapMismatch') };
   })()`;

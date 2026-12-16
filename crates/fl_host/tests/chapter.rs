@@ -160,3 +160,42 @@ fn hidden_units_keep_their_index_and_author_display_can_reveal_them() {
     assert_eq!(page.metadata["semantics"][0]["label"], "shown");
     assert_eq!(locate(&mut host, &page, 1)["unit"], 1);
 }
+
+fn progress(host: &mut Endpoint, page: &Reply, norm: u16) -> Result<Reply, Error> {
+    call(
+        host,
+        json!({"op":"restore_progress","chapter":"v1/3","version":version(page),"norm":norm}),
+    )
+}
+
+#[test]
+fn progress_uses_parent_start_and_skips_hidden_text_only_for_estimates() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let body = "<p>one</p><p hidden>two three</p><p style='padding-top:16px'>four five</p><p hidden>six seven</p><aside style='height:500px'></aside>";
+    let page = call(&mut host, chapter(body, 7)).unwrap();
+    for n in [0, 9900, 10000] {
+        assert!(matches!(
+            progress(&mut host, &page, n),
+            Err(Error::InvalidRange)
+        ));
+    }
+    let p = progress(&mut host, &page, 1000).unwrap();
+    assert_eq!(p.metadata["point"]["unit"], 3);
+    assert_eq!(p.metadata["scroll"], json!([0., 32.]));
+    assert!(matches!(
+        progress(&mut host, &page, 5000),
+        Err(Error::Stale)
+    ));
+    for norm in [5000, 7000, 8000] {
+        let next = progress(&mut host, &p, norm).unwrap();
+        assert_eq!(next.metadata["point"]["unit"], 3);
+        assert_eq!(version(&p), version(&next));
+    }
+    let end = progress(&mut host, &p, 9899).unwrap();
+    assert!(end.metadata["point"].is_null());
+    assert_eq!(end.png, p.png);
+    assert!(matches!(
+        restore(&mut host, &p, &json!({"chapter":"v1/3","unit":1,"cp":116})),
+        Err(Error::InvalidRange)
+    ));
+}

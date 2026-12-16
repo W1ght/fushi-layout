@@ -360,19 +360,50 @@ final class FlSession {
         point: null
       );
     }
-    if (current.units == 0) throw StateError('当前章节缺少可定位的正文');
-    final offset = precise
-        ? charOffset
-        : ((current.units * progress + 9999) ~/ 10000)
-            .clamp(0, current.units - 1)
-            .toInt();
-    final target = (await chapterPoints(page.version, [offset])).single.anchor;
+    if (!precise) {
+      FlChapterPoint? point;
+      final restored = await _render({
+        'op': 'restore_progress',
+        'version': _version(page.version),
+        'chapter': chapter,
+        'norm': progress
+      }, validate: (next, data) {
+        final raw = data['point'];
+        if (data['chapter'] != chapter ||
+            !data.containsKey('point') ||
+            next.version.document != page.version.document ||
+            (next.version.revision != page.version.revision &&
+                next.version.revision != page.version.revision + 1) ||
+            next.timeline != null ||
+            data.containsKey('action')) {
+          throw const FormatException('章节进度回复无效');
+        }
+        if (raw == null) {
+          if (next.version != page.version || next.offset != page.offset) {
+            throw const FormatException('无目标时不应移动视口');
+          }
+        } else if (raw case {'unit': int unit}
+            when unit >= 0 && unit < current.units) {
+          point = FlChapterPoint._read(chapter, unit, raw);
+        } else {
+          throw const FormatException('旧进度目标越界');
+        }
+      });
+      return (
+        page: restored,
+        landing: point == null
+            ? FlBookmarkLanding.unresolved
+            : FlBookmarkLanding.approximate,
+        point: point
+      );
+    }
+    final target =
+        (await chapterPoints(page.version, [charOffset])).single.anchor;
     if (target.chapter != chapter) throw StateError('已切换章节');
     final restored = await restoreAnchor(page.version, target);
     return (
       page: restored.page,
-      landing:
-          precise ? FlBookmarkLanding.exact : FlBookmarkLanding.approximate,
+      landing: FlBookmarkLanding.exact,
       point: restored.point
     );
   }
@@ -557,7 +588,14 @@ final class FlSession {
   }
 }
 
-enum FlBookmarkLanding { exact, approximate, start, end, invalidStart }
+enum FlBookmarkLanding {
+  exact,
+  approximate,
+  start,
+  end,
+  invalidStart,
+  unresolved
+}
 
 /// 章节必须由宿主按书籍、书脊序号与内容版本分配稳定键。unit 是学习单位序号。
 final class FlChapterAnchor {

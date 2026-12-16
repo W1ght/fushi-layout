@@ -1,5 +1,5 @@
 //! 静态章节的学习单位索引。与 Fushi reader_engine/study_unit.js 的逐文本节点口径对照。
-//! 索引以源 DOM 为准，重排只重新解析字素矩形。渲染不到的目标不能顺延到下一字。
+//! 索引以源 DOM 为准，重排只重新解析字素矩形。精确定位不能顺延，只有旧进度按可绘制节点兜底。
 use super::{Endpoint, Reply};
 use crate::{
     text::{Position, Span},
@@ -171,6 +171,47 @@ impl Index {
             .ok_or(Error::InvalidRange)
     }
 
+    // 对照 reader.findNodeAtProgress。先按包含隐藏文字的总数选节点，
+    // 再往后找有排版盒的正文节点，直到章末仍找不到才回看前一个。
+    fn progress_unit(&self, s: &Snapshot, norm: u16) -> Option<usize> {
+        // 保持 JS 先除后乘的浮点顺序，短章向上取整后可能没有目标。
+        let offset = (self.units.len() as f64 * (f64::from(norm) / 10000.)).ceil() as usize;
+        let target = self.units.get(offset)?;
+        let drawn: std::collections::HashSet<_> = s
+            .text
+            .body
+            .spans
+            .iter()
+            .filter(|span| span.rects.iter().any(|r| r.width > 0. && r.height > 0.))
+            .map(|span| {
+                (
+                    span.source.path.as_str(),
+                    span.source.node_index,
+                    span.source.offset,
+                )
+            })
+            .collect();
+        let mut previous = None;
+        let mut last = None;
+        for (i, u) in self.units.iter().enumerate() {
+            let node = (u.parent, u.node);
+            if last == Some(node) {
+                continue;
+            }
+            last = Some(node);
+            let Some(path) = s.text.paths.get(&u.parent) else {
+                continue;
+            };
+            if drawn.contains(&(path.as_str(), u.node, u.start)) {
+                if i >= offset || node == (target.parent, target.node) {
+                    return Some(i);
+                }
+                previous = Some(i);
+            }
+        }
+        previous
+    }
+
     fn point(&self, s: &Snapshot, unit: usize) -> Result<Value, Error> {
         let span = self.span(s, unit)?;
         let r = span
@@ -230,6 +271,48 @@ impl Endpoint {
         Ok(Reply {
             metadata: json!({"document":version.document,"revision":version.revision,"chapter":index.key,"points":points}),
             png: vec![],
+        })
+    }
+
+    pub(super) fn restore_progress(
+        &mut self,
+        version: Version,
+        chapter: &str,
+        norm: u16,
+    ) -> Result<Reply, Error> {
+        let doc = self.session.current(version)?;
+        let index = doc.chapter.clone().ok_or(Error::InvalidRequest)?;
+        if chapter != index.key || !(1..9900).contains(&norm) {
+            return Err(Error::InvalidRange);
+        }
+        let s = &doc.snapshot;
+        let unit = index.progress_unit(s, norm);
+        let mut target = s.layout.script_geometry.viewport_scroll;
+        if let Some(i) = unit {
+            let span = index.span(s, i)?;
+            let mut parent = &s.layout.layout_dump.root;
+            for part in span.source.path.split('/').filter(|p| !p.is_empty()) {
+                let child = part.parse::<usize>().map_err(|_| Error::InvalidRange)?;
+                parent = parent.children.get(child).ok_or(Error::InvalidRange)?;
+            }
+            if parent.path != span.source.path {
+                return Err(Error::InvalidRange);
+            }
+            let r = &parent.rect;
+            if r.width > 0. && r.height > 0. {
+                match s.view.writing_mode.as_str() {
+                    "vertical-rl" => target[0] += r.x + r.width - s.view.width,
+                    "vertical-lr" => target[0] += r.x,
+                    _ => target[1] += r.y,
+                }
+            }
+        }
+        self.session.scroll_with(version, target, |next| {
+            let point = unit.map(|i| index.point(next, i)).transpose()?;
+            let mut reply = Self::frame(next)?;
+            reply.metadata["point"] = json!(point);
+            reply.metadata["chapter"] = json!(index.key);
+            Ok(reply)
         })
     }
 

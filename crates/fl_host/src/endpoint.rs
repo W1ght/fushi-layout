@@ -88,6 +88,11 @@ enum Request {
         version: Version,
         offsets: Vec<usize>,
     },
+    RestoreProgress {
+        version: Version,
+        chapter: String,
+        norm: u16,
+    },
     RestoreAnchor {
         version: Version,
         anchor: chapter::Anchor,
@@ -251,6 +256,11 @@ impl Endpoint {
                 entry,
             } => self.load_chapter(&html, view.checked()?, chapter, units, entry),
             Request::ChapterPoints { version, offsets } => self.chapter_points(version, &offsets),
+            Request::RestoreProgress {
+                version,
+                chapter,
+                norm,
+            } => self.restore_progress(version, &chapter, norm),
             Request::RestoreAnchor { version, anchor } => self.restore_anchor(version, anchor),
             Request::Load { html, view } => {
                 let reply =
