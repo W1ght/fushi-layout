@@ -975,6 +975,14 @@ impl ScriptSession {
         }
     }
 
+    /// 更新布局提供者之后派发视口事件，不取得用户激活。
+    pub fn fire_viewport(&mut self, resized: bool) -> Result<(), String> {
+        match self.call(Request::ViewportChange(resized))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
     /// 按树序列出连入文档的 `<iframe>` 元素。
     pub fn frame_elements(&mut self) -> Result<Vec<FrameElement>, String> {
         match self.call(Request::Frames)? {
@@ -1201,6 +1209,7 @@ enum Request {
     Settle,
     AdvanceFrame(u64),
     FireLoad,
+    ViewportChange(bool),
     Frames,
     DispatchLoad(u64),
     NextTimer(u64),
@@ -1654,6 +1663,7 @@ struct Shared {
 struct HostEntry {
     fire_dom_content_loaded: Persistent<Function<'static>>,
     fire_load: Persistent<Function<'static>>,
+    fire_viewport: Option<Persistent<Function<'static>>>,
     dispatch_click: Persistent<Function<'static>>,
     dispatch_focus: Persistent<Function<'static>>,
     dispatch_details: Persistent<Function<'static>>,
@@ -2185,6 +2195,14 @@ impl Worker {
             }
             Request::Steps(count) => self.run_steps(count).map(Reply::Bool),
             Request::Step(index) => self.run_step(index).map(Reply::Bool),
+            Request::ViewportChange(resized) => {
+                let f = self.entry.fire_viewport.clone().ok_or("未启用视口事件")?;
+                self.call_entry(&f, &[if resized { 1. } else { 0. }])?;
+                if self.auto_settle() {
+                    self.settle_timers()?;
+                }
+                Ok(Reply::Count(0))
+            }
             Request::FireLoad => {
                 let load = self.entry.fire_load.clone();
                 self.call_entry(&load, &[]).map(|()| Reply::Count(0))
@@ -3382,10 +3400,27 @@ fn install_shim<'js>(
     let mut source = dom_shim_source(&shared.state.borrow().config);
     // 只组合编译时内置的代码。未启用的会话不分配新增类、闭包或原生桥。
     if shared.state.borrow().config.live_viewport {
-        source = std::borrow::Cow::Owned(source.replace(
-            "/* HOST_VIEWPORT */",
-            "defineAccessor(global, 'devicePixelRatio', () => native.pixelRatio(), undefined);",
-        ));
+        source = std::borrow::Cow::Owned(
+            source
+                .replace("/* HOST_VIEWPORT */", include_str!("viewport_shim.js"))
+                .replace("/* HOST_QUERY */", "observeQuery(this, media);")
+                .replace(
+                    "/* HOST_REMOVE_EMPTY */",
+                    r#"
+                    if (!kept.length) {
+                      mapDelete(map, type);
+                      let active = false;
+                      mapForEach(map, () => { active = true; });
+                      if (!active) mapDelete(listenerMap, target);
+                    }
+                "#,
+                )
+                .replace("/* HOST_VIEWPORT_HOOK */", "fireViewport,")
+                .replace(
+                    "/* HOST_VIEWPORT_ENTRY */",
+                    "fireViewport: webHooks.fireViewport,",
+                ),
+        );
     }
     if shared.state.borrow().config.media_requests {
         source = std::borrow::Cow::Owned(
@@ -3455,6 +3490,13 @@ fn install_shim<'js>(
     let host_entry = HostEntry {
         fire_dom_content_loaded: get_fn("fireDomContentLoaded")?,
         fire_load: get_fn("fireLoad")?,
+        fire_viewport: shared
+            .state
+            .borrow()
+            .config
+            .live_viewport
+            .then(|| get_fn("fireViewport"))
+            .transpose()?,
         dispatch_click: get_fn("dispatchClick")?,
         dispatch_focus: get_fn("dispatchFocus")?,
         dispatch_details: get_fn("dispatchDetails")?,

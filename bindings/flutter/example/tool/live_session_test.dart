@@ -10,6 +10,51 @@ import 'package:fushi_layout/session.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('重排直接发布脚本响应后的帧，重复视图不再通知，实时计时延续', () async {
+    final base = Directory.current.parent.parent.parent.path;
+    final exe = Platform.environment['FL_TEST_EXE'] ??
+        '$base/target/release/examples/fl_view_host${Platform.isWindows ? '.exe' : ''}';
+    final fonts =
+        Platform.environment['FL_TEST_FONTS'] ?? '$base/conformance/fonts';
+    final session = FlSession(await PreviewTransport.start(
+        executable: exe,
+        interactive: true,
+        read: (kind, key, limit) async {
+          if (kind != 'font' || key != 'face.ttf') return null;
+          return File('$fonts/files/NotoSerif.ttf').readAsBytes();
+        }));
+    addTearDown(session.close);
+    const html =
+        '''<!doctype html><style>@font-face{font-family:A;src:url(face.ttf)}
+      body{font:14px A;margin:0}#box{width:50%}</style>
+      <body><div id="box">ready</div><script>
+      const box=document.getElementById("box"),wide=matchMedia("(min-width: 350px)");
+      onresize=()=>{box.textContent="width "+box.offsetWidth;setTimeout(()=>box.textContent+=" done",25)};
+      wide.onchange=e=>{box.textContent+=e.matches?" wide":" narrow";location.href="entry://denied"};
+      </script>''';
+    const small = FlSettings(size: ui.Size(300, 200));
+    const large = FlSettings(size: ui.Size(400, 200), dpr: 2);
+    final first = await session.loadRealtime(html, small);
+    addTearDown(first.image.dispose);
+    final next = await session.reflow(first.version, large);
+    addTearDown(next.image.dispose);
+    expect(next.semantics.single.label, 'width 200 wide');
+    expect(next.timeline?.next, const Duration(milliseconds: 25));
+    expect(next.image.width, 800);
+    await expectLater(session.reflow(first.version, small), throwsStateError);
+    final same = await session.reflow(next.version, large);
+    addTearDown(same.image.dispose);
+    expect(same.version, next.version);
+    expect(same.timeline, next.timeline);
+    final after = await session.tick(same, const Duration(milliseconds: 25));
+    addTearDown(after.image.dispose);
+    expect(after.semantics.single.label, 'width 200 wide done');
+    final back = await session.reflow(after.version, small);
+    addTearDown(back.image.dispose);
+    expect(back.semantics.single.label, 'width 150 narrow');
+    expect(back.timeline?.elapsed, const Duration(milliseconds: 25));
+  });
+
   test('遮罩不抢点击，禁止点选的正文仍可查找', () async {
     final base = Directory.current.parent.parent.parent.path;
     final exe = Platform.environment['FL_TEST_EXE'] ??

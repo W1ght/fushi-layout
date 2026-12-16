@@ -291,17 +291,19 @@ void main() {
           });
       if (comparison != null) {
         fontReads.clear();
-        final probe = await host.send({
-          'protocol': 1,
-          'request': {
-            'op': 'load_resilient',
-            'html': html,
-            'scripts': true,
-            'frame_document': name,
-            'script_preloads': const [jquery],
-            'view': const FlSettings(size: ui.Size(360, 640), dpr: 2).toJson()
-          }
-        });
+        Future<Map<String, dynamic>> probePage() => host.send({
+              'protocol': 1,
+              'request': {
+                'op': 'load_resilient',
+                'html': html,
+                'scripts': true,
+                'frame_document': name,
+                'script_preloads': const [jquery],
+                'view':
+                    const FlSettings(size: ui.Size(360, 640), dpr: 2).toJson()
+              }
+            });
+        final probe = await probePage();
         expect(fontReads, isNotEmpty, reason: name);
         expect(fontReads.toSet().length, fontReads.length, reason: name);
         final stats =
@@ -309,6 +311,50 @@ void main() {
         expect(stats.staticFallback, isFalse, reason: name);
         expect(stats.resourceErrors + stats.permissionDenied, 0, reason: name);
         await comparison.check(file, probe, host);
+        // 交互对照可能已点击过，重新加载同一个页面再做视口往返。
+        final original = await probePage();
+        var current = original;
+        const start = FlSettings(size: ui.Size(360, 640), dpr: 2);
+        const other = FlSettings(size: ui.Size(420, 520), dpr: 1.25);
+        for (final (step, settings) in [start, other, start].indexed) {
+          current = await host.send({
+            'protocol': 1,
+            'request': {
+              'op': 'reflow',
+              'view': settings.toJson(),
+              'version': {
+                'document': current['document'],
+                'revision': current['revision']
+              }
+            }
+          });
+          expect(current['document'], original['document'], reason: name);
+          expect(current['revision'], step, reason: name);
+          expect(current.containsKey('action'), isFalse, reason: name);
+          if (step == 0)
+            expect(current['png'] == original['png'], isTrue, reason: name);
+        }
+        expect(current['semantics'], original['semantics'], reason: name);
+        // 非实时脚本的每个有效重排都是一个任务。两页的计时器仍会向前结算。
+        final settled = switch (name) {
+          'script-clock-cap.html' => '#x{height:768px}#ext{width:120px}',
+          'script-clock-timers.html' =>
+            '#chain{height:100px}#frames{height:30px}#anim{width:200px}#ticks{height:60px}#late{height:50px}#clock{width:50px;height:50px}#tr{width:300px}',
+          _ => null
+        };
+        final expected = settled == null
+            ? original
+            : await host.send({
+                'protocol': 1,
+                'request': {
+                  'op': 'load',
+                  'html': html.replaceFirst(
+                      '</head>', '<style>$settled</style></head>'),
+                  'view': start.toJson()
+                }
+              });
+        expect(expected['png'], isNotNull, reason: name);
+        expect(current['png'] == expected['png'], isTrue, reason: '$name 视口往返');
       }
       final page = await load('load_resilient');
       expect(page['png'], isA<String>().having((v) => v.isNotEmpty, '非空', true),

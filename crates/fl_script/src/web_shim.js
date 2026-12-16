@@ -1120,6 +1120,7 @@ function installWebApis(api) {
       if (token !== recordToken) throw new NativeTypeError('Illegal constructor');
       defineMethod(this, '_media', media);
       this.onchange = null;
+      /* HOST_QUERY */
     }
     get media() {
       return this._media;
@@ -4440,6 +4441,7 @@ function installWebApis(api) {
 
   return {
     __proto__: null,
+    /* HOST_VIEWPORT_HOOK */
     preActivation,
     postActivation,
     clickElement,

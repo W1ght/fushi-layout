@@ -91,6 +91,20 @@ Set-Location bindings/flutter/example
 flutter test --no-pub -r expanded tool/diagnostics_test.dart
 ```
 
+## 窗口变化与媒体查询
+
+通过 `FlSession.reflow` 提交新视图。交互主文档的窗口和媒体查询监听器在同一帧内响应。实时页面继续使用回复里的 timeline。重排失败时保留上一张图，脚本出错后需重新加载才可继续交互。
+
+从仓库根目录复跑，FL_CHROME 指向已准备好的 Chrome 可执行文件。媒体查询用例按 Chrome 每步匹配值验证通知次数。不同设备的指针和悬停能力另列。
+
+```powershell
+$env:FL_CHROME = $env:CHROME
+cargo test --locked -p fl_host --test viewport -- --include-ignored
+cargo build --locked --release -p fl_host --example fl_view_host
+Set-Location bindings/flutter/example
+flutter test --no-pub -r expanded tool/media_change_test.dart tool/live_session_test.dart
+```
+
 ## 实时时钟
 
 在主界面选择“实时时钟”查看日出。云层由 CSS 关键帧驱动。600 毫秒后 setTimeout 改变类名，触发太阳、天空和湖面的过渡。可以暂停、继续和重播。画面由 Rust 端渲染，Flutter 负责显示和计时。

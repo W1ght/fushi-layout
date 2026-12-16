@@ -1,0 +1,201 @@
+use fl_host::{
+    endpoint::{Endpoint, Reply, PROTOCOL},
+    Error, ResourceKind, ResourceProvider,
+};
+use serde_json::{json, Value};
+use std::{process::Command, sync::Arc};
+
+struct Assets;
+impl ResourceProvider for Assets {
+    fn read(&self, kind: ResourceKind, key: &str, _: u64) -> Option<Vec<u8>> {
+        (kind == ResourceKind::Font && key == "a.woff")
+            .then(|| include_bytes!("../../fl_engine/tests/corpus/assets/ahem.woff").to_vec())
+    }
+}
+fn call(host: &mut Endpoint, request: Value) -> Result<Reply, Error> {
+    host.dispatch(PROTOCOL, &serde_json::to_vec(&request).unwrap())
+}
+fn settings([width, height, dpr]: [u32; 3]) -> Value {
+    json!({"width":width,"height":height,"dpr":dpr,"font_size":16,"theme":"light","writing_mode":"horizontal-tb"})
+}
+fn version(page: &Reply) -> Value {
+    json!({"document":page.metadata["document"],"revision":page.metadata["revision"]})
+}
+fn label(page: &Reply) -> &str {
+    page.metadata["semantics"][0]["label"].as_str().unwrap()
+}
+fn load(host: &mut Endpoint, op: &str, html: &str) -> Reply {
+    call(
+        host,
+        json!({"op":op,"html":html,"view":settings([300,200,1])}),
+    )
+    .unwrap()
+}
+fn resize(host: &mut Endpoint, page: &Reply, axes: [u32; 3]) -> Result<Reply, Error> {
+    call(
+        host,
+        json!({"op":"reflow","view":settings(axes),"version":version(page)}),
+    )
+}
+
+const CASE: &str = include_str!("viewport.html");
+const VIEWS: [[u32; 3]; 8] = [
+    [300, 200, 1],
+    [400, 200, 2],
+    [400, 200, 2],
+    [410, 210, 2],
+    [410, 210, 3],
+    [400, 210, 1],
+    [300, 200, 1],
+    [400, 200, 1],
+];
+fn replay() -> Vec<String> {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let mut page = load(&mut host, "load_interactive", CASE);
+    let mut logs = vec![label(&page).to_owned()];
+    for (i, &axes) in VIEWS.iter().enumerate().skip(1) {
+        let next = resize(&mut host, &page, axes).unwrap();
+        let changed = VIEWS[i - 1] != axes;
+        assert_eq!(
+            next.metadata["revision"],
+            page.metadata["revision"].as_u64().unwrap() + u64::from(changed)
+        );
+        assert_eq!(next.metadata["document"], page.metadata["document"]);
+        assert!(next.metadata.get("action").is_none());
+        if changed {
+            assert!(matches!(resize(&mut host, &page, axes), Err(Error::Stale)));
+        }
+        logs.push(label(&next).to_owned());
+        page = next;
+    }
+    logs
+}
+
+#[test]
+fn resize_dispatches_only_breakpoint_crossings_in_creation_order() {
+    let rows = replay();
+    assert_eq!(rows[0], "start");
+    assert_eq!(rows[1], rows[2]);
+    assert_eq!(rows[3], rows[4]);
+    assert_eq!(rows.last().unwrap(),"start|r400,200,200,1|w1,1,1|once|d1,2|r410,210,205,1|r400,210,200,1|d0,1|r300,200,150,0|w0,1,1|r400,200,200,1|w1,1,1");
+}
+
+#[test]
+fn dpr_only_change_updates_media_without_resize() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let first = load(&mut host, "load_interactive", CASE);
+    let dense = resize(&mut host, &first, [300, 200, 2]).unwrap();
+    assert_eq!(label(&dense), "start|d1,2");
+    let plain = resize(&mut host, &dense, [300, 200, 1]).unwrap();
+    assert_eq!(label(&plain), "start|d1,2|d0,1");
+}
+
+#[test]
+fn resize_keeps_realtime_deadlines_and_cannot_activate_links() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let page=load(&mut host,"load_realtime",&format!("{CASE}<script>addEventListener('resize',()=>{{location.href='entry://blocked';setTimeout(()=>record('timer'),25)}})</script>"));
+    let next = resize(&mut host, &page, [310, 200, 1]).unwrap();
+    assert!(next.metadata.get("action").is_none());
+    assert_eq!(next.metadata["timeline"]["next_ms"], 25);
+    let after = call(
+        &mut host,
+        json!({"op":"tick","version":version(&next),"elapsed_ms":25}),
+    )
+    .unwrap();
+    assert_eq!(label(&after), "start|r310,200,155,0|timer");
+}
+
+#[test]
+fn listener_failure_preserves_prior_bitmap_and_version() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let page = load(
+        &mut host,
+        "load_interactive",
+        &format!("{CASE}<script>wide.onchange=()=>{{throw Error('private')}}</script>"),
+    );
+    assert!(matches!(
+        resize(&mut host, &page, [400, 200, 1]),
+        Err(Error::Render(_))
+    ));
+    let old = call(&mut host, json!({"op":"frame","version":version(&page)})).unwrap();
+    assert_eq!(old.png, page.png);
+}
+
+#[test]
+#[ignore = "需提供 FL_CHROME 和 Node"]
+fn chrome_viewport_log() {
+    let output = Command::new("node")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/viewport.mjs"))
+        .arg(serde_json::to_string(&VIEWS).unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected: Vec<(String, u32, bool)> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(expected.len(), VIEWS.len());
+    for ((log, axes), (reference, dpr, dense)) in replay().iter().zip(VIEWS).zip(expected) {
+        assert_eq!(log, &reference, "{axes:?}");
+        assert_eq!((dpr, dense), (axes[2], axes[2] >= 2));
+    }
+}
+
+#[test]
+fn changes_are_snapshotted_and_handlers_can_replace_or_remove_each_other() {
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let html = r#"<!doctype html><style>@font-face{font-family:A;src:url(a.woff)}body{font-family:A;font-size:8px}</style>
+    <body><div id=log>start</div><script>
+    const log=document.getElementById('log');
+    const a=matchMedia('(min-width: 350px)'),b=matchMedia('(min-width: 350px)');
+    for(let i=0;i<550;i++)matchMedia('(min-width: '+i+'px)');
+    onresize=e=>{if(e instanceof UIEvent && e.view===window && e.target===window) log.textContent+='R'};
+    a.onchange=()=>{log.textContent+='bad'};
+    a.onchange=e=>{
+      if(e instanceof MediaQueryListEvent && !e.bubbles && !e.cancelable && e.target===a)log.textContent+='A';
+      b.onchange=null;
+      a.onchange=null;
+      matchMedia('(min-width: 350px)').onchange=()=>{log.textContent+='C'};
+    };
+    b.onchange=()=>{log.textContent+='bad'};
+    b.addListener(()=>{log.textContent+='B'});
+    </script>"#;
+    let page = load(&mut host, "load_interactive", html);
+    let large = resize(&mut host, &page, [400, 200, 1]).unwrap();
+    assert_eq!(label(&large), "startRAB");
+    let small = resize(&mut host, &large, [300, 200, 1]).unwrap();
+    assert_eq!(label(&small), "startRABRBC");
+}
+
+#[test]
+fn inactive_queries_are_collectable_while_listeners_stay_live() {
+    let mut js = fl_script::ScriptSession::new(
+        "<body></body>",
+        fl_script::ScriptConfig {
+            live_viewport: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let observed = js
+        .eval_script(
+            r#"
+    function probe(active) {
+      let query=matchMedia('(min-width: 300px)');
+      const weak=new WeakRef(query);
+      const listener=()=>{};
+      query.addListener(listener);
+      if (!active) query.removeListener(listener);
+      query=null;
+      return weak;
+    }
+    const gone=probe(false),kept=probe(true);
+    const make=[];
+    for(let i=0;i<50000 && gone.deref()!==undefined;i++)make.push({i});
+    String(gone.deref()===undefined && kept.deref()!==undefined)
+    "#,
+        )
+        .unwrap();
+    assert_eq!(observed, "true");
+}

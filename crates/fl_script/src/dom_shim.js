@@ -408,6 +408,7 @@ function installDom(global, native, options) {
       else e.removed = true;
     }
     mapSet(map, type, kept);
+    /* HOST_REMOVE_EMPTY */
   }
 
   function invokeTargetListeners(target, event, capturePhase) {
@@ -3734,6 +3735,7 @@ function installDom(global, native, options) {
   // （选择器匹配在 Rust 侧完成）。
   const originalDispatch = EventTarget.prototype.dispatchEvent;
   return {
+    /* HOST_VIEWPORT_ENTRY */
     fireDomContentLoaded() {
       readyStateValue = 'interactive';
       reflectApply(originalDispatch, documentNode, [

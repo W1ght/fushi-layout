@@ -261,8 +261,12 @@ impl Endpoint {
                 value,
             } => self.interact(version, x, y, Some(value)),
             Request::Reflow { version, view } => {
-                self.session
-                    .reflow_with(version, view.checked()?, Self::frame)
+                let view = view.checked()?;
+                if matches!(self.scripts, Scripts::Running(..)) {
+                    self.reflow_interactive(version, view)
+                } else {
+                    self.session.reflow_with(version, view, Self::frame)
+                }
             }
             Request::Scroll {
                 version,

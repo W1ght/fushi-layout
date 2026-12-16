@@ -362,8 +362,19 @@ final class FlSession {
         }
       });
 
+  /// 脚本响应视口变化后一次发布结果。相同设置可保留原修订号。
   Future<FlRaster> reflow(FlVersion v, FlSettings view) =>
-      _render({'op': 'reflow', 'version': _version(v), 'view': view.toJson()});
+      _render({'op': 'reflow', 'version': _version(v), 'view': view.toJson()},
+          validate: (page, data) {
+        if (page.version.document != v.document ||
+            (page.version.revision != v.revision &&
+                page.version.revision != v.revision + 1) ||
+            page.size != view.size ||
+            page.dpr != view.dpr ||
+            data.containsKey('action')) {
+          throw const FormatException('重排回复的版本、视口或动作无效');
+        }
+      });
 
   Future<FlRaster> scrollTo(FlVersion v, ui.Offset offset) => _render(
       {'op': 'scroll', 'version': _version(v), 'x': offset.dx, 'y': offset.dy});

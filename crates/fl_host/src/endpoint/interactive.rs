@@ -243,6 +243,22 @@ impl Endpoint {
         Ok((parsed, Scripts::Running(Box::new(page), timeline), reads))
     }
 
+    pub(super) fn reflow_interactive(
+        &mut self,
+        version: Version,
+        view: View,
+    ) -> Result<Reply, Error> {
+        let current = self.session.snapshot(version)?;
+        if current.view == view {
+            return Self::frame(current);
+        }
+        let resized = current.view.width != view.width || current.view.height != view.height;
+        self.event(version, false, None, Some(view), |js| {
+            js.fire_viewport(resized)?;
+            Ok(true)
+        })
+    }
+
     pub(super) fn tick(&mut self, version: Version, elapsed_ms: u64) -> Result<Reply, Error> {
         let current = self.session.snapshot(version)?;
         let Scripts::Running(_, Some(t)) = &self.scripts else {
@@ -254,7 +270,7 @@ impl Endpoint {
         if elapsed_ms == t.elapsed_ms {
             return Self::frame(current);
         }
-        self.event(version, false, Some(elapsed_ms), |_| Ok(true))
+        self.event(version, false, Some(elapsed_ms), None, |_| Ok(true))
     }
 
     pub(super) fn scroll_interactive(
@@ -273,7 +289,7 @@ impl Endpoint {
         if offset == g.viewport_scroll {
             return Self::frame(current);
         }
-        self.event(version, false, None, |js| {
+        self.event(version, false, None, None, |js| {
             js.scroll_to(offset).map(|_| true)
         })
     }
@@ -328,7 +344,7 @@ impl Endpoint {
         if verified.as_deref() != Some(path.as_str()) {
             return Err(Error::InvalidPoint);
         }
-        self.event(version, value.is_none(), None, |js| match value {
+        self.event(version, value.is_none(), None, None, |js| match value {
             Some(value) => js.set_value(&selector, &value),
             None => js.click(&selector),
         })
@@ -339,10 +355,17 @@ impl Endpoint {
         version: Version,
         activated: bool,
         advance: Option<u64>,
+        target: Option<View>,
         run: impl FnOnce(&mut ScriptSession) -> Result<bool, String>,
     ) -> Result<Reply, Error> {
         let current = self.session.snapshot(version)?;
         let g = &current.layout.script_geometry;
+        let view = target.as_ref().unwrap_or(&current.view);
+        let offset = if current.view.writing_mode == view.writing_mode {
+            g.viewport_scroll
+        } else {
+            [0.; 2]
+        };
         // 脚本执行后若绘制失败，保留旧快照并停用已发生变更的脚本会话。
         let Scripts::Running(mut page, mut timeline) =
             std::mem::replace(&mut self.scripts, Scripts::Ready)
@@ -353,15 +376,11 @@ impl Endpoint {
         let reads = sync_layout(
             js,
             &self.session.current(version)?.root,
-            &current.view,
+            view,
             version.document,
         )?;
-        js.sync_viewport(
-            [current.view.width, current.view.height],
-            g.viewport_scroll_range,
-            g.viewport_scroll,
-        )
-        .map_err(failed)?;
+        js.sync_viewport([view.width, view.height], g.viewport_scroll_range, offset)
+            .map_err(failed)?;
         if !run(js).map_err(failed)? {
             return Err(Error::InvalidRequest);
         }
@@ -374,7 +393,7 @@ impl Endpoint {
         if !activated && !actions.is_empty() {
             return Err(Error::InvalidRequest);
         }
-        let mut reply = publish(&mut self.session, version, &mut page, &reads)?;
+        let mut reply = publish(&mut self.session, version, &mut page, &reads, target)?;
         if let Some(action) = actions.first() {
             reply.metadata["action"] = match action {
                 HostAction::PlaySound(key) => json!({"kind":"sound","target":key}),
@@ -392,6 +411,7 @@ fn publish(
     version: Version,
     page: &mut Page,
     reads: &ScriptReads,
+    target: Option<View>,
 ) -> Result<Reply, Error> {
     let doc = session.current(version)?;
     let next = Version {
@@ -408,7 +428,7 @@ fn publish(
     let snapshot = crate::render(
         &parsed,
         &root,
-        doc.snapshot.view.clone(),
+        target.unwrap_or_else(|| doc.snapshot.view.clone()),
         next,
         [0., 0.],
         doc.snapshot.rasters.clone(),

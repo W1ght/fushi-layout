@@ -154,3 +154,16 @@ Windows x64 桌面桥，Chrome 158.0.8127.88。沿用第十批三个锁定字体
 相同 4 份字体和 128 MiB 传输上限，比较先接入同步布局的中间构建与共用缓存的最终构建。每个进程先预热一次，再交替顺序测三轮，取资源传输字节数中位数。10 个有同步排版的差异页，字体读取从每页 8 次降为 4 次。dom-api-layout-batch 总传输从 58,823,142 降至 29,461,110 字节。只读媒体查询的 media-queries-match-media 两版均为 4 次、29,451,874 字节。未测移动端延迟和峰值内存。
 
 最终 Windows 确定性清单 11,556 项和 Windows Skia 三组矩阵 3,555 项逐项与 dddc6a5 一致。预检未取得 main 的 Windows 摘要，不能据此确认跨平台或相对 main 一致。
+
+## 第十三批验证（视口变化事件）
+
+Windows x64，Chrome 158。见 [Rust 端点测试](../crates/fl_host/tests/viewport.rs)、[Flutter 媒体查询](../bindings/flutter/example/tool/media_change_test.dart)与[复跑步骤](../bindings/flutter/README.md)。
+
+- 在同一页面依次提交 8 个视图状态，比较 Chrome 经过两个动画帧后的事件日志和 Rust 端点返回的文本。首次加载、宽高变化、重复提交、监听器顺序、单次监听和移除均符合预期。只改变 DPR 且不跨阈值时没有额外通知。
+- 单独将 DPR 从 1 改到 2 再恢复、宽高不变。宿主立即派发对应的分辨率查询变化。Chrome 设备模拟在单独改变 DPR 时可读到新值，但本机测试未立即收到相同通知。此项只验证宿主行为，未计作事件顺序一致。
+- 从原创 media-queries-match-media 页面读取 57 条查询，在 7 个视图下逐步比较。以 Chrome 前后两次查询值是否改变为依据，宿主的 48 次变化逐项匹配。Windows Chrome 能看到鼠标，默认引擎沿用无指针对照环境。5 条查询各有 7 个不同结果，涉及 hover、hover: hover、any-hover: none、pointer: fine 和 pointer: none。其余 364 项一致。此项没有比较 Chrome 实际派发的事件数量。
+- 在监听器中替换、撤销、创建监听器，并验证被移除的查询可回收。实时会话在重排后 25 ms 触发计时器，旧版本被拒绝。窗口事件不能产生导航动作。脚本异常时原帧逐字节保留。
+
+设置 FL_TEST_MDX_REFERENCE 后，[59 页视口往返](../bindings/flutter/example/tool/diagnostics_test.dart)依次重复初始 360 × 640、DPR 2 设置，切换至 420 × 520、DPR 1.25，再恢复初始视图。重复设置未改变版本和像素，两个有效重排各增加一次修订，未产生用户动作。恢复后的语义节点与初始帧相同，57 页 PNG 与原图相同。另两页持续运行计时器。script-clock-cap 的蓝条高度在两次结算后为 768 px，script-clock-timers 的间隔计数为 60、延时色块高度为 50 px。两页分别与手写静态终态逐字节相同。
+
+覆盖主文档与 Windows 开发桥。尚未验证移动端旋转、子框架视口通知和真实输入设备能力。
