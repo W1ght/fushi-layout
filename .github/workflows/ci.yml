@@ -431,6 +431,10 @@ jobs:
             --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -n 1)
           test -n "$exe"
           echo "SCRIPT_TESTS=$exe" >> "$GITHUB_ENV"
+          lifecycle=$(cargo test --locked --release --target x86_64-linux-android -p fl_ffi --test lifecycle --no-run \
+            --message-format=json | jq -r 'select(.executable != null and .target.name == "lifecycle") | .executable')
+          test -f "$lifecycle"
+          echo "FL_LIFECYCLE_TESTS=$lifecycle" >> "$GITHUB_ENV"
       - name: 启用 KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

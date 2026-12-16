@@ -364,6 +364,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fl_ffi"
+version = "0.1.0"
+dependencies = [
+ "fl_host",
+ "serde_json",
+]
+
+[[package]]
 name = "fl_host"
 version = "0.1.0"
 dependencies = [
