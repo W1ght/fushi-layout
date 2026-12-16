@@ -278,6 +278,31 @@ final class FlSession {
         }
       });
 
+  /// 连续阅读退出时取正文顺序上第一个首字素中心可见的单位。
+  /// 无正文时返回 null，调用方应保留上次可信记录。
+  Future<FlChapterPoint?> firstVisibleUnit(FlRaster page) => _serial(() async {
+        final current = _chapter;
+        if (current == null || current.document != page.version.document) {
+          throw StateError('当前帧不属于静态章节');
+        }
+        final data = await _send({
+          'op': 'first_visible_unit',
+          'version': _version(page.version),
+        });
+        if (_readVersion(data) != page.version ||
+            data['chapter'] != current.key ||
+            !data.containsKey('point')) throw const FormatException('退出定位回复无效');
+        final raw = data['point'];
+        if (raw == null) return null;
+        if (raw case {'unit': int unit}
+            when unit >= 0 && unit < current.units) {
+          final point = FlChapterPoint._read(current.key, unit, raw);
+          if ((ui.Offset.zero & page.size).contains(point.rect.center))
+            return point;
+        }
+        throw const FormatException('退出定位越界');
+      });
+
   Future<List<FlChapterPoint>> chapterPoints(
       FlVersion version, List<int> units) {
     final offsets = List<int>.of(units);

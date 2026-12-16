@@ -84,6 +84,9 @@ enum Request {
         units: usize,
         entry: Option<String>,
     },
+    FirstVisibleUnit {
+        version: Version,
+    },
     ChapterPoints {
         version: Version,
         offsets: Vec<usize>,
@@ -255,6 +258,7 @@ impl Endpoint {
                 units,
                 entry,
             } => self.load_chapter(&html, view.checked()?, chapter, units, entry),
+            Request::FirstVisibleUnit { version } => self.first_visible_unit(version),
             Request::ChapterPoints { version, offsets } => self.chapter_points(version, &offsets),
             Request::RestoreProgress {
                 version,

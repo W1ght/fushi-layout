@@ -199,3 +199,30 @@ fn progress_uses_parent_start_and_skips_hidden_text_only_for_estimates() {
         Err(Error::InvalidRange)
     ));
 }
+
+#[test]
+fn exit_probe_uses_current_view_and_never_invents_a_position() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(
+        &mut host,
+        chapter(
+            &format!(
+                "<aside style='height:300px'></aside><p hidden>skip</p>{}",
+                "<p>word</p>".repeat(20)
+            ),
+            21,
+        ),
+    )
+    .unwrap();
+    let probe = |h: &mut Endpoint, p: &Reply| {
+        call(h, json!({"op":"first_visible_unit","version":version(p)}))
+    };
+    let empty = probe(&mut host, &page).unwrap();
+    assert!(empty.metadata.get("point").unwrap().is_null());
+    assert!(empty.png.is_empty());
+    let moved = progress(&mut host, &page, 5000).unwrap();
+    assert!(matches!(probe(&mut host, &page), Err(Error::Stale)));
+    let current = probe(&mut host, &moved).unwrap();
+    assert_eq!(version(&current), version(&moved));
+    assert_eq!(current.metadata["point"], locate(&mut host, &moved, 11));
+}

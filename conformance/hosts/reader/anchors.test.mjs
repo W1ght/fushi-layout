@@ -1,7 +1,31 @@
 // 位置对照按 DOM 路径、文本节点和 UTF-16 字素起点判断，不能搜索同字代替。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { anchorExpression, compareStudy, validBookmarks } from './anchors.mjs';
+import { anchorExpression, compareStudy, validBookmarks, resumeBoot, restoredFromDisk } from './anchors.mjs';
+
+test('冷启动只接受有效正文偏移，保留原脚本的章节设置', () => {
+  const config = { viewMode: 'continuous', initialCharOffset: -1, initialCharOffsetEnd: -1,
+    initialProgress: 0, initialFragment: null, textMap: { count: 80 } };
+  const make = (overrides = {}) => 'window.__fushiReaderConfig = ' + JSON.stringify({ ...config, ...overrides }) +
+    ';window.__fushiEngine.install(window.__fushiReaderConfig);';
+  assert.equal(resumeBoot(make(), 60, 80), make({ initialCharOffset: 60 }));
+  for (const v of [-1, 0, 80, 1.5, '1', null]) assert.throws(() => resumeBoot(make(), v, 80));
+  for (const change of [{ initialCharOffset: 10 }, { viewMode: 'paged' }, { initialFragment: 'x' }]) {
+    assert.throws(() => resumeBoot(make(change), 60, 80));
+  }
+});
+
+test('旧阅读器须在首次恢复时命中原节点和可见字素', () => {
+  const record = { unit: 8, node: 3, path: '1/2', offset: 4 };
+  const point = { ...record, index: 8, drawn: true, visible: true };
+  const live = { total: 20, points: [point], mismatch: false };
+  assert.ok(restoredFromDisk(record, live, 20));
+  for (const change of [{ index: 0 }, { path: '2/1' }, { node: 2 }, { offset: 3 }, { visible: false }, { drawn: false }]) {
+    assert.ok(!restoredFromDisk(record, { ...live, points: [{ ...point, ...change }] }, 20));
+  }
+  assert.ok(!restoredFromDisk(record, { ...live, mismatch: true }, 20));
+  assert.ok(!restoredFromDisk(record, live, 21));
+});
 
 function fixture() {
   const anchors = [[0, 0x20000], [1, 0x6c34], [2, 0x6c34]];

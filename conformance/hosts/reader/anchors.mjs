@@ -15,8 +15,30 @@ export function validBookmarks(records, total, continuous) {
   });
 }
 
-/** @param {number[]} offsets @param {boolean} [continuous] */
-export function anchorExpression(offsets, continuous = false) {
+/** 只替换原阅读器启动配置中的精确偏移，不在加载后再补一次定位。
+ * @param {string} boot @param {number} unit @param {number} total */
+export function resumeBoot(boot, unit, total) {
+  const prefix = 'window.__fushiReaderConfig = ';
+  const suffix = ';window.__fushiEngine.install(window.__fushiReaderConfig);';
+  if (!Number.isSafeInteger(unit) || unit <= 0 || !Number.isSafeInteger(total) || unit >= total ||
+      !boot.startsWith(prefix) || !boot.endsWith(suffix)) throw new Error('重开参数不合法');
+  const config = JSON.parse(boot.slice(prefix.length, -suffix.length));
+  if (config.viewMode !== 'continuous' || config.initialCharOffset !== -1 ||
+      config.initialCharOffsetEnd !== -1 || config.initialFragment !== null ||
+      config.initialProgress !== 0) throw new Error('重开参考须从原始连续阅读配置启动');
+  return prefix + JSON.stringify({ ...config, initialCharOffset: unit }) + suffix;
+}
+
+/** @param {any} record @param {any} live @param {number} total */
+export function restoredFromDisk(record, live, total) {
+  const p = live?.points?.[0];
+  return live?.total === total && live.mismatch === false && live.points?.length === 1 &&
+    p?.visible === true && p.drawn === true && p.index === record.unit &&
+    p.path === record.path && p.node === record.node && p.offset === record.offset;
+}
+
+/** @param {number[]} offsets @param {boolean} [continuous] @param {boolean} [initialOnly] */
+export function anchorExpression(offsets, continuous = false, initialOnly = false) {
   if (!Array.isArray(offsets) || offsets.length > 64 ||
       offsets.some((v, i) => !Number.isSafeInteger(v) || v < 0 || (i && v <= offsets[i - 1]))) {
     throw new Error('阅读位置样本无效');
@@ -53,6 +75,7 @@ export function anchorExpression(offsets, continuous = false) {
     };
     reader.buildNodeOffsets();
     const points = offsets.map(locate);
+    if (${initialOnly === true}) return {total, points, mismatch: window.__flCalls.includes('onTextMapMismatch')};
     const visits = [];
     if (offsets.length) {
       for (const n of [0, Math.floor(offsets.length / 2), offsets.length - 1, 0]) {

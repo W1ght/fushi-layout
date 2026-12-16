@@ -254,6 +254,47 @@ impl Endpoint {
         Ok(reply)
     }
 
+    // 连续阅读退出探针。只索引当前视口内的字素，再按正文顺序选取
+    // 第一个有可见首字素的学习单位。没有正文时不伪造章首或末次点击。
+    pub(super) fn first_visible_unit(&self, version: Version) -> Result<Reply, Error> {
+        let doc = self.session.current(version)?;
+        let index = doc.chapter.as_ref().ok_or(Error::InvalidRequest)?;
+        let s = &doc.snapshot;
+        let visible: std::collections::HashSet<_> = s
+            .text
+            .body
+            .spans
+            .iter()
+            .filter(|span| {
+                span.rects
+                    .iter()
+                    .find(|r| r.width > 0. && r.height > 0.)
+                    .is_some_and(|r| {
+                        (0. ..s.view.width).contains(&(r.x + r.width / 2.))
+                            && (0. ..s.view.height).contains(&(r.y + r.height / 2.))
+                    })
+            })
+            .map(|span| {
+                (
+                    span.source.path.as_str(),
+                    span.source.node_index,
+                    span.source.offset,
+                )
+            })
+            .collect();
+        let unit = index.units.iter().position(|u| {
+            s.text
+                .paths
+                .get(&u.parent)
+                .is_some_and(|p| visible.contains(&(p.as_str(), u.node, u.start)))
+        });
+        let point = unit.map(|i| index.point(s, i)).transpose()?;
+        Ok(Reply {
+            metadata: json!({"document":version.document,"revision":version.revision,"chapter":index.key,"point":point}),
+            png: vec![],
+        })
+    }
+
     pub(super) fn chapter_points(
         &self,
         version: Version,

@@ -64,6 +64,22 @@ flutter test --no-pub -r expanded tool/chapter_test.dart
 
 检查 render、baseline、anchor-map 的版本一致后，逐项比较原生首码点、Fushi 阅读器 DOM 坐标和 fl_host 返回的字素。首个视图保存的定位记录跨视图复用。每次恢复后再用字素中心点点击，确认仍映射到同一学习单位。另以 2500、5000、7500、9899 为归一化旧进度，在 Chrome 的同一阅读器会话中调用 findNodeAtProgress 和 restoreProgress。按顺序重放到 Flutter，比较目标节点的首个学习单位、路径和节点序号。Chrome 窗口滚动取整，连续阅读实测要求两端滚动向量差的长度不超过 0.5 CSS px。没有目标时两端都须保持原位。分页定格组不计入连续阅读。
 
+### 旧书签与阅读位置往返
+
+从仓库根目录开始。先完成上面两本原创 EPUB 的 prepare、render、baseline 和 anchors。Fushi 检出须有可用的 Flutter 工作区和 heavy.dart 调度器，环境变量与 prepare 相同。
+
+```powershell
+cargo build --locked --release -p fl_host --example fl_view_host
+node conformance/hosts/reader/host.mjs roundtrip --codehibiki $env:FUSHI_REPO --out conformance/out/reader-study --chrome $env:CHROME
+```
+
+1. 本机经 Fushi 的调度器运行 [Flutter 测试](dart/reader_roundtrip_test.dart)。每种组合建立独立临时 SQLite 库，按 Fushi 的 v127 迁移测试构造旧书签列和用户版本。只用第二本原创书的两个长章，不传入任何个人数据库。
+2. 用原应用的书签逻辑读出 50% 的旧进度，在手机尺寸的横排或竖排窗口恢复，沿阅读方向滚动 160 CSS px。调用退出探针，在 Fushi 的 600 ms 预算内读取实际可见位置。用该学习单位序号除以正文总数作为分数输入，交给原应用的保存参数函数和进度会话写入，同时新增一条精确书签，保留旧记录。
+3. 关闭进程和库。重新读取进度及两条书签，使用相反书写方向的桌面尺寸窗口恢复，核对首码点、学习单位、DOM 坐标和点击。每次启动 Chrome 新页面时只替换原配置的 initialCharOffset，等待原阅读器恢复完成，在任何二次定位之前核对可见性和 DOM 坐标。
+4. 输出目录内的 `reopen-<批次号>.log`、`reopen-<批次号>.json` 和 `reopen-<批次号>-check.json` 仅供本地使用。最后一份必须是本次运行结果且 complete 为 true、passed 为 4。仅重放已成功的数据库阶段可给 anchors 加 `--reopen <批次号>`。渲染版本或原始导出批次不一致会拒绝重放。
+
+该测试调用真实进度仓和阅读器脚本，使用独立 Flutter 测试进程与 Chrome。应用导航、系统 WebView、进程被强制终止、跨设备同步和原生分页还需单独验收。
+
 ## 原生分页验收草案
 
 本节梳理 [#44](https://github.com/hajisensai/fushi-layout/issues/44) 的行为约束。下表的输出是测试要求，尚未更改公共转储契约。断点规则、引擎实现与对照方式的完整规范见 [docs/pagination.md](../../../docs/pagination.md)。
