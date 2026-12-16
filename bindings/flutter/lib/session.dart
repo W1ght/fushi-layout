@@ -95,6 +95,7 @@ final class FlSession {
   final int retainedBytes;
   final Map<ui.Offset, ui.Image> _frames = {};
   int? _document;
+  ({int document, String key, int units, String mode})? _chapter;
   int? _generation;
   int _bytes = 0;
 
@@ -228,6 +229,23 @@ final class FlSession {
               FlRaster.fromFrame(_readVersion(data), image, data);
           validate?.call(page, data);
           _remember(page, data['generation'] as int?);
+          if (_chapter?.document != page.version.document) _chapter = null;
+          if (request['op'] == 'load_chapter') {
+            _chapter = (
+              document: page.version.document,
+              key: request['chapter'] as String,
+              units: request['units'] as int,
+              mode: request['view']['writing_mode'] as String
+            );
+          } else if (request['op'] == 'reflow' && _chapter != null) {
+            final c = _chapter!;
+            _chapter = (
+              document: c.document,
+              key: c.key,
+              units: c.units,
+              mode: request['view']['writing_mode'] as String
+            );
+          }
           return page;
         } catch (_) {
           image.dispose();
@@ -238,6 +256,126 @@ final class FlSession {
   /// 位图由调用者持有。应用只应在成功换帧后释放旧图。
   Future<FlRaster> load(String html, FlSettings view) =>
       _render({'op': 'load', 'html': html, 'view': view.toJson()});
+
+  /// 仅加载静态正文。单位总数与净化后的章节不符时拒绝替换当前帧。
+  Future<FlRaster> loadChapter(String html, FlSettings view,
+          {required String chapter, required int units, String? entry}) =>
+      _render({
+        'op': 'load_chapter',
+        'html': html,
+        'view': view.toJson(),
+        'chapter': chapter,
+        'units': units,
+        if (entry != null) 'entry': entry
+      }, validate: (page, data) {
+        if (page.version.revision != 0 ||
+            page.timeline != null ||
+            data['units'] != units ||
+            data.containsKey('action') ||
+            page.size != view.size ||
+            page.dpr != view.dpr) {
+          throw const FormatException('章节首帧无效');
+        }
+      });
+
+  Future<List<FlChapterPoint>> chapterPoints(
+      FlVersion version, List<int> units) {
+    final offsets = List<int>.of(units);
+    if (offsets.isEmpty || offsets.length > 64 || offsets.any((n) => n < 0)) {
+      throw ArgumentError('每批需提供 1 到 64 个非负学习单位序号');
+    }
+    return _serial(() async {
+      final data = await _send({
+        'op': 'chapter_points',
+        'version': _version(version),
+        'offsets': offsets
+      });
+      if (_readVersion(data) != version) throw StateError('已过期的章节位置');
+      final points = data['points'];
+      final key = data['chapter'];
+      if (key is! String || points is! List || points.length != offsets.length)
+        throw const FormatException('章节位置回复不完整');
+      return [
+        for (var i = 0; i < points.length; i++)
+          FlChapterPoint._read(key, offsets[i], points[i])
+      ];
+    });
+  }
+
+  Future<({FlRaster page, FlChapterPoint point})> restoreAnchor(
+      FlVersion version, FlChapterAnchor anchor) async {
+    late final FlChapterPoint point;
+    final page = await _render({
+      'op': 'restore_anchor',
+      'version': _version(version),
+      'anchor': anchor.toJson()
+    }, validate: (page, data) {
+      point = FlChapterPoint._read(anchor.chapter, anchor.unit, data['point']);
+      if (page.version.document != version.document ||
+          (page.version.revision != version.revision &&
+              page.version.revision != version.revision + 1) ||
+          data['chapter'] != anchor.chapter ||
+          point.anchor.codePoint != anchor.codePoint ||
+          !point.rect.overlaps(ui.Offset.zero & page.size) ||
+          page.timeline != null ||
+          data.containsKey('action')) {
+        throw const FormatException('恢复位置未落在当前章节视口');
+      }
+    });
+    return (page: page, point: point);
+  }
+
+  /// 旧书签不含首码点。调用方须先核对书籍和书脊，近似位置不能用于删除书签。
+  Future<({FlRaster page, FlBookmarkLanding landing, FlChapterPoint? point})>
+      restoreBookmark(FlRaster page,
+          {required String chapter,
+          required int charOffset,
+          required int normCharOffset}) async {
+    final current = _chapter;
+    if (current == null ||
+        current.document != page.version.document ||
+        current.key != chapter) {
+      throw StateError('书签不属于当前章节');
+    }
+    final precise = charOffset >= 0;
+    final progress = normCharOffset.clamp(0, 10000);
+    final invalid = precise && charOffset > 0 && charOffset >= current.units;
+    if (invalid || charOffset == 0 || (!precise && progress == 0)) {
+      return (
+        page: await scrollTo(page.version, ui.Offset.zero),
+        landing:
+            invalid ? FlBookmarkLanding.invalidStart : FlBookmarkLanding.start,
+        point: null
+      );
+    }
+    if (!precise && progress >= 9900) {
+      final edge = switch (current.mode) {
+        'vertical-rl' => ui.Offset(page.limits.left, 0),
+        'vertical-lr' => ui.Offset(page.limits.right, 0),
+        _ => ui.Offset(0, page.limits.bottom),
+      };
+      return (
+        page: await scrollTo(page.version, edge),
+        landing: FlBookmarkLanding.end,
+        point: null
+      );
+    }
+    if (current.units == 0) throw StateError('当前章节缺少可定位的正文');
+    final offset = precise
+        ? charOffset
+        : ((current.units * progress + 9999) ~/ 10000)
+            .clamp(0, current.units - 1)
+            .toInt();
+    final target = (await chapterPoints(page.version, [offset])).single.anchor;
+    if (target.chapter != chapter) throw StateError('已切换章节');
+    final restored = await restoreAnchor(page.version, target);
+    return (
+      page: restored.page,
+      landing:
+          precise ? FlBookmarkLanding.exact : FlBookmarkLanding.approximate,
+      point: restored.point
+    );
+  }
 
   /// 脚本准备失败时用原文静态重排。脚本权限仍由宿主包决定。
   Future<({FlRaster page, FlDiagnostics diagnostics})> loadResilient(
@@ -388,7 +526,10 @@ final class FlSession {
             FlOverlay.fromCommands(version, data['overlay'] as List<dynamic>),
             data['matches'] as int,
             data['caret']?['offset'] as int?,
-            data['field'] as String?);
+            data['field'] as String?,
+            data['anchor'] == null
+                ? null
+                : FlChapterAnchor.fromJson(data['anchor']));
       });
 
   Future<FlMark> hit(FlVersion v, ui.Offset point) =>
@@ -416,8 +557,80 @@ final class FlSession {
   }
 }
 
+enum FlBookmarkLanding { exact, approximate, start, end, invalidStart }
+
+/// 章节必须由宿主按书籍、书脊序号与内容版本分配稳定键。unit 是学习单位序号。
+final class FlChapterAnchor {
+  const FlChapterAnchor(this.chapter, this.unit, this.codePoint);
+  final String chapter;
+  final int unit, codePoint;
+  Map<String, dynamic> toJson() =>
+      {'chapter': chapter, 'unit': unit, 'cp': codePoint};
+
+  factory FlChapterAnchor.fromJson(Object? data) {
+    if (data case {'chapter': String key, 'unit': int unit, 'cp': int cp}) {
+      if (key.trim().isNotEmpty &&
+          utf8.encode(key).length <= 256 &&
+          unit >= 0 &&
+          cp >= 0 &&
+          cp <= 0x10ffff &&
+          (cp < 0xd800 || cp > 0xdfff)) {
+        return FlChapterAnchor(key, unit, cp);
+      }
+    }
+    throw const FormatException('章节定位数据无效');
+  }
+}
+
+/// DOM 与正文偏移均为 UTF-16。正文范围只标记该学习单位的首个字素。
+final class FlChapterPoint {
+  const FlChapterPoint._(this.anchor, this.path, this.nodeIndex, this.offset,
+      this.start, this.end, this.rect);
+  final FlChapterAnchor anchor;
+  final String path;
+  final int nodeIndex, offset, start, end;
+  final ui.Rect rect;
+  static FlChapterPoint _read(String key, int unit, Object? data) {
+    if (data
+        case {
+          'unit': int index,
+          'cp': int cp,
+          'path': String path,
+          'node_index': int node,
+          'offset': int offset,
+          'start': int start,
+          'end': int end,
+          'rect': {'x': num x, 'y': num y, 'width': num w, 'height': num h}
+        }) {
+      if (index == unit &&
+          node >= 0 &&
+          offset >= 0 &&
+          start >= 0 &&
+          end > start &&
+          w > 0 &&
+          h > 0 &&
+          [x, y, w, h, x + w, y + h].every((n) => n.isFinite)) {
+        final anchor =
+            FlChapterAnchor.fromJson({'chapter': key, 'unit': index, 'cp': cp});
+        return FlChapterPoint._(
+            anchor,
+            path,
+            node,
+            offset,
+            start,
+            end,
+            ui.Rect.fromLTWH(
+                x.toDouble(), y.toDouble(), w.toDouble(), h.toDouble()));
+      }
+    }
+    throw const FormatException('章节字素位置无效');
+  }
+}
+
 class FlMark {
-  const FlMark(this.overlay, this.matches, this.offset, [this.field]);
+  const FlMark(this.overlay, this.matches, this.offset,
+      [this.field, this.anchor]);
+  final FlChapterAnchor? anchor;
   final String? field;
   final FlOverlay overlay;
   final int matches;

@@ -51,6 +51,19 @@ node "$reader/host.mjs" anchors --out $out --chrome $env:CHROME
 
 只有八个组合完整、每章都有可测单位、每个抽样位置和四次跳转都成功且没有页面错误时，anchors 才返回 0。anchors.json 只记录批次与各组计数。该命令独立于 verify，不比较像素、翻页几何或原生宿主的持久化。分页参考组可能通过锚点核验而存在布局差异。真实文件的日志和原始数据不能提交。
 
+### 连续阅读宿主实测
+
+anchors 会在每个用例目录额外写入 anchor-map.json，只含本次渲染标识、核验状态与抽样位置的 DOM 坐标。仍作为本机材料处理。复跑下列测试前，先用上面的两本原创书执行完整导出与 anchors。测试只接受这两本书的固定目录和章节文件名，资源回调只提供仓库锁定字体。
+
+```powershell
+cargo build --locked --release -p fl_host --example fl_view_host
+$env:FL_READER_CASES = (Resolve-Path conformance/out/reader-study).Path
+Set-Location bindings/flutter/example
+flutter test --no-pub -r expanded tool/chapter_test.dart
+```
+
+检查 render、baseline、anchor-map 的版本一致后，逐项比较原生首码点、Fushi 阅读器 DOM 坐标和 fl_host 返回的字素。首个视图保存的定位记录跨视图复用。每次恢复后再用字素中心点点击，确认仍映射到同一学习单位。分页定格组不计入连续阅读。
+
 ## 原生分页验收草案
 
 本节梳理 [#44](https://github.com/hajisensai/fushi-layout/issues/44) 的行为约束。下表的输出是测试要求，尚未更改公共转储契约。断点规则、引擎实现与对照方式的完整规范见 [docs/pagination.md](../../../docs/pagination.md)。

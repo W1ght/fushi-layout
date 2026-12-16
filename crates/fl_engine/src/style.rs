@@ -2667,6 +2667,8 @@ const INITIAL_FONT_SIZE_PX: f64 = 16.0;
 /// 158 的 `getComputedStyle` 与参考端排版结果。
 const UA_STYLESHEET: &str = r#"
 head, title, meta, link, style, script, template, rp { display: none; }
+/* HTML hidden 状态不生成盒。until-found 需要保留盒，不能按普通 hidden 折叠。 */
+[hidden]:not([hidden="until-found" i]) { display: none; }
 html, body, div, p, form, ul, ol, h1, h2, h3, h4, h5, h6, section, article, main, header, footer, blockquote, pre, details, summary, hr, figure, figcaption, dl, dt, dd, nav, aside { display: block; }
 ul, ol, menu, dir { display: block; margin-block-start: 1em; margin-block-end: 1em; padding-inline-start: 40px; }
 ul, menu, dir { list-style-type: disc; }

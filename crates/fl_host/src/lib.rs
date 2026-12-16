@@ -151,6 +151,7 @@ impl Resources {
 }
 
 struct Document {
+    chapter: Option<std::sync::Arc<endpoint::chapter::Index>>,
     parsed: ParsedDocument,
     root: Resources,
     snapshot: Snapshot,
@@ -292,6 +293,7 @@ impl Session {
             DomTree::parse_document_scripting(html, false),
             root,
             None,
+            None,
             view,
             prepare,
         )
@@ -301,6 +303,7 @@ impl Session {
         &mut self,
         parsed: ParsedDocument,
         root: Resources,
+        chapter: Option<endpoint::chapter::Index>,
         reads: Option<&ScriptReads>,
         view: View,
         prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
@@ -324,6 +327,7 @@ impl Session {
         )?;
         let reply = prepare(&snapshot)?;
         self.document = Some(Document {
+            chapter: chapter.map(std::sync::Arc::new),
             parsed,
             root,
             snapshot,

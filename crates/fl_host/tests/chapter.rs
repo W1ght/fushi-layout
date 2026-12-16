@@ -1,0 +1,162 @@
+use fl_host::{
+    endpoint::{Endpoint, Reply, PROTOCOL},
+    Error, ResourceKind, ResourceProvider,
+};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+struct Pack;
+impl ResourceProvider for Pack {
+    fn read(&self, kind: ResourceKind, key: &str, _: u64) -> Option<Vec<u8>> {
+        match (kind, key) {
+            (ResourceKind::Font, "fonts/a.woff") => {
+                Some(include_bytes!("../../fl_engine/tests/corpus/assets/ahem.woff").to_vec())
+            }
+            _ => None,
+        }
+    }
+}
+
+fn call(host: &mut Endpoint, r: Value) -> Result<Reply, Error> {
+    host.dispatch(PROTOCOL, &serde_json::to_vec(&r).unwrap())
+}
+fn version(p: &Reply) -> Value {
+    json!({"document":p.metadata["document"],"revision":p.metadata["revision"]})
+}
+fn settings(mode: &str, size: u32) -> Value {
+    json!({"width":240,"height":150,"dpr":1,"font_size":size,"writing_mode":mode,"theme":"light"})
+}
+fn chapter(body: &str, count: usize) -> Value {
+    let html = format!(
+        r#"<!doctype html><html data-fl-flow="neutral"><style>@font-face{{font-family:A;src:url(../fonts/a.woff)}}body{{font-family:A;margin:0}}p{{margin:0;line-height:2}}</style><body>{body}"#
+    );
+    json!({"op":"load_chapter","entry":"book/ch.html","chapter":"v1/3","units":count,"html":html,"view":settings("horizontal-tb",16)})
+}
+fn locate(host: &mut Endpoint, page: &Reply, unit: usize) -> Value {
+    call(
+        host,
+        json!({"op":"chapter_points","version":version(page),"offsets":[unit]}),
+    )
+    .unwrap()
+    .metadata["points"][0]
+        .clone()
+}
+fn restore(host: &mut Endpoint, p: &Reply, anchor: &Value) -> Result<Reply, Error> {
+    call(
+        host,
+        json!({"op":"restore_anchor","version":version(p),"anchor":anchor}),
+    )
+}
+
+#[test]
+fn repeat_restore_after_reopen_and_axis_change() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let req = chapter(&"<p>word word</p>".repeat(64), 128);
+    let page = call(&mut host, req.clone()).unwrap();
+    let anchor = json!({"chapter":"v1/3","unit":95,"cp":119});
+    let point = locate(&mut host, &page, 95);
+    assert!(point["rect"]["y"].as_f64().unwrap() > 150.);
+    assert_eq!(point["offset"], 5);
+    let moved = restore(&mut host, &page, &anchor).unwrap();
+    assert!(matches!(
+        restore(&mut host, &page, &anchor),
+        Err(Error::Stale)
+    ));
+    let again = restore(&mut host, &moved, &anchor).unwrap();
+    assert_eq!(version(&again), version(&moved));
+    assert_eq!(again.png, moved.png);
+    let p = &moved.metadata["point"];
+    assert_eq!(p["path"], point["path"]);
+    let r = &p["rect"];
+    let hit=call(&mut host,json!({"op":"hit","version":version(&again),"x":r["x"].as_f64().unwrap()+22.,"y":r["y"].as_f64().unwrap()+5.})).unwrap();
+    assert_eq!(hit.metadata["anchor"], anchor);
+    let wide = call(
+        &mut host,
+        json!({"op":"reflow","version":version(&again),"view":settings("vertical-rl",20)}),
+    )
+    .unwrap();
+    let turned = restore(&mut host, &wide, &anchor).unwrap();
+    assert!(turned.metadata["scroll"][0].as_f64().unwrap() < 0.);
+    assert_eq!(turned.metadata["point"]["path"], point["path"]);
+    let reopened = call(&mut host, req).unwrap();
+    assert_ne!(version(&reopened), version(&page));
+    assert_eq!(
+        restore(&mut host, &reopened, &anchor).unwrap().png,
+        moved.png
+    );
+}
+
+#[test]
+fn reject_mismatched_invisible_or_foreign_anchors_without_replacing_document() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(
+        &mut host,
+        chapter("<p>safe <span hidden>hidden</span> end</p>", 3),
+    )
+    .unwrap();
+    assert_eq!(locate(&mut host, &page, 2)["cp"], 101);
+    for (key, unit, cp) in [
+        ("v1/3", 1, 104),
+        ("v1/3", 3, 101),
+        ("other", 0, 115),
+        ("v1/3", 0, 100),
+    ] {
+        let anchor = json!({"chapter":key,"unit":unit,"cp":cp});
+        assert!(matches!(
+            restore(&mut host, &page, &anchor),
+            Err(Error::InvalidRange)
+        ));
+    }
+    let mut req = chapter("<p>wrong count</p>", 1);
+    assert!(matches!(
+        call(&mut host, req.clone()),
+        Err(Error::InvalidRange)
+    ));
+    req["entry"] = json!("../forbidden");
+    assert!(matches!(call(&mut host, req), Err(Error::InvalidRequest)));
+    for offsets in [json!([]), json!([0, 99]), json!(vec![0; 65])] {
+        assert!(matches!(
+            call(
+                &mut host,
+                json!({"op":"chapter_points","version":version(&page),"offsets":offsets})
+            ),
+            Err(Error::InvalidRequest | Error::InvalidRange)
+        ));
+    }
+    assert_eq!(
+        call(&mut host, json!({"op":"frame","version":version(&page)}))
+            .unwrap()
+            .png,
+        page.png
+    );
+}
+
+#[test]
+fn study_units_skip_annotations_and_chrome_use_utf16_and_preserve_words() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let body="<p>。Don't Cafe\u{301} 2026 <ruby>X<rp>(</rp><rt>read</rt><rp>)</rp></ruby><span data-fushi-chrome>UI</span> Z</p><script>throw Error()</script>";
+    let page = call(&mut host, chapter(body, 5)).unwrap();
+    assert_eq!(locate(&mut host, &page, 0)["offset"], 1);
+    assert_eq!(locate(&mut host, &page, 1)["offset"], 7);
+    assert_eq!(locate(&mut host, &page, 2)["offset"], 13);
+    assert_eq!(locate(&mut host, &page, 3)["cp"], 88);
+    assert_eq!(locate(&mut host, &page, 4)["cp"], 90);
+    let page = call(&mut host, chapter("<p>𠀀水あア한〇กກកကཀ</p>", 11)).unwrap();
+    assert_eq!(page.metadata["units"], 11);
+}
+
+#[test]
+fn hidden_units_keep_their_index_and_author_display_can_reveal_them() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(
+        &mut host,
+        chapter(
+            "<div hidden>skip</div><p hidden style='display:block'>shown</p>",
+            2,
+        ),
+    )
+    .unwrap();
+    assert_eq!(page.metadata["semantics"].as_array().unwrap().len(), 1);
+    assert_eq!(page.metadata["semantics"][0]["label"], "shown");
+    assert_eq!(locate(&mut host, &page, 1)["unit"], 1);
+}

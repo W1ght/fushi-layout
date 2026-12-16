@@ -8,11 +8,24 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{ops::Range, path::Path};
 
+pub(crate) mod chapter;
 mod frames;
 mod interactive;
 use interactive::Scripts;
 
 pub const PROTOCOL: u32 = 1;
+
+fn package_parent(name: &str) -> Result<std::path::PathBuf, Error> {
+    if name.contains(['\\', ':', '\0', '?', '#'])
+        || name.split('/').any(|s| matches!(s, "" | "." | ".."))
+    {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(Path::new(name)
+        .parent()
+        .ok_or(Error::InvalidRequest)?
+        .to_owned())
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +77,21 @@ struct Retained {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
 enum Request {
+    LoadChapter {
+        html: String,
+        view: Settings,
+        chapter: String,
+        units: usize,
+        entry: Option<String>,
+    },
+    ChapterPoints {
+        version: Version,
+        offsets: Vec<usize>,
+    },
+    RestoreAnchor {
+        version: Version,
+        anchor: chapter::Anchor,
+    },
     Load {
         html: String,
         view: Settings,
@@ -215,6 +243,15 @@ impl Endpoint {
         }
         let cmd = serde_json::from_slice(request).map_err(|_| Error::InvalidRequest)?;
         let mut reply = match cmd {
+            Request::LoadChapter {
+                html,
+                view,
+                chapter,
+                units,
+                entry,
+            } => self.load_chapter(&html, view.checked()?, chapter, units, entry),
+            Request::ChapterPoints { version, offsets } => self.chapter_points(version, &offsets),
+            Request::RestoreAnchor { version, anchor } => self.restore_anchor(version, anchor),
             Request::Load { html, view } => {
                 let reply =
                     self.session
@@ -304,6 +341,11 @@ impl Endpoint {
                 let mut result = self.highlight(version, track, ranges, [241, 177, 37, 92])?;
                 // 排除不可选片段后可能留下几段矩形，仍是一次点选。
                 result.metadata["matches"] = json!(usize::from(selected));
+                if let Some(point) = position
+                    .and_then(|pos| self.session.document.as_ref()?.chapter.as_ref()?.at(s, pos))
+                {
+                    result.metadata["anchor"] = point;
+                }
                 if let Some(h) = hit {
                     result.metadata["path"] = json!(h.path);
                     if matches!(self.scripts, Scripts::Running(..)) {

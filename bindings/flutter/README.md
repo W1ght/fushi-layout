@@ -91,6 +91,10 @@ Set-Location bindings/flutter/example
 flutter test --no-pub -r expanded tool/diagnostics_test.dart
 ```
 
+## 静态阅读位置
+
+`FlSession.loadChapter` 加载宿主已经净化的静态章节，提供 chapter 稳定键、units 原生总数和可选的包内 entry。点击后的 `FlMark.anchor` 可经 toJson 保存、FlChapterAnchor.fromJson 读取。重新打开同版章节或 reflow 后，把当前帧版本和定位记录交给 restoreAnchor。chapterPoints 返回的 start 和 end 可用于 highlight。旧格式连续阅读书签可用 restoreBookmark，须区分近似与精确落点。见[协议约束](../../docs/host-api.md)和[原创 EPUB 复跑](../../conformance/hosts/reader/README.md)。
+
 ## 窗口变化与媒体查询
 
 通过 `FlSession.reflow` 提交新视图。交互主文档的窗口和媒体查询监听器在同一帧内响应。实时页面继续使用回复里的 timeline。重排失败时保留上一张图，脚本出错后需重新加载才可继续交互。

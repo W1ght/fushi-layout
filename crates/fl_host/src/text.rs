@@ -209,7 +209,7 @@ pub struct Model {
     pub body: Text,
     pub ruby: Text,
     pub semantics: Vec<crate::semantics::Entry>,
-    paths: HashMap<NodeId, String>,
+    pub(crate) paths: HashMap<NodeId, String>,
 }
 
 impl Model {

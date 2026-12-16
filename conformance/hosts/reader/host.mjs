@@ -1460,7 +1460,13 @@ async function anchors(argv) {
         row.visits += result.visits;
         if (live.restored) row.restored++;
         if (result.valid) row.valid++;
-        if (live.restored && !live.problems.length && !live.errors.length && result.pass) row.passed++;
+        const pass = live.restored && !live.problems.length && !live.errors.length && result.pass;
+        // 为静态章节宿主保留同批次的 DOM 坐标，不保存脚本原文、字符值或截图。
+        writeJson(join(dir, 'anchor-map.json'), {
+          caseId: id, version: info.version, pass,
+          positions: pass ? live.study.points.map(/** @param {any} p */ p => [p.index, p.path, p.node, p.offset]) : [],
+        });
+        if (pass) row.passed++;
         else ok = false;
       }
       if (!row.cases) ok = false;

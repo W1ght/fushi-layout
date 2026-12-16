@@ -92,9 +92,9 @@ impl Endpoint {
         let mut root = self.root.clone();
         let (parsed, scripts, reads) =
             self.prepare_interactive(html, &view, realtime, preloads, frames, &mut root)?;
-        let reply = self
-            .session
-            .load_parsed(parsed, root, Some(&reads), view, Self::frame)?;
+        let reply =
+            self.session
+                .load_parsed(parsed, root, None, Some(&reads), view, Self::frame)?;
         self.scripts = scripts;
         Ok(reply)
     }
@@ -121,6 +121,7 @@ impl Endpoint {
                         let reply = self.session.load_parsed(
                             parsed,
                             root,
+                            None,
                             Some(&reads),
                             view,
                             Self::frame,
@@ -167,13 +168,8 @@ impl Endpoint {
         }
         // 用包内规范键为主文档定位并初始化祖先链，防止自引用多展开一层。
         let key = if let Some(name) = frames {
-            if name.contains(['\\', ':', '\0', '?', '#'])
-                || name.split('/').any(|s| matches!(s, "" | "." | ".."))
-            {
-                return Err(Error::InvalidRequest);
-            }
+            root.dir = super::package_parent(&name)?;
             let key = std::path::PathBuf::from(name);
-            root.dir = key.parent().ok_or(Error::InvalidRequest)?.to_owned();
             Some(key)
         } else {
             None

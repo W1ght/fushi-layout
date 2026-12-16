@@ -371,6 +371,7 @@ dependencies = [
  "fl_engine",
  "fl_script",
  "fl_tree",
+ "icu_properties",
  "serde",
  "serde_json",
  "unicode-segmentation",
