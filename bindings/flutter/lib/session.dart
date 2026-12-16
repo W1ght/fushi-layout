@@ -278,6 +278,44 @@ final class FlSession {
         }
       });
 
+  /// 精确位置、持久化进度和可见区间终点来自同一帧，彼此不能替代。
+  Future<FlReadingWindow> readingWindow(FlRaster page) => _serial(() async {
+        final chapter = _chapter;
+        if (chapter == null || chapter.document != page.version.document)
+          throw StateError('当前帧不属于静态章节');
+        final data = await _send(
+            {'op': 'reading_window', 'version': _version(page.version)});
+        if (_readVersion(data) != page.version ||
+            data['chapter'] != chapter.key) throw StateError('过期的阅读区间');
+        if (data
+            case {
+              'total': int total,
+              'read': int read,
+              'end': int end,
+              'at_end': bool atEnd,
+              'point': final raw
+            }
+            when total == chapter.units &&
+                read >= 0 &&
+                read <= total &&
+                end >= 0 &&
+                end <= total &&
+                (!atEnd || (read == total && end == total))) {
+          FlChapterPoint? point;
+          if (raw != null) {
+            if (raw case {'unit': int unit} when unit >= 0 && unit < total) {
+              point = FlChapterPoint._read(chapter.key, unit, raw);
+              if (!point.rect.overlaps(ui.Offset.zero & page.size))
+                throw const FormatException('阅读位置超出视口');
+            } else {
+              throw const FormatException('阅读位置超出章节');
+            }
+          }
+          return FlReadingWindow._(read, total, end, atEnd, point);
+        }
+        throw const FormatException('阅读区间无效');
+      });
+
   /// 连续阅读退出时取正文顺序上第一个首字素中心可见的单位。
   /// 无正文时返回 null，调用方应保留上次可信记录。
   Future<FlChapterPoint?> firstVisibleUnit(FlRaster page) => _serial(() async {
@@ -610,6 +648,23 @@ final class FlSession {
       _clear();
       await _transport.close();
     }
+  }
+}
+
+final class FlReadingWindow {
+  const FlReadingWindow._(
+      this.read, this.total, this.end, this.atEnd, this.point);
+  final int read, total, end;
+  final bool atEnd;
+  final FlChapterPoint? point;
+  double? get progress => total > 0
+      ? read / total
+      : atEnd
+          ? 1.0
+          : null;
+  ({int start, int end})? get range {
+    final start = point?.anchor.unit;
+    return start == null || start >= end ? null : (start: start, end: end);
   }
 }
 

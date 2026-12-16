@@ -15,6 +15,14 @@ export function validBookmarks(records, total, continuous) {
   });
 }
 
+/** @param {any} records @param {number} total @param {boolean} continuous */
+export function validWindows(records, total, continuous) {
+  return Array.isArray(records) && records.length === (continuous ? 9 : 0) &&
+    records.every(m => Number.isFinite(m?.x) && Number.isFinite(m.y) &&
+      [m.start, m.read, m.end].every(n => Number.isSafeInteger(n) && n >= 0 && n <= total) &&
+      m.end >= m.start);
+}
+
 /** 只替换原阅读器启动配置中的精确偏移，不在加载后再补一次定位。
  * @param {string} boot @param {number} unit @param {number} total */
 export function resumeBoot(boot, unit, total) {
@@ -89,7 +97,17 @@ export function anchorExpression(offsets, continuous = false, initialOnly = fals
       }
     }
     const bookmarks = [];
+    const windows = [];
     if (${continuous === true}) {
+      const sample = () => {
+        const details = window.fushiProgressDetails().split(',').map(Number);
+        const [read, count, start, end] = details;
+        if (details.length !== 4 || count !== total || !details.every(Number.isSafeInteger) ||
+            read !== (reader.isAtEnd() ? total : reader.firstVisibleCharOffsetByScan()))
+          throw new Error('阅读器进度与首边计数不一致');
+        windows.push({ x: scrollX, y: scrollY, read, start, end });
+      };
+      sample();
       for (const norm of ${JSON.stringify(norms)}) {
         const progress = norm / 10000;
         const node = reader.findNodeAtProgress(progress);
@@ -102,9 +120,19 @@ export function anchorExpression(offsets, continuous = false, initialOnly = fals
           throw new Error('进度目标缺少正文坐标');
         bookmarks.push({ norm, unit, path: point?.path ?? null, node: point?.node ?? null,
           before, after: [scrollX, scrollY] });
+        sample();
+      }
+      await reader.restoreProgress(0.5);
+      await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+      const x = scrollX, y = scrollY;
+      for (const delta of [17, 60, 160, 317]) {
+        const vertical = reader.isVertical();
+        scrollTo({left: vertical ? x - delta : x, top: vertical ? y : y + delta, behavior: 'instant'});
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        sample();
       }
     }
-    return { total, points, visits, bookmarks, bounds: !reader.charOffsetInRange(-1) &&
+    return { total, points, visits, bookmarks, windows, bounds: !reader.charOffsetInRange(-1) &&
       !reader.charOffsetInRange(total) && reader.textNodeAtCharOffset(total) === null,
       mismatch: window.__flCalls.includes('onTextMapMismatch') };
   })()`;

@@ -160,6 +160,7 @@ void main() {
     addTearDown(session.close);
     int cases = 0, matched = 0, visits = 0, moves = 0;
     int resolved = 0, unchanged = 0;
+    int windows = 0, failures = 0, terminal = 0, distinct = 0;
     final differences = <double>[];
     final saved = <String, String>{};
     const profiles = {
@@ -280,6 +281,33 @@ void main() {
                 resolved++;
               }
             }
+            final frames = ref['windows'] as List;
+            expect(frames, hasLength(9));
+            for (final frame in frames) {
+              final before = page;
+              final at = ui.Offset((frame['x'] as num).toDouble(),
+                  (frame['y'] as num).toDouble());
+              page = await session.scrollTo(page.version, at);
+              before.image.dispose();
+              expect((page.offset - at).distance, lessThanOrEqualTo(0.5));
+              final window = await session.readingWindow(page);
+              expect(window.total, chapter['study']['total']);
+              final actual = [
+                window.point?.anchor.unit,
+                window.read,
+                window.end
+              ];
+              final expected = [frame['start'], frame['read'], frame['end']];
+              if (actual[0] != expected[0] ||
+                  actual[1] != expected[1] ||
+                  actual[2] != expected[2]) {
+                failures++;
+                print('区间差异 $caseId $at $actual $expected');
+              }
+              if (window.atEnd) terminal++;
+              if (window.read != window.point?.anchor.unit) distinct++;
+              windows++;
+            }
             cases++;
           } finally {
             page.image.dispose();
@@ -287,6 +315,9 @@ void main() {
         }
       }
     }
+    print('区间 $windows，差异 $failures，章末 $terminal，精确偏移与已读数不同 $distinct');
+    expect(windows, 216);
+    expect(failures, 0);
     expect(resolved, 84);
     expect(unchanged, 12);
     differences.sort();

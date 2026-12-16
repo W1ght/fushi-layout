@@ -1,7 +1,7 @@
 // 位置对照按 DOM 路径、文本节点和 UTF-16 字素起点判断，不能搜索同字代替。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { anchorExpression, compareStudy, validBookmarks, resumeBoot, restoredFromDisk } from './anchors.mjs';
+import { anchorExpression, compareStudy, validBookmarks, validWindows, resumeBoot, restoredFromDisk } from './anchors.mjs';
 
 test('冷启动只接受有效正文偏移，保留原脚本的章节设置', () => {
   const config = { viewMode: 'continuous', initialCharOffset: -1, initialCharOffsetEnd: -1,
@@ -25,6 +25,18 @@ test('旧阅读器须在首次恢复时命中原节点和可见字素', () => {
   }
   assert.ok(!restoredFromDisk(record, { ...live, mismatch: true }, 20));
   assert.ok(!restoredFromDisk(record, live, 21));
+});
+
+test('连续视口区间与持久化进度分开核验', () => {
+  const w = { x: -10, y: 0, start: 3, read: 2, end: 12 };
+  const cases = Array(9).fill(w);
+  assert.ok(validWindows(cases, 12, true));
+  assert.ok(validWindows([], 12, false));
+  assert.ok(!validWindows(cases.slice(1), 12, true));
+  assert.ok(!validWindows(cases, 12, false));
+  for (const invalid of [{ read: -1 }, { end: 13 }, { start: 0.5 }, { end: 2 }, { x: Infinity }]) {
+    assert.ok(!validWindows([...cases.slice(1), { ...w, ...invalid }], 12, true));
+  }
 });
 
 function fixture() {

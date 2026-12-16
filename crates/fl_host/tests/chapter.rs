@@ -226,3 +226,67 @@ fn exit_probe_uses_current_view_and_never_invents_a_position() {
     assert_eq!(version(&current), version(&moved));
     assert_eq!(current.metadata["point"], locate(&mut host, &moved, 11));
 }
+
+fn window(host: &mut Endpoint, page: &Reply) -> Result<Value, Error> {
+    let reply = call(host, json!({"op":"reading_window","version":version(page)}))?;
+    assert_eq!(version(&reply), version(page));
+    assert!(reply.png.is_empty());
+    Ok(reply.metadata)
+}
+
+fn scroll(host: &mut Endpoint, page: &Reply, y: f64) -> Reply {
+    call(
+        host,
+        json!({"op":"scroll","version":version(page),"x":0.,"y":y}),
+    )
+    .unwrap()
+}
+
+#[test]
+fn window_probe_separates_caret_line_and_glyph_and_terminal_progress() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(&mut host, chapter(&"<p>word</p>".repeat(20), 20)).unwrap();
+    let first = window(&mut host, &page).unwrap();
+    assert_eq!(first["read"], 0);
+    assert_eq!(first["end"], 4);
+    assert_eq!(first["point"]["unit"], 0);
+    let moved = scroll(&mut host, &page, 22.);
+    assert!(matches!(window(&mut host, &page), Err(Error::Stale)));
+    let partial = window(&mut host, &moved).unwrap();
+    assert_eq!(partial["point"]["unit"], 0);
+    assert_eq!(partial["read"], 0);
+    assert_eq!(partial["end"], 5);
+    let end = scroll(&mut host, &moved, 5000.);
+    let terminal = window(&mut host, &end).unwrap();
+    assert_eq!(terminal["at_end"], true);
+    assert_eq!(terminal["read"], 20);
+    assert_eq!(terminal["end"], 20);
+    assert_eq!(terminal["point"]["unit"], 15);
+    let back = scroll(&mut host, &end, 0.);
+    let reflow = call(
+        &mut host,
+        json!({"op":"reflow","version":version(&back),"view":settings("horizontal-tb",20)}),
+    )
+    .unwrap();
+    assert_eq!(window(&mut host, &reflow).unwrap()["end"], 4);
+    let resized = scroll(&mut host, &reflow, 40.);
+    assert_eq!(window(&mut host, &resized).unwrap()["read"], 1);
+}
+
+#[test]
+fn wrapped_word_is_read_at_its_last_letter_and_media_never_fabricates_text() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page=call(&mut host,chapter("<p style='word-break:break-all;width:64px'>abcdefgh</p><p>stop</p><div style='height:600px'></div>",2)).unwrap();
+    let middle = scroll(&mut host, &page, 32.);
+    assert_eq!(window(&mut host, &middle).unwrap()["read"], 0);
+    let next = scroll(&mut host, &middle, 64.);
+    assert_eq!(window(&mut host, &next).unwrap()["read"], 1);
+    let mut blank = call(&mut host, chapter("<div style='height:600px'></div>", 0)).unwrap();
+    for (y, done) in [(0., false), (150., false), (450., true)] {
+        blank = scroll(&mut host, &blank, y);
+        let probe = window(&mut host, &blank).unwrap();
+        assert_eq!(probe["at_end"], done);
+        assert_eq!(probe["total"], 0);
+        assert!(probe["point"].is_null());
+    }
+}

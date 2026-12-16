@@ -35,6 +35,18 @@ enum Selection {
 struct Axis {
     vertical: bool,
     reversed: bool,
+    line_height: f64,
+}
+
+impl Span {
+    pub(crate) fn half_leading(&self, rect: &Rect) -> f64 {
+        let size = if self.axis.vertical {
+            rect.width
+        } else {
+            rect.height
+        };
+        (self.axis.line_height - size).max(0.) / 2.
+    }
 }
 
 #[derive(Default, Debug, Clone)]
@@ -210,6 +222,9 @@ pub struct Model {
     pub ruby: Text,
     pub semantics: Vec<crate::semantics::Entry>,
     pub(crate) paths: HashMap<NodeId, String>,
+    pub(crate) body_padding: [f64; 4],
+    pub(crate) chapter_geometry:
+        std::sync::Arc<std::sync::OnceLock<crate::endpoint::chapter::Geometry>>,
 }
 
 impl Model {
@@ -279,9 +294,17 @@ impl Model {
                 vertical: s.writing_mode.is_vertical()
                     && s.text_combine_upright != TextCombineUpright::All,
                 reversed: s.direction == Direction::Rtl,
+                line_height: match s.line_height {
+                    fl_engine::style::LineHeight::Number(n) => n * s.font_size,
+                    fl_engine::style::LineHeight::LengthPx(px) => px,
+                    fl_engine::style::LineHeight::Normal => 0.,
+                },
             })
             .unwrap_or_default();
         self.paths.insert(id, node.path.clone());
+        if node.tag == "body" {
+            self.body_padding = style.map(|v| v.padding).unwrap_or_default();
+        }
         let paragraph = matches!(
             node.tag.as_str(),
             "p" | "div"

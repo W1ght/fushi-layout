@@ -63,7 +63,7 @@ import {
   stripEngineUnloadableFontFaces,
 } from './fontlock.mjs';
 import { commandLine, resolveExecutable } from '../../reference/proc.mjs';
-import { anchorExpression, compareStudy, validBookmarks, resumeBoot, restoredFromDisk } from './anchors.mjs';
+import { anchorExpression, compareStudy, validBookmarks, validWindows, resumeBoot, restoredFromDisk } from './anchors.mjs';
 import { expandProfiles, variantId } from './profiles.mjs';
 import { htmlDocumentMode, toStandardsMode } from './static_page.mjs';
 import { resolveGlyphMetrics } from '../../../crates/fl_engine/scripts/glyph_metrics.mjs';
@@ -1446,13 +1446,13 @@ async function roundtrip(argv) {
 async function reopen(cdp, out, manifest, receipt) {
   if (!/^[a-f0-9]{32}$/.test(receipt)) throw new Error('重开批次号无效');
   const source = readJson(join(out, `reopen-${receipt}.json`));
-  if (source.run !== manifest.run || !Array.isArray(source.records) || source.records.length !== 4)
+  if (source.run !== manifest.run || !Array.isArray(source.records) || source.records.length !== 8)
     throw new Error('重开批次不完整');
   const file = join(out, `reopen-${receipt}-check.json`);
   const report = { run: manifest.run, complete: false, passed: 0 };
   writeJson(file, report);
   const book = manifest.books.find(/** @param {any} b */ b => b.id === 'b02');
-  for (const section of [0, 1]) for (const id of ['desktop-horizontal', 'desktop-vertical']) {
+  for (const section of [0, 1]) for (const id of ['desktop-horizontal', 'desktop-vertical', 'phone-horizontal', 'phone-vertical']) {
     const chapter = book.chapters[section];
     const profile = manifest.profiles.find(/** @param {any} p */ p => p.id === id);
     const caseId = `b02/${chapterDir(section)}/${id}`;
@@ -1476,7 +1476,7 @@ async function reopen(cdp, out, manifest, receipt) {
   }
   report.complete = true;
   writeJson(file, report);
-  console.log(`旧阅读器冷启动命中 ${report.passed}/4`);
+  console.log(`旧阅读器冷启动命中 ${report.passed}/8`);
 }
 
 // 与静态参考分开启动真实阅读器。只输出聚合计数，拒绝跨渲染批次拼接。
@@ -1532,11 +1532,13 @@ async function anchors(argv) {
         if (live.restored) row.restored++;
         if (result.valid) row.valid++;
         const pass = live.restored && !live.problems.length && !live.errors.length && result.pass &&
-          validBookmarks(live.study.bookmarks, chapter.study.total, p.staticPage);
+          validBookmarks(live.study.bookmarks, chapter.study.total, p.staticPage) &&
+          validWindows(live.study.windows, chapter.study.total, p.staticPage);
         // 为静态章节宿主保留同批次的 DOM 坐标，不保存脚本原文、字符值或截图。
         writeJson(join(dir, 'anchor-map.json'), {
           caseId: id, version: info.version, pass,
           bookmarks: pass ? live.study.bookmarks : [],
+          windows: pass ? live.study.windows : [],
           positions: pass ? live.study.points.map(/** @param {any} p */ p => [p.index, p.path, p.node, p.offset]) : [],
         });
         if (pass) row.passed++;

@@ -72,10 +72,12 @@ void main() {
       expect(chapter['index'], section);
       final total = chapter['study']['total'] as int;
       final key = '$batch/b02/$section';
-      for (final origin in ['phone-horizontal', 'phone-vertical']) {
-        final target = origin.endsWith('horizontal')
-            ? 'desktop-vertical'
-            : 'desktop-horizontal';
+      for (final (origin, target, sample) in [
+        ('phone-horizontal', 'desktop-vertical', 7),
+        ('phone-vertical', 'desktop-horizontal', 7),
+        ('desktop-horizontal', 'phone-vertical', 4),
+        ('desktop-vertical', 'phone-horizontal', 5),
+      ]) {
         final path = '${temp.path}/$section-$origin.db';
         await seed(path, section);
         late FlChapterPoint saved;
@@ -176,12 +178,14 @@ void main() {
                   (m) => m['norm'] == 5000,
                 );
                 expect(next.point!.anchor.unit, ref['unit']);
+                // 只从参考端取滚动坐标。退出读数和精确位置必须由宿主自己给出。
+                final frame = map['windows'][sample];
                 final moved = await session.scrollTo(
                   next.page.version,
-                  next.page.offset +
-                      (view.mode == 'horizontal-tb'
-                          ? const ui.Offset(0, 160)
-                          : const ui.Offset(-160, 0)),
+                  ui.Offset(
+                    (frame['x'] as num).toDouble(),
+                    (frame['y'] as num).toDouble(),
+                  ),
                 );
                 next.page.image.dispose();
                 current = moved;
@@ -194,15 +198,17 @@ void main() {
                       : ReaderCharAnchor.exact(p.charOffset!),
                 );
                 try {
+                  late FlReadingWindow window;
                   final live = await flushWithBoundedProbe(
                     probe: () async {
-                      saved = (await session.firstVisibleUnit(moved))!;
+                      window = await session.readingWindow(moved);
+                      saved = window.point!;
                     },
                     probeBudget: kReaderExitProbeBudget,
                     onProbeFailure: (e, s) => fail('退出探针失败 $e'),
                     persist: () async {
                       final args = readerPositionSaveArgs(
-                        progress: saved.anchor.unit / total,
+                        progress: window.progress!,
                         charOffset: saved.anchor.unit,
                       );
                       norm = args.normCharOffset;
@@ -216,13 +222,27 @@ void main() {
                   );
                   expect(live, true);
                   expect(
+                    [window.read, saved.anchor.unit, window.end],
+                    [frame['read'], frame['start'], frame['end']],
+                  );
+                  expect(
+                    norm,
+                    ((frame['read'] as int) / total * 10000).round(),
+                  );
+                  if (origin.startsWith('desktop')) {
+                    expect(window.read, isNot(saved.anchor.unit));
+                    expect(window.atEnd, origin == 'desktop-horizontal');
+                  }
+                  expect(
                     saved.anchor.unit,
                     greaterThan(next.point!.anchor.unit),
                   );
-                  final hit = await session.hit(
-                    moved.version,
-                    saved.rect.center,
+                  // 被首边裁掉的字形仍可能是精确锚。只点击用户还能看见的部分。
+                  final visible = saved.rect.intersect(
+                    ui.Offset.zero & moved.size,
                   );
+                  expect(visible.isEmpty, isFalse);
+                  final hit = await session.hit(moved.version, visible.center);
                   expect(hit.anchor?.toJson(), saved.anchor.toJson());
                   await bookmarks.addBookmark(
                     'b02',
@@ -269,7 +289,7 @@ void main() {
         }
       }
     }
-    expect(records, hasLength(4));
+    expect(records, hasLength(8));
     await File(result)
         .writeAsString(jsonEncode({'run': batch, 'records': records}));
   }, timeout: const Timeout(Duration(minutes: 4)));

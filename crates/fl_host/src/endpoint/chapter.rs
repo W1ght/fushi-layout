@@ -23,12 +23,102 @@ struct Unit {
     node: u32,
     start: u32,
     end: u32,
+    tail: u32,
     cp: char,
 }
 
 pub(crate) struct Index {
     key: String,
     units: Vec<Unit>,
+}
+
+// 只在静态章节第一次查询时建立。平移投影不改变字素顺序，
+// 文档坐标的末边可复用。重排和更换文档由新快照重新建立。
+#[derive(Debug, Default)]
+pub(crate) struct Geometry {
+    heads: Vec<Option<usize>>,
+    // (学习单位序号，末码点沿阅读方向的远边)。只含有几何的单位。
+    edges: Vec<(usize, f64)>,
+    caret_edges: Vec<f64>,
+}
+
+fn axis(s: &Snapshot) -> (f64, f64, f64, bool) {
+    let [x, y] = s.layout.script_geometry.viewport_scroll;
+    let [[min_x, max_x], [_, max_y]] = s.layout.script_geometry.viewport_scroll_range;
+    let [top, right, _, left] = s.text.body_padding;
+    match s.view.writing_mode.as_str() {
+        "vertical-rl" => (-x, s.view.width, right, x <= min_x + 1.),
+        "vertical-lr" => (x, s.view.width, left, x >= max_x - 1.),
+        _ => (y, s.view.height, top, y >= max_y - 1.),
+    }
+}
+
+impl Geometry {
+    fn build(index: &Index, s: &Snapshot) -> Self {
+        let spans = &s.text.body.spans;
+        let mut runs = std::collections::HashMap::new();
+        for (n, span) in spans.iter().enumerate() {
+            runs.entry((span.source.path.as_str(), span.source.node_index))
+                .or_insert(n..n + 1)
+                .end = n + 1;
+        }
+        let mut g = Self {
+            heads: vec![None; index.units.len()],
+            edges: Vec::new(),
+            caret_edges: Vec::new(),
+        };
+        let (scroll, _, _, _) = axis(s);
+        let mut far = f64::NEG_INFINITY;
+        let mut line_far = far;
+        for (i, u) in index.units.iter().enumerate() {
+            let Some(path) = s.text.paths.get(&u.parent) else {
+                continue;
+            };
+            let Some(range) = runs.get(&(path.as_str(), u.node)) else {
+                continue;
+            };
+            let run = &spans[range.clone()];
+            let first = run.partition_point(|v| v.source.offset < u.start);
+            if run.get(first).is_some_and(|v| {
+                v.source.offset == u.start && v.rects.iter().any(|r| r.width > 0. && r.height > 0.)
+            }) {
+                g.heads[i] = Some(range.start + first);
+            }
+            // 跨行单词只在末字母完全越过边界后计数，透明后缀不参与结算。
+            let last = run.partition_point(|v| v.source.offset <= u.tail);
+            if last == 0 {
+                continue;
+            }
+            let tail = &run[last - 1];
+            if u.tail >= tail.source.offset + tail.range.len() as u32 {
+                continue;
+            }
+            let Some(r) = tail.rects.iter().find(|r| r.width > 0. && r.height > 0.) else {
+                continue;
+            };
+            let end = match s.view.writing_mode.as_str() {
+                "vertical-rl" => s.view.width - r.x,
+                "vertical-lr" => r.x + r.width,
+                _ => r.y + r.height,
+            };
+            // 以正文顺序统计完整前缀，同行内不同字号不能让计数倒退。
+            far = far.max(scroll + end);
+            g.edges.push((i, far));
+            // 光标行框包含上下半行距，不能拿它替代已读数的字形判据。
+            line_far = line_far.max(scroll + end + tail.half_leading(r));
+            g.caret_edges.push(line_far);
+        }
+        g
+    }
+
+    fn before(&self, boundary: f64) -> usize {
+        let n = self.edges.partition_point(|&(_, end)| end <= boundary);
+        if n == 0 {
+            0
+        } else {
+            self.edges[n - 1].0 + 1
+        }
+    }
 }
 
 fn unspaced(c: char) -> bool {
@@ -128,6 +218,7 @@ impl Index {
             } else if Group::Letter.contains(gc) || Group::Number.contains(gc) {
                 let single = unspaced(cp);
                 if let Some(i) = word.filter(|_| !single) {
+                    self.units[i].tail = start;
                     self.units[i].end = end;
                 } else {
                     word = (!single).then_some(self.units.len());
@@ -135,6 +226,7 @@ impl Index {
                         parent,
                         node,
                         start,
+                        tail: start,
                         end,
                         cp,
                     });
@@ -155,19 +247,17 @@ impl Index {
         Some(json!({"chapter":self.key,"unit":unit,"cp":u.cp as u32}))
     }
 
-    fn span<'a>(&self, s: &'a Snapshot, unit: usize) -> Result<&'a Span, Error> {
-        let u = self.units.get(unit).ok_or(Error::InvalidRange)?;
-        let path = s.text.paths.get(&u.parent).ok_or(Error::InvalidRange)?;
+    fn geometry<'a>(&self, s: &'a Snapshot) -> &'a Geometry {
         s.text
-            .body
-            .spans
-            .iter()
-            .find(|span| {
-                span.source.node_index == u.node
-                    && span.source.offset == u.start
-                    && &span.source.path == path
-                    && span.rects.iter().any(|r| r.width > 0. && r.height > 0.)
-            })
+            .chapter_geometry
+            .get_or_init(|| Geometry::build(self, s))
+    }
+    fn span<'a>(&self, s: &'a Snapshot, unit: usize) -> Result<&'a Span, Error> {
+        self.geometry(s)
+            .heads
+            .get(unit)
+            .and_then(|p| *p)
+            .and_then(|i| s.text.body.spans.get(i))
             .ok_or(Error::InvalidRange)
     }
 
@@ -177,20 +267,7 @@ impl Index {
         // 保持 JS 先除后乘的浮点顺序，短章向上取整后可能没有目标。
         let offset = (self.units.len() as f64 * (f64::from(norm) / 10000.)).ceil() as usize;
         let target = self.units.get(offset)?;
-        let drawn: std::collections::HashSet<_> = s
-            .text
-            .body
-            .spans
-            .iter()
-            .filter(|span| span.rects.iter().any(|r| r.width > 0. && r.height > 0.))
-            .map(|span| {
-                (
-                    span.source.path.as_str(),
-                    span.source.node_index,
-                    span.source.offset,
-                )
-            })
-            .collect();
+        let g = self.geometry(s);
         let mut previous = None;
         let mut last = None;
         for (i, u) in self.units.iter().enumerate() {
@@ -199,10 +276,7 @@ impl Index {
                 continue;
             }
             last = Some(node);
-            let Some(path) = s.text.paths.get(&u.parent) else {
-                continue;
-            };
-            if drawn.contains(&(path.as_str(), u.node, u.start)) {
+            if g.heads[i].is_some() {
                 if i >= offset || node == (target.parent, target.node) {
                     return Some(i);
                 }
@@ -254,19 +328,64 @@ impl Endpoint {
         Ok(reply)
     }
 
-    // 连续阅读退出探针。只索引当前视口内的字素，再按正文顺序选取
-    // 第一个有可见首字素的学习单位。没有正文时不伪造章首或末次点击。
+    pub(super) fn reading_window(&self, version: Version) -> Result<Reply, Error> {
+        let doc = self.session.current(version)?;
+        let index = doc.chapter.as_ref().ok_or(Error::InvalidRequest)?;
+        let s = &doc.snapshot;
+        let (scroll, extent, padding, at_end) = axis(s);
+        let g = index.geometry(s);
+        let total = index.units.len();
+        let mut metadata = json!({"document":version.document,"revision":version.revision,"chapter":index.key,"total":total,"at_end":at_end});
+        // 纯媒体章不发明文字锚。物理章末可以单独用于完成判定。
+        let read = if at_end { total } else { g.before(scroll) };
+        let end = if at_end {
+            total
+        } else {
+            g.before(scroll + extent)
+        };
+        // 首边的光标采样包含正文内边距，进度分子则以实际视口边为准。
+        let probe = scroll + padding + 2.;
+        let pos = g.caret_edges.partition_point(|&far| far <= probe);
+        let start = g
+            .edges
+            .get(pos)
+            .map(|&(i, _)| i)
+            .filter(|&i| i < total && g.heads[i].is_some());
+        metadata["read"] = json!(read);
+        metadata["end"] = json!(end);
+        metadata["point"] = match start {
+            Some(i) => {
+                let span = index.span(s, i)?;
+                if span.rects.iter().any(|r| {
+                    r.width > 0.
+                        && r.height > 0.
+                        && r.x < s.view.width
+                        && r.y < s.view.height
+                        && r.x + r.width > 0.
+                        && r.y + r.height > 0.
+                }) {
+                    index.point(s, i)?
+                } else {
+                    Value::Null
+                }
+            }
+            None => Value::Null,
+        };
+        Ok(Reply {
+            metadata,
+            png: vec![],
+        })
+    }
+
+    // 无内边距的几何查询，保留与 first_visible_unit 相同的中心点判据。
     pub(super) fn first_visible_unit(&self, version: Version) -> Result<Reply, Error> {
         let doc = self.session.current(version)?;
         let index = doc.chapter.as_ref().ok_or(Error::InvalidRequest)?;
         let s = &doc.snapshot;
-        let visible: std::collections::HashSet<_> = s
-            .text
-            .body
-            .spans
-            .iter()
-            .filter(|span| {
-                span.rects
+        let unit = index.geometry(s).heads.iter().position(|head| {
+            head.is_some_and(|i| {
+                s.text.body.spans[i]
+                    .rects
                     .iter()
                     .find(|r| r.width > 0. && r.height > 0.)
                     .is_some_and(|r| {
@@ -274,19 +393,6 @@ impl Endpoint {
                             && (0. ..s.view.height).contains(&(r.y + r.height / 2.))
                     })
             })
-            .map(|span| {
-                (
-                    span.source.path.as_str(),
-                    span.source.node_index,
-                    span.source.offset,
-                )
-            })
-            .collect();
-        let unit = index.units.iter().position(|u| {
-            s.text
-                .paths
-                .get(&u.parent)
-                .is_some_and(|p| visible.contains(&(p.as_str(), u.node, u.start)))
         });
         let point = unit.map(|i| index.point(s, i)).transpose()?;
         Ok(Reply {

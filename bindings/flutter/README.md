@@ -95,7 +95,7 @@ flutter test --no-pub -r expanded tool/diagnostics_test.dart
 
 `FlSession.loadChapter` 加载宿主已经净化的静态章节，提供 chapter 稳定键、units 原生总数和可选的包内 entry。点击后的 `FlMark.anchor` 可经 toJson 保存、FlChapterAnchor.fromJson 读取。重新打开同版章节或 reflow 后，把当前帧版本和定位记录交给 restoreAnchor。chapterPoints 返回的 start 和 end 可用于 highlight。旧格式连续阅读书签可用 restoreBookmark，须区分近似与精确落点。旧进度没有可用的目标时返回 FlBookmarkLanding.unresolved，保持原位。见[协议约束](../../docs/host-api.md)和[原创 EPUB 复跑](../../conformance/hosts/reader/README.md)。
 
-退出时可调用 `FlSession.firstVisibleUnit(page)` 取得当前静态章节的正文位置。返回 null 或超时时沿用已有可信记录，勿覆盖为章首。桌面调试桥 `preview_transport.dart` 在本包与示例间共享，供[跨仓临时库验收](../../conformance/hosts/reader/README.md#旧书签与阅读位置往返)直接使用。调试桥需要本地可执行文件，未接入移动端生产应用。
+退出时调用 `FlSession.readingWindow(page)`。使用 progress 保存章内进度，用 point 的学习单位序号保存重开位置。两者独立，章末进度为 1 时仍可能有精确位置。range 是可空的半开区间。无可见正文点或超时时勿编造精确位置。只需按字形中心是否可见查询时可另用 `firstVisibleUnit(page)`。桌面调试桥 `preview_transport.dart` 在本包与示例间共享，供[跨仓临时库验收](../../conformance/hosts/reader/README.md#旧书签与阅读位置往返)直接使用。调试桥需要本地可执行文件，未接入移动端生产应用。
 
 ## 窗口变化与媒体查询
 
