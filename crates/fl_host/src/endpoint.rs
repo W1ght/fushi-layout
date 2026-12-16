@@ -23,6 +23,8 @@ struct Settings {
     font_size: f64,
     writing_mode: String,
     theme: String,
+    #[serde(default)]
+    pointers: Vec<crate::Pointer>,
 }
 
 impl Settings {
@@ -45,6 +47,7 @@ impl Settings {
             font_size: self.font_size,
             writing_mode: self.writing_mode,
             theme: self.theme,
+            pointers: crate::Pointers::new(&self.pointers),
             ..View::default()
         })
     }

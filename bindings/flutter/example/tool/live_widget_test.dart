@@ -190,6 +190,16 @@ void main() {
     expect(translated(), isTrue);
     await activate('CN');
     expect(translated(), isFalse);
+    final hidden = page().version;
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: const Offset(4, 4));
+    await until(() => page().version.revision == hidden.revision + 1);
+    expect(page().version.document, hidden.document);
+    expect(translated(), isFalse);
+    await mouse.removePointer();
+    await until(() => page().version.revision == hidden.revision + 2);
+    expect(page().version.document, hidden.document);
+    expect(translated(), isFalse);
     await activate('CN');
     expect(translated(), isTrue);
     expect(callbacks, isEmpty);

@@ -17,6 +17,51 @@ use super::query_cond::{
 use super::{split_top_level, split_top_level_ws};
 use crate::css_math::{eval_length_px, LengthContext};
 
+/// 宿主上报的指针精度和悬停能力。第一项为主指针，其余参与 any-pointer 与 any-hover。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pointer {
+    Fine,
+    FineHover,
+    Coarse,
+    CoarseHover,
+}
+
+impl Pointer {
+    fn fine(self) -> bool {
+        matches!(self, Self::Fine | Self::FineHover)
+    }
+    fn hover(self) -> bool {
+        matches!(self, Self::FineHover | Self::CoarseHover)
+    }
+}
+
+/// 不记录设备标识，也不按操作系统猜测。省略时与无输入设备的参考环境一致。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Pointers {
+    primary: Option<Pointer>,
+    fine: bool,
+    coarse: bool,
+    hover: bool,
+}
+
+impl Pointers {
+    pub const NONE: Self = Self {
+        primary: None,
+        fine: false,
+        coarse: false,
+        hover: false,
+    };
+    pub fn new(devices: &[Pointer]) -> Self {
+        Self {
+            primary: devices.first().copied(),
+            fine: devices.iter().any(|p| p.fine()),
+            coarse: devices.iter().any(|p| !p.fine()),
+            hover: devices.iter().any(|p| p.hover()),
+        }
+    }
+}
+
 /// 媒体查询求值环境。除视口外的字段描述参考端「设备」的能力与用户偏好。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaEnv {
@@ -67,6 +112,19 @@ pub struct MediaEnv {
 const HEADLESS_SCREEN: [f64; 2] = [800., 600.];
 
 impl MediaEnv {
+    pub(crate) fn with_pointers(mut self, p: Pointers) -> Self {
+        self.pointer = match p.primary {
+            None => "none",
+            Some(device) if device.fine() => "fine",
+            Some(_) => "coarse",
+        };
+        self.hover = p.primary.is_some_and(Pointer::hover);
+        self.any_pointer_fine = p.fine;
+        self.any_pointer_coarse = p.coarse;
+        self.any_hover = p.hover;
+        self
+    }
+
     /// 对照参考端的环境：Linux x64 Chrome for Testing 158，`--headless=new`。
     ///
     /// - 视口、DPR 来自 `Emulation.setDeviceMetricsOverride`（`mobile: false`），未传

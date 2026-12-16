@@ -158,7 +158,7 @@ pub(crate) use container_query::measure as measure_containers;
 use fl_selectors::tree::Tree;
 use fl_selectors::Complex;
 use generated::Pseudo;
-pub use media::MediaEnv;
+pub use media::{MediaEnv, Pointer, Pointers};
 use selector_match::{matches_selector, MatchEnv};
 use sheet_items::{find_top_level_byte, strip_important};
 pub use stylesheet::snapshot_at_rules;
@@ -1297,6 +1297,7 @@ pub struct StyleEngine {
     container_dependent: std::cell::Cell<bool>,
     /// 媒体查询求值用的设备像素比（`resolution`），由调用方按渲染参数设置。
     pub(crate) device_pixel_ratio: f64,
+    pub(crate) pointers: Pointers,
     /// 本地资源根：`<link>`、`@import` 与 `@font-face` 本地文件都经它解析（[`crate::local_resource`]）。
     pub(crate) resource_root: crate::local_resource::ResourceRoot,
     image_urls: Vec<(PathBuf, String)>,
@@ -1352,6 +1353,7 @@ pub fn load_document_styles_in(
         registry: custom_props::PropertyRegistry::default(),
         container_dependent: std::cell::Cell::new(false),
         device_pixel_ratio: 1.0,
+        pointers: Pointers::NONE,
     };
 
     // 1. UA 默认样式表（对齐 Chromium html.css 核心块/行内/外边距/details/button 规则）。
@@ -1614,6 +1616,7 @@ impl StyleEngine {
     /// 参考端环境下的媒体查询环境（见 [`MediaEnv::reference`]）。
     pub(crate) fn media_env(&self, viewport_w: f64, viewport_h: f64) -> MediaEnv {
         Self::document_media_env(viewport_w, viewport_h, self.device_pixel_ratio)
+            .with_pointers(self.pointers)
     }
 
     /// 文档的媒体查询环境：样式级联（[`Self::media_env`]）与脚本的 `matchMedia`

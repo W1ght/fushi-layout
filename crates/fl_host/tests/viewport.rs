@@ -199,3 +199,93 @@ fn inactive_queries_are_collectable_while_listeners_stay_live() {
         .unwrap();
     assert_eq!(observed, "true");
 }
+
+fn pointer_view(devices: Value) -> Value {
+    let mut value = settings([300, 200, 1]);
+    value["pointers"] = devices;
+    value
+}
+
+#[test]
+fn pointer_changes_update_css_and_media_without_resizing() {
+    let html = r#"<!doctype html><style>
+    @font-face{font-family:A;src:url(a.woff)}
+    body{font:8px A;margin:0}#box{width:10px;height:10px}
+    @media(pointer:coarse){#box{width:20px}}
+    @media(any-hover:hover){#box{width:30px}}
+    @media(hover:hover){#box{width:40px}}
+    </style><div id=box></div><p id=log></p><script>
+    const queries=['(pointer:fine)','(pointer:coarse)','(hover:hover)','(any-pointer:fine)','(any-pointer:coarse)','(any-hover:hover)'].map(s=>matchMedia(s));
+    let count=0;
+    function paint(){document.getElementById('log').textContent=queries.map(q=>Number(q.matches)).join('')+'/'+document.getElementById('box').offsetWidth+'/'+count}
+    for(const q of queries)q.onchange=()=>{count++;paint()};
+    onresize=()=>{throw Error('unexpected resize')};paint();
+    </script>"#;
+    let mut host = Endpoint::interactive(Arc::new(Assets));
+    let mut page = load(&mut host, "load_interactive", html);
+    assert_eq!(label(&page), "000000/10/0");
+    for (pointers, expected) in [
+        (json!(["coarse"]), "010010/20/2"),
+        (json!(["coarse", "fine_hover"]), "010111/30/4"),
+        (json!(["fine_hover", "coarse"]), "101111/40/7"),
+        (json!(["fine_hover"]), "101101/40/8"),
+        (json!(["fine"]), "100100/10/10"),
+        (json!(["coarse_hover"]), "011011/40/16"),
+        (json!([]), "000000/10/20"),
+    ] {
+        page = call(
+            &mut host,
+            json!({"op":"reflow","version":version(&page),"view":pointer_view(pointers)}),
+        )
+        .unwrap();
+        assert_eq!(label(&page), expected);
+        assert!(page.metadata.get("action").is_none());
+    }
+    for invalid in [json!(["invalid"]), json!([1]), json!("fine")] {
+        assert!(matches!(
+            call(
+                &mut host,
+                json!({"op":"reflow","version":version(&page),"view":pointer_view(invalid)})
+            ),
+            Err(Error::InvalidRequest)
+        ));
+    }
+    let same = call(
+        &mut host,
+        json!({"op":"reflow","version":version(&page),"view":settings([300,200,1])}),
+    )
+    .unwrap();
+    assert_eq!(version(&same), version(&page));
+}
+
+#[test]
+fn child_css_and_picture_use_the_same_devices() {
+    use std::sync::Mutex;
+    #[derive(Default)]
+    struct Images(Mutex<Vec<String>>);
+    impl ResourceProvider for Images {
+        fn read(&self, kind: ResourceKind, key: &str, _: u64) -> Option<Vec<u8>> {
+            if kind == ResourceKind::Image {
+                self.0.lock().unwrap().push(key.into());
+            }
+            None
+        }
+    }
+    let files = Arc::new(Images::default());
+    let mut host = Endpoint::interactive(files.clone());
+    let html = r#"<!doctype html><iframe srcdoc="<style>body{background:red}@media(hover:hover){body{background:blue}}</style><body></body>"></iframe><picture><source media="(pointer:fine)" srcset="fine.png"><img src="other.png"></picture>"#;
+    let first = load(&mut host, "load_interactive", html);
+    let next = call(
+        &mut host,
+        json!({"op":"reflow","version":version(&first),"view":pointer_view(json!(["fine_hover"]))}),
+    )
+    .unwrap();
+    assert_ne!(first.png, next.png);
+    assert_eq!(*files.0.lock().unwrap(), ["other.png", "fine.png"]);
+    let static_page = call(
+        &mut host,
+        json!({"op":"load","html":html,"view":pointer_view(json!(["fine_hover"]))}),
+    )
+    .unwrap();
+    assert_eq!(static_page.png, next.png);
+}

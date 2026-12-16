@@ -95,7 +95,9 @@ flutter test --no-pub -r expanded tool/diagnostics_test.dart
 
 通过 `FlSession.reflow` 提交新视图。交互主文档的窗口和媒体查询监听器在同一帧内响应。实时页面继续使用回复里的 timeline。重排失败时保留上一张图，脚本出错后需重新加载才可继续交互。
 
-从仓库根目录复跑，FL_CHROME 指向已准备好的 Chrome 可执行文件。媒体查询用例按 Chrome 每步匹配值验证通知次数。不同设备的指针和悬停能力另列。
+从仓库根目录复跑，FL_CHROME 指向已准备好的 Chrome 可执行文件。媒体查询用例按 Chrome 每步匹配值验证通知次数。分别用桌面配置和 Chrome 触控模拟与宿主逐项对照，不排除指针和悬停查询。
+
+`FlSettings.pointers` 第一项是主设备。触屏为主且接有鼠标的示例可写为 `const FlSettings(pointers: [FlPointer.coarse, FlPointer.fineHover])`。每次重排都传当前设备列表，传空列表恢复无指针设置。词典与练习卡示例监听 Flutter 的鼠标连接状态，收到鼠标事件后更新视图，移除后恢复默认设置。示例不自动枚举触屏或手写笔。
 
 ```powershell
 $env:FL_CHROME = $env:CHROME

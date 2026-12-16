@@ -25,9 +25,10 @@ impl<'a> LayoutContext<'a> {
                 dom,
                 crate::images::srcset::Env {
                     dpr: cfg.device_pixel_ratio,
+                    pointers: env.resources.map(|r| r.pointers).unwrap_or_default(),
                     viewport,
                 },
-                env.resources,
+                env.resources.map(|r| (r.root, r.dir)),
             ),
             rotated: BTreeMap::new(),
             general: BTreeMap::new(),

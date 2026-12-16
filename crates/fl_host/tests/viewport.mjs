@@ -11,7 +11,9 @@ try {
   await send('Page.enable');
   await send('Runtime.enable');
   const log = [];
-  const media = process.argv[3] === '--media';
+  const touch = process.argv[3] === '--media-touch';
+  if (touch) await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+  const media = touch || process.argv[3] === '--media';
   const file = media ? '../../../conformance/corpus/dict/mdx/media-queries-match-media.html' : './viewport.html';
   const result = media ? 'queries.map(q => [q, Number(matchMedia(q).matches)])'
     : "[document.getElementById('log').textContent, devicePixelRatio, dense.matches]";

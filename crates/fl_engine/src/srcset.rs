@@ -24,6 +24,7 @@ pub(crate) struct Selected {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Env {
     pub dpr: f64,
+    pub pointers: crate::style::Pointers,
     pub viewport: [f64; 2],
 }
 
@@ -467,7 +468,7 @@ fn media_condition(cond: &str, env: Env) -> bool {
 
 fn media_env(env: Env) -> crate::style::media::MediaEnv {
     let [w, h] = env.viewport;
-    crate::style::media::MediaEnv::reference(w, h, env.dpr)
+    crate::style::media::MediaEnv::reference(w, h, env.dpr).with_pointers(env.pointers)
 }
 
 #[cfg(test)]
@@ -475,6 +476,7 @@ mod tests {
     use super::*;
 
     const ENV: Env = Env {
+        pointers: crate::style::Pointers::NONE,
         dpr: 2.,
         viewport: [400., 800.],
     };
@@ -502,6 +504,28 @@ mod tests {
         // DPR 不超过 1 时只要高于当前密度就取下一个。
         assert_eq!(selection_logic(&[0.5, 2.], 1.), 1);
         assert_eq!(selection_logic(&[1., 2.], 3.), 1);
+    }
+
+    #[test]
+    fn pointer_conditions_apply_to_source_sizes() {
+        use crate::style::{Pointer, Pointers};
+        let mixed = Env {
+            pointers: Pointers::new(&[Pointer::Coarse, Pointer::FineHover]),
+            ..ENV
+        };
+        let sizes = Some("(hover: hover) 40px, (any-hover: hover) 30px, 20px");
+        assert_eq!(source_size(sizes, ENV), 20.);
+        assert_eq!(source_size(sizes, mixed), 30.);
+        assert_eq!(
+            source_size(
+                sizes,
+                Env {
+                    pointers: Pointers::new(&[Pointer::FineHover]),
+                    ..ENV
+                }
+            ),
+            40.
+        );
     }
 
     #[test]

@@ -424,13 +424,26 @@ class FlMark {
   final int? offset;
 }
 
+/// 只发送精度和悬停能力。第一个为主指针，其他设备参与 any-pointer 和 any-hover。
+enum FlPointer {
+  fine('fine'),
+  fineHover('fine_hover'),
+  coarse('coarse'),
+  coarseHover('coarse_hover');
+
+  const FlPointer(this.wire);
+  final String wire;
+}
+
 class FlSettings {
   const FlSettings(
       {this.size = const ui.Size(360, 640),
       this.dpr = 1,
       this.fontSize = 16,
       this.mode = 'horizontal-tb',
-      this.theme = 'light'});
+      this.theme = 'light',
+      this.pointers = const []});
+  final List<FlPointer> pointers;
   final ui.Size size;
   final double dpr, fontSize;
   final String mode, theme;
@@ -440,6 +453,7 @@ class FlSettings {
         'dpr': dpr,
         'font_size': fontSize,
         'writing_mode': mode,
-        'theme': theme
+        'theme': theme,
+        if (pointers.isNotEmpty) 'pointers': [for (final p in pointers) p.wire]
       };
 }

@@ -223,13 +223,35 @@ pub fn render_host_tree(
     root: crate::local_resource::ResourceRoot,
     children: Option<&[Option<SubframeDoc>]>,
 ) -> Result<HostFrame, String> {
+    render_host_tree_with_pointers(
+        document,
+        base_dir,
+        opts,
+        axes,
+        root,
+        children,
+        crate::style::Pointers::NONE,
+    )
+}
+
+/// 宿主提供的输入能力应用于整棵文档树，包含子窗口、容器查询和响应式选图。
+pub fn render_host_tree_with_pointers(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    root: crate::local_resource::ResourceRoot,
+    children: Option<&[Option<SubframeDoc>]>,
+    pointers: crate::style::Pointers,
+) -> Result<HostFrame, String> {
     check_matrix(opts, axes)?;
     let root = if children.is_some_and(|list| !list.is_empty()) {
         root.share_tree_fonts()
     } else {
         root
     };
-    let env = FrameEnv::with_root(axes, RasterMode::Portable, opts, root)?;
+    let mut env = FrameEnv::with_root(axes, RasterMode::Portable, opts, root)?;
+    env.pointers = pointers;
     let frames = match children {
         Some(list) => Frames::Given(list),
         None => Frames::Static {
@@ -426,6 +448,7 @@ enum Frames<'a> {
 
 /// 主文档与全部子文档共用的渲染环境。
 struct FrameEnv<'a> {
+    pointers: crate::style::Pointers,
     axes: &'a Axes<'a>,
     raster: RasterMode,
     hyphenation: HyphenationRegistry,
@@ -461,12 +484,14 @@ pub(crate) fn layout_for_script(
     opts: &RenderOptions,
     axes: &Axes<'_>,
     package: Option<&crate::local_resource::ResourceRoot>,
+    pointers: crate::style::Pointers,
 ) -> Result<(LayoutOutput, DomTree, BTreeMap<NodeId, ComputedStyle>), String> {
     check_matrix(opts, axes)?;
-    let env = match package {
+    let mut env = match package {
         Some(root) => FrameEnv::with_root(axes, RasterMode::Portable, opts, root.clone())?,
         None => FrameEnv::new(axes, RasterMode::Portable, opts, base_dir)?,
     };
+    env.pointers = pointers;
     let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), None)?;
     let computed = styled.styles.clone();
     let (output, _scene, _) =
@@ -612,6 +637,7 @@ impl<'a> FrameEnv<'a> {
             axes,
             raster,
             hyphenation,
+            pointers: Default::default(),
             frames_left: Cell::new(crate::subframe::MAX_FRAMES),
             root,
         })
@@ -671,6 +697,7 @@ impl<'a> FrameEnv<'a> {
         style_engine.scripting = scripting;
         // 媒体查询的 `resolution` 取参考端的 DPR（见 MediaEnv::reference）。
         style_engine.device_pixel_ratio = opts.device_pixel_ratio;
+        style_engine.pointers = self.pointers;
         // 分页时视口是首页的页面区域（css-page-3 §3.2；Blink 的初始包含块按首页求）。各页的页盒与
         // 页边距由页面选择器决定，先用调用方视口求一次样式，得到根元素样式、用到的页名与首页页名。
         let mut styles = style_engine.compute_tree_with_viewport(
@@ -750,7 +777,11 @@ impl<'a> FrameEnv<'a> {
                 self.raster,
                 &mut |_| Ok(None),
                 styled.page_model.as_ref(),
-                Some((&self.root, base_dir)),
+                Some(crate::layout::ImageResources {
+                    root: &self.root,
+                    dir: base_dir,
+                    pointers: self.pointers,
+                }),
             )?;
             let measured =
                 measure_containers(&styled.dom, &styled.styles, &output.layout_dump.root);
@@ -816,7 +847,11 @@ impl<'a> FrameEnv<'a> {
                 self.raster,
                 &mut embed,
                 page_model.as_ref(),
-                Some((&self.root, base_dir)),
+                Some(crate::layout::ImageResources {
+                    root: &self.root,
+                    dir: base_dir,
+                    pointers: self.pointers,
+                }),
             )?
         };
         for (key, font) in std::mem::take(&mut scene.foreign_fonts) {

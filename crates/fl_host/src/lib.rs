@@ -9,7 +9,7 @@ use fl_engine::{
     frame::Frame,
     layout::LayoutOutput,
     local_resource::{ResourceRoot, ScriptReads},
-    pipeline::{render_host_tree, Axes, HostFrame},
+    pipeline::{render_host_tree_with_pointers, Axes, HostFrame},
     style::MatrixInjection,
     RenderOptions,
 };
@@ -20,6 +20,7 @@ use std::{
 };
 
 pub use fl_engine::local_resource::{ResourceKind, ResourceProvider};
+pub use fl_engine::style::{Pointer, Pointers};
 
 static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(1);
 const MAX_EVENTS: usize = 256;
@@ -70,6 +71,7 @@ pub struct View {
     pub line_height: String,
     pub writing_mode: String,
     pub theme: String,
+    pub pointers: Pointers,
 }
 
 impl Default for View {
@@ -83,6 +85,7 @@ impl Default for View {
             line_height: "normal".into(),
             writing_mode: "horizontal-tb".into(),
             theme: "light".into(),
+            pointers: Default::default(),
         }
     }
 }
@@ -198,13 +201,14 @@ fn render(
         fonts,
         frame,
         styles,
-    } = render_host_tree(
+    } = render_host_tree_with_pointers(
         document,
         &root.dir,
         &opts,
         &axes,
         reads.map_or(&root.source, ScriptReads::root).clone(),
         root.frames.as_deref(),
+        view.pointers,
     )
     .map_err(Error::Render)?;
     Ok(Snapshot {

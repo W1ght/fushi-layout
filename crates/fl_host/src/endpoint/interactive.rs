@@ -55,8 +55,11 @@ fn sync_layout(
         &root.source,
     )
     .ok_or(Error::InvalidRoot)?;
-    js.sync_layout(std::sync::Arc::new(layout), view.dpr)
-        .map_err(failed)?;
+    js.sync_layout(
+        std::sync::Arc::new(layout.with_pointers(view.pointers)),
+        view.dpr,
+    )
+    .map_err(failed)?;
     Ok(reads)
 }
 

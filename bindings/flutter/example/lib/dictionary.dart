@@ -33,12 +33,47 @@ class _DictionaryPageState extends State<DictionaryPage> {
   String status = '正在加载词条…';
   bool busy = true;
   String answer = '';
-  static const view = FlSettings(size: Size(410, 580), dpr: 2);
+  final _mouse = WidgetsBinding.instance.mouseTracker;
+  bool _connected = false;
+  FlSettings _view(bool mouse) => FlSettings(
+      size: const Size(410, 580),
+      dpr: 2,
+      pointers: mouse ? const [FlPointer.fineHover] : const []);
+
+  void _inputChanged() {
+    if (!mounted ||
+        busy ||
+        page == null ||
+        _connected == _mouse.mouseIsConnected) return;
+    unawaited(_updateInput());
+  }
+
+  // 连接状态可能在首帧、翻面或滚动期间改变，始终以最后一次成功发布的版本重排。
+  Future<void> _updateInput() async {
+    busy = true;
+    try {
+      while (mounted && _connected != _mouse.mouseIsConnected) {
+        final next = _mouse.mouseIsConnected;
+        final result = await session!.reflow(page!.version, _view(next));
+        _connected = next;
+        _replace(result, status);
+      }
+    } catch (_) {
+      if (mounted)
+        setState(() {
+          status = '输入设备变化后重排失败';
+        });
+    } finally {
+      busy = false;
+    }
+  }
+
   final editor = TextEditingController();
   Offset? pendingScroll;
   @override
   void initState() {
     super.initState();
+    _mouse.addListener(_inputChanged);
     unawaited(_load());
   }
 
@@ -85,6 +120,8 @@ class _DictionaryPageState extends State<DictionaryPage> {
         return;
       }
       session = host;
+      _connected = _mouse.mouseIsConnected;
+      final view = _view(_connected);
       final loaded = await host.loadResilient(
           source.replaceFirst('../../../fonts/fonts.css', 'fonts.css'), view,
           scripts: true);
@@ -103,6 +140,7 @@ class _DictionaryPageState extends State<DictionaryPage> {
                 ? '点按输入框，提交读音后显示答案'
                 : '点按 CN 切换译文，或点按词条和发音链接';
       });
+      _inputChanged();
     } catch (_) {
       if (mounted)
         setState(() {
@@ -162,6 +200,7 @@ class _DictionaryPageState extends State<DictionaryPage> {
     } finally {
       pendingScroll = null;
       busy = false;
+      _inputChanged();
     }
   }
 
@@ -216,8 +255,8 @@ class _DictionaryPageState extends State<DictionaryPage> {
           action?.kind == FlActionKind.pycmd &&
           action?.target == 'showAnswer') {
         next.page.image.dispose();
-        final back =
-            await host.loadResilient(practiceBack, view, scripts: true);
+        final back = await host.loadResilient(practiceBack, _view(_connected),
+            scripts: true);
         diagnostics = back.diagnostics;
         _replace(
             back.page,
@@ -254,11 +293,13 @@ class _DictionaryPageState extends State<DictionaryPage> {
         setState(() {
           busy = false;
         });
+      _inputChanged();
     }
   }
 
   @override
   void dispose() {
+    _mouse.removeListener(_inputChanged);
     editor.dispose();
     page?.image.dispose();
     final host = session;

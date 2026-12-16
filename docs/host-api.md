@@ -105,6 +105,14 @@ hit 对可编辑控件回复 field，取值为 text、multiline 或 select。set
 
 交互加载、开启脚本的容错加载和实时时钟都使用 `EngineLayout::for_package`。主文档脚本读取元素矩形、计算样式、滚动几何和媒体查询时使用与绘制相同的资源包、基准目录、视口、字号、书写方向、主题与设备像素比。每条交互命令执行脚本前更新布局提供者并清空旧几何。重排使用目标视图，其余命令使用最近成功发布的视图。脚本任务内 DOM 和动画未变化时仍复用最近的布局。子窗口尚无独立的同步布局提供者。
 
+### 输入设备与媒体查询
+
+协议 1 的 view 新增可选数组 `pointers`。值按主设备优先排序，允许 `fine`、`fine_hover`、`coarse`、`coarse_hover`。前半部分表示精度，带 hover 后缀表示支持悬停。只提交能力，不传设备标识、位置或按键。Rust 端可用 `Pointers::new(&[Pointer::Coarse, Pointer::FineHover])` 表示以触控为主、另接鼠标。此时 pointer 为 coarse，hover 为 none，any-pointer 同时匹配 coarse 与 fine，any-hover 为 hover。
+
+省略或传空数组沿用锁定的无指针对照环境。每次 load 和 reflow 都传完整视图，重排时省略该字段会清除之前的设备能力。主指针或汇总能力变化会触发重新排版，已创建的媒体查询仅在匹配结果改变时收到 change。单独切换设备不派发窗口 resize，也不授予用户激活。未知枚举值或非数组输入拒绝执行。
+
+主文档的 CSS、脚本同步布局、matchMedia、容器查询复算、子文档 CSS 和 picture / sizes 选图共用相同设置。设备能力不包含当前位置，不能据此判断元素是否正被悬停。子文档脚本仍缺少独立的布局提供者。
+
 ### 视口变化
 
 `reflow` 校验版本和视图。相同设置返回原帧，不增加修订号。主文档启用交互脚本时，CSS 宽高改变会先派发窗口 resize。脚本能立即读取新布局。再按创建顺序派发匹配状态已改变的 MediaQueryList 的 change。支持 onchange、addListener、removeListener 和事件监听器。只改变 DPR 时不派发 resize，分辨率查询跨过阈值时仍派发 change。查询字符串沿用传入的值，尚未按浏览器方式规范化。

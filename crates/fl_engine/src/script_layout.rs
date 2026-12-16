@@ -52,6 +52,7 @@ pub struct EngineLayout {
     /// 断行，与渲染不一致（`--glyph-metrics freetype` 时实测断行不同）。
     glyph_metrics: GlyphMetricsBackend,
     package: Option<crate::local_resource::ResourceRoot>,
+    pointers: crate::style::Pointers,
     memo: Arc<Mutex<Vec<(String, LayoutSnapshot)>>>,
 }
 
@@ -71,6 +72,7 @@ impl EngineLayout {
             scale: axes.scale,
             glyph_metrics: glyph_metrics::backend(),
             package: None,
+            pointers: Default::default(),
             memo: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -88,6 +90,13 @@ impl EngineLayout {
         Some((layout, reads))
     }
 
+    /// 保持同步读取与最终绘制使用相同的指针环境。改变能力后不得复用旧样式。
+    pub fn with_pointers(mut self, pointers: crate::style::Pointers) -> Self {
+        self.pointers = pointers;
+        self.memo = Default::default();
+        self
+    }
+
     fn compute(&self, html: &str) -> Result<LayoutSnapshot, String> {
         let document = DomTree::parse_document(html);
         let axes = Axes {
@@ -102,6 +111,7 @@ impl EngineLayout {
                 &self.opts,
                 &axes,
                 self.package.as_ref(),
+                self.pointers,
             )
         })?;
         let paths = element_paths(&styled_dom);
@@ -154,7 +164,7 @@ impl LayoutProvider for EngineLayout {
     /// （[`crate::pipeline::script_media_env`]）。
     fn match_media(&self, query: &str) -> bool {
         crate::style::media::MediaQueryList::parse(query)
-            .matches(&crate::pipeline::script_media_env(&self.opts))
+            .matches(&crate::pipeline::script_media_env(&self.opts).with_pointers(self.pointers))
     }
 }
 

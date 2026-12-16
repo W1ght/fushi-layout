@@ -723,6 +723,13 @@ pub(crate) fn layout_scene(
     .map(|(output, scene, _)| (output, scene))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ImageResources<'a> {
+    pub root: &'a crate::local_resource::ResourceRoot,
+    pub dir: &'a std::path::Path,
+    pub pointers: crate::style::Pointers,
+}
+
 /// 同 [`layout_scene`]；给出 `page` 时按原生分页排版（视口即页面区域），并返回各页信息。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_scene_paged(
@@ -736,7 +743,7 @@ pub(crate) fn layout_scene_paged(
         crate::subframe::FrameRequest<'_>,
     ) -> Result<Option<crate::subframe::Subframe>, String>,
     page: Option<&crate::paged::PageModel>,
-    resources: Option<(&crate::local_resource::ResourceRoot, &std::path::Path)>,
+    resources: Option<ImageResources<'_>>,
 ) -> Result<(LayoutOutput, Scene, Vec<crate::paged::Page>), String> {
     // 子框架按（树序下标, 视口）缓存：多遍排版中视口不变的 iframe 只排一次，
     // 不重复消耗框架预算（`subframe::MAX_FRAMES`）。
@@ -838,7 +845,7 @@ fn layout_scene_pass(
     inputs: &PassInputs,
     embed: &mut Embed<'_>,
     page: Option<&crate::paged::PageModel>,
-    resources: Option<(&crate::local_resource::ResourceRoot, &std::path::Path)>,
+    resources: Option<ImageResources<'_>>,
 ) -> Result<page_reflow::PagedPass, String> {
     let root_id = source_dom
         .document_element()
@@ -913,7 +920,7 @@ fn layout_scene_pass(
 
 /// 一次排版的共同输入。
 pub(super) struct RunEnv<'e> {
-    resources: Option<(&'e crate::local_resource::ResourceRoot, &'e std::path::Path)>,
+    resources: Option<ImageResources<'e>>,
     dom: &'e DomTree,
     styles: &'e BTreeMap<NodeId, ComputedStyle>,
     fonts: &'e FontRegistry,
