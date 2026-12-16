@@ -230,23 +230,7 @@ fn security_sandbox_blocks_network_traversal_and_infinite_loops() {
     assert!(sess.click("#ext").unwrap());
     assert!(sess.host_actions().unwrap().is_empty());
 
-    // 朴素死循环（含被 try/catch 包住的）由 QuickJS 中断回调在墙钟上限内打断，中断异常不可捕获，
-    // 会话作废。
-    let mut spin = ScriptSession::new(
-        "<html><body></body></html>",
-        ScriptConfig {
-            call_time_limit: Duration::from_millis(300),
-            ..ScriptConfig::default()
-        },
-    )
-    .unwrap();
-    let t = Instant::now();
-    let err = spin
-        .eval_script("try { while (true) {} } catch (e) { 'caught' }")
-        .unwrap_err();
-    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
-    assert!(err.contains("墙钟"), "应因墙钟上限报错：{err}");
-    assert!(spin.is_dead());
+    assert_spin_interrupts("try { while (true) {} } catch (e) { 'caught' }");
 
     // 拒绝加载 http/https 外链 <script src>：记为脚本错误，不中断文档。
     let remote_html = r#"<!DOCTYPE html><html><head><script src="https://evil.example/x.js"></script></head><body></body></html>"#;
@@ -2375,15 +2359,35 @@ fn small_bigint_arithmetic_unchanged() {
 /// 进程以 `Assertion failed: p->ref_count > 0` 中止。现在进程不崩、工作线程退出。
 #[test]
 fn interrupted_promise_job_does_not_corrupt_context() {
-    let cases = [
-        "Promise.resolve().then(function () { for (;;); }); 1",
-        "Promise.resolve().then(function () { var x = 2n ** 32000n - 1n; for (;;) x * x; }); 1",
-    ];
-    for code in cases {
-        let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(300)).unwrap();
-        let err = sess.eval_script(code).unwrap_err();
-        assert_eq!(err, "脚本执行超过墙钟上限，会话已作废", "{code}");
-        assert_worker_exits(sess, Duration::from_secs(1));
+    assert_spin_interrupts("Promise.resolve().then(function () { for (;;); }); 1");
+    let code =
+        "Promise.resolve().then(function () { var x = 2n ** 32000n - 1n; for (;;) x * x; }); 1";
+    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(300)).unwrap();
+    let err = sess.eval_script(code).unwrap_err();
+    assert_eq!(err, "脚本执行超过墙钟上限，会话已作废", "{code}");
+    assert_worker_exits(sess, Duration::from_secs(1));
+}
+
+/// 同步和 Promise 空循环都可能在 300 ms 内先耗尽默认执行步。提前墙钟截止点，
+/// 再用独立会话单测执行步。两次都必须由引擎中断，并且工作线程能正常退出。
+fn assert_spin_interrupts(code: &str) {
+    for (config, expected) in [
+        (quick_config(100), "脚本执行超过墙钟上限，会话已作废"),
+        (
+            ScriptConfig {
+                instruction_budget: 3_000_000,
+                ..untimed_config()
+            },
+            "脚本耗尽会话指令预算，会话已作废",
+        ),
+    ] {
+        let mut session = ScriptSession::new("<html><body></body></html>", config).unwrap();
+        let t = Instant::now();
+        let err = session.eval_script(code).unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert_eq!(err, expected, "{code}");
+        assert!(session.is_dead());
+        assert_worker_exits(session, Duration::from_secs(1));
     }
 }
 
