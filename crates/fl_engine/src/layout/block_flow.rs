@@ -602,7 +602,7 @@ impl<'a> LayoutContext<'a> {
             .collect();
         let rest_children = self.flatten_display_contents(&rest_raw);
         // 双槽内容不参与兄弟之间的注解空白传递，首行只借用祖先外边距。
-        self.horizontal_annotation_space = 0.0;
+        self.horizontal_annotation_space = Default::default();
 
         let temp_origin_y = avail_y + top_inset;
         let mut strut = MarginStrut::default();

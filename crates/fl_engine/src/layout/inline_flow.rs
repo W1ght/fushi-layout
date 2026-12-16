@@ -312,6 +312,7 @@ impl<'a> LayoutContext<'a> {
                     line_items,
                     ParagraphContext::around(&items, line.range.start, trim_end)
                         .with_tab_origin(tab_origin),
+                    container_id,
                     container_style,
                     origin_x,
                     geoms[line_idx],
@@ -413,6 +414,11 @@ impl<'a> LayoutContext<'a> {
         // 与下一行首个逻辑字素簇的逻辑起点各产出零宽矩形。
         if !track.is_empty() {
             track.push((y - origin_y, self.display_items.len()));
+            self.tracks.record_leads(
+                container_id,
+                &mut track,
+                geoms.iter().map(|g| (g.fragment_lead, g.fragment_gap)),
+            );
             self.tracks.lines.insert(container_id, track);
             self.tracks.line_starts.insert(container_id, track_starts);
         }
@@ -536,6 +542,8 @@ impl<'a> LayoutContext<'a> {
             }
             let baseline = y + ext.ascent;
             geoms.push(LineGeom {
+                fragment_lead: annotations[idx].fragment_lead,
+                fragment_gap: annotations[idx].gap_before,
                 top: y,
                 bottom: baseline + ext.descent,
                 baseline,

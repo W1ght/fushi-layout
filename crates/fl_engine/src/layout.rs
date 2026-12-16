@@ -396,14 +396,13 @@ struct LayoutContext<'a> {
     /// 供换列处折叠空白的零高度矩形取下一列首字素簇的光标。
     vertical_caret_start: BTreeMap<(NodeId, usize), f64>,
     /// 横排块格式化上下文中，前一个流内兄弟块留给当前块首行的注解空白：该兄弟末行
-    /// 下侧的富余、其后的块轴结束内边距与二者之间的折叠外边距。只供当前块自身的
-    /// 行内内容借用，不向其首个子块下传（祖先外边距由 `line_annotations` 另行计入）。
-    horizontal_annotation_space: f64,
+    /// 下侧的富余仅供当前块借用，只有折叠外边距可沿开放的块起始边继续传递。
+    horizontal_annotation_space: AnnotationSpace,
     /// 横排中最近排完的流内内容在块轴结束侧留下的注解空白，由下一个兄弟换算成
     /// [`Self::horizontal_annotation_space`]。独立格式化上下文、边框或没有行盒的内容会清零。
     horizontal_annotation_end: f64,
     /// 竖排中与 [`Self::horizontal_annotation_space`] 对应的块轴起始侧注解空白。
-    vertical_annotation_space: f64,
+    vertical_annotation_space: AnnotationSpace,
     /// 竖排中与 [`Self::horizontal_annotation_end`] 对应的块轴结束侧注解空白。
     vertical_annotation_end: f64,
     /// 正在排布的竖排列以 alphabetic 为主基线时（`text-orientation: sideways` 或 `sideways-*`），
@@ -585,10 +584,34 @@ impl VExtent {
     }
 }
 
+/// 区分直接兄弟提供的行盒留白和可沿首个流内子块继续折叠的外边距。
+#[derive(Default, Debug, Clone, Copy)]
+struct AnnotationSpace {
+    trailing: f64,
+    margin: f64,
+}
+
+impl AnnotationSpace {
+    fn inherited(self) -> Self {
+        Self {
+            trailing: 0.,
+            margin: self.margin,
+        }
+    }
+    fn total(self) -> f64 {
+        self.trailing + self.margin
+    }
+    fn key(self) -> [u64; 2] {
+        [self.trailing.to_bits(), self.margin.to_bits()]
+    }
+}
+
 /// 行间避让和注音定位使用同一次度量，避免混合字号的注音各自选择基线。
 #[derive(Debug, Default, Clone, Copy)]
 struct LineAnnotations {
     gap_before: f64,
+    /// 本行在碎片起点无法借用上一行留白时，注音在行盒之前需要的空间。
+    fragment_lead: f64,
     /// 同行上置注音共用的基线相对行基线的偏移（向下为正）。
     over_offset: Option<f64>,
     under_offset: Option<f64>,
@@ -597,6 +620,8 @@ struct LineAnnotations {
 /// 单行几何。
 #[derive(Debug, Clone, Copy)]
 struct LineGeom {
+    fragment_lead: f64,
+    fragment_gap: f64,
     top: f64,
     bottom: f64,
     baseline: f64,

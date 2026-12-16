@@ -418,6 +418,14 @@ impl<'a> LayoutContext<'a> {
         }
         if !track.is_empty() {
             track.push((natural_w, self.display_items.len()));
+            self.tracks.record_leads(
+                container_id,
+                &mut track,
+                annotations
+                    .iter()
+                    .take(col_count)
+                    .map(|a| (a.fragment_lead, a.gap_before)),
+            );
             self.tracks.lines.insert(container_id, track);
             self.tracks.line_starts.insert(container_id, track_starts);
         }

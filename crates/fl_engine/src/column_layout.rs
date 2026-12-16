@@ -48,6 +48,8 @@ pub(super) struct Tracks {
     /// 每个行内格式化上下文的行盒：（行盒块起点相对内容区块起点的逻辑偏移，该行首个绘制项序号），
     /// 末尾再追加一项（内容块终点，绘制项总数）。
     pub lines: BTreeMap<NodeId, Vec<(f64, usize)>>,
+    /// 正常连续排版可消耗上行空白。换栏或换页后要按当前碎片的可用空间重新判断。
+    pub annotation_leads: BTreeMap<NodeId, Vec<f64>>,
     pub fragments: BTreeMap<NodeId, Vec<Rect>>,
     /// 平衡后的栏高（碎片容器的块向尺寸）。排版阶段写入，碎片化阶段按它切栏。
     pub balanced: BTreeMap<NodeId, f64>,
@@ -71,6 +73,44 @@ pub(super) struct ChildCache {
 }
 
 impl Tracks {
+    pub(super) fn record_leads(
+        &mut self,
+        id: NodeId,
+        lines: &mut [(f64, usize)],
+        leads: impl Iterator<Item = (f64, f64)> + Clone,
+    ) {
+        if !leads.clone().any(|(lead, _)| lead > 0.) {
+            self.annotation_leads.remove(&id);
+            return;
+        }
+        // 两行间专为下一行上置注音补出的间隙随该行走，不能算进上一行的容量。
+        // 首行之前的已有空间（含内边距）由盒起点和行起点的差值给出。
+        let mut missing = Vec::with_capacity(lines.len() - 1);
+        for (i, (lead, gap)) in leads.enumerate() {
+            let own = if i == 0 { 0. } else { gap.min(lead) };
+            lines[i].0 -= own;
+            missing.push(lead - own);
+        }
+        self.annotation_leads.insert(id, missing);
+    }
+
+    fn missing_lead(
+        &self,
+        id: NodeId,
+        line: usize,
+        at: f64,
+        cols: Columns<'_>,
+        column: usize,
+    ) -> f64 {
+        if column == 0 || cols.in_preamble(column) {
+            return 0.;
+        }
+        let Some(lead) = self.annotation_leads.get(&id).and_then(|v| v.get(line)) else {
+            return 0.;
+        };
+        (lead - (at - cols.top).max(0.)).max(0.)
+    }
+
     /// 隐藏的 details 内容和正交子树试排会撤销临时绘制命令。
     /// 同时撤销对应的行号索引，防止将后续复用这些槽位的字形误当成试排内容。
     pub(super) fn rollback(&mut self, retained: usize) {
@@ -79,6 +119,7 @@ impl Tracks {
                 .retain(|_, lines| lines.last().is_some_and(|&(_, end)| end <= retained));
             let lines = &self.lines;
             self.line_starts.retain(|id, _| lines.contains_key(id));
+            self.annotation_leads.retain(|id, _| lines.contains_key(id));
         }
     }
 }
@@ -1531,6 +1572,40 @@ impl LayoutContext<'_> {
         }
     }
 
+    /// 只有首个流内子块能通过可折叠边继承外部空白。换栏时即使父盒能放下，
+    /// 也要进入这个子块重新检查空白，父盒的高度随内容一起更新。
+    fn needs_annotation_space(&self, id: NodeId, y: f64, cols: Columns<'_>, column: usize) -> bool {
+        if column == 0 || self.tracks.annotation_leads.is_empty() || self.is_monolithic(id, cols.wm)
+        {
+            return false;
+        }
+        if let Some(lines) = self.tracks.lines.get(&id) {
+            return self.tracks.missing_lead(
+                id,
+                0,
+                y + cols.flow.start_inset(self.style(id)) + lines[0].0,
+                cols,
+                column,
+            ) > 0.;
+        }
+        if y > cols.top + EPSILON {
+            return false;
+        }
+        let Some(first) = self.column_blocks(id).and_then(|v| v.first().copied()) else {
+            return false;
+        };
+        let (Some(&child), Some(&parent)) = (self.box_rects.get(&first), self.box_rects.get(&id))
+        else {
+            return false;
+        };
+        self.needs_annotation_space(
+            first,
+            y + cols.flow.start(child) - cols.flow.start(parent),
+            cols,
+            column,
+        )
+    }
+
     /// 排一个块级盒。`forced` 表示它前面是强制断点，`entry` 是它前面断点的吸引力。
     fn fragment_block(
         &mut self,
@@ -1577,8 +1652,27 @@ impl LayoutContext<'_> {
                 y = cols.top;
             }
         }
+        // 栏高未定的第一遍测量按独立块累计高度。最终顺序填充仍按实际栏内位置借用空白。
+        if pass.dry
+            && cols.pages.is_none()
+            && cols.height.is_infinite()
+            && !atom
+            && flow.block_size_auto(style)
+        {
+            if let (Some(leads), Some(lines)) = (
+                self.tracks.annotation_leads.get(&id),
+                self.tracks.lines.get(&id),
+            ) {
+                let extra = (leads[0] - flow.start_inset(style) - lines[0].0).max(0.);
+                pos.dy += extra;
+                y += extra;
+            }
+        }
+        // 即使整段能放下，换栏首行也可能要补回前一栏借出的注音空间。
+        let adjust_lead = self.needs_annotation_space(id, y, cols, pos.column);
         let split = !atom
-            && (y + size > cols.end_at(pos.column)
+            && (adjust_lead
+                || y + size > cols.end_at(pos.column)
                 || pass.early.iter().any(|&at| self.early_within(id, at))
                 || self.has_forced_break(id, cols));
         let children = if split { self.column_blocks(id) } else { None };
@@ -1606,6 +1700,10 @@ impl LayoutContext<'_> {
         } else if has_lines {
             let text_top = start + flow.start_inset(style);
             first = self.fragment_lines(id, text_top, inner, pos, entry, pass);
+        }
+        // 固定块尺寸不会被内容撑大。未跨段时新增间隙仅移动内容。
+        if !flow.block_size_auto(style) && first.column == pos.column {
+            pos.dy = first.dy;
         }
         pass.leave();
         if pass.aborted() {
@@ -1761,6 +1859,13 @@ impl LayoutContext<'_> {
         let entry_pos = *pos;
         // 首行被排除区推到后面的栏（`jump`）：盒仍从原处开始。
         let mut jumped = false;
+        let mut first_lead = 0.;
+        let cloned_inset =
+            if style.columns.decoration == BoxDecorationBreak::Clone && !style.columns.active() {
+                cols.flow.start_inset(style)
+            } else {
+                0.
+            };
         let mut start = 0;
         let mut shifts: Vec<Offset> = Vec::with_capacity(count);
         while start < count {
@@ -1768,9 +1873,15 @@ impl LayoutContext<'_> {
                 return *pos;
             }
             let end = cols.end_at(pos.column);
+            let at = top + lines[start].0 + pos.dy;
+            let extra = self
+                .tracks
+                .missing_lead(id, start, at + cloned_inset, cols, pos.column);
+            // 先用试排位置做容量检查。发生回退时不能把本栏留白带去下一栏。
+            let dy = pos.dy + extra;
             let mut stop = start;
             let mut early = false;
-            while stop < count && top + lines[stop + 1].0 + pos.dy <= end {
+            while stop < count && top + lines[stop + 1].0 + dy <= end {
                 stop += 1;
                 if stop < count {
                     let at = BreakAt::Line(id, stop);
@@ -1783,7 +1894,7 @@ impl LayoutContext<'_> {
                 }
             }
             if stop < count && !early {
-                let shortage = top + lines[stop + 1].0 + pos.dy - end;
+                let shortage = top + lines[stop + 1].0 + dy - end;
                 if stop == start {
                     if Self::jump(pos, top + lines[start].0, cols, pass) {
                         if start == 0 {
@@ -1813,6 +1924,10 @@ impl LayoutContext<'_> {
                     }
                 }
             }
+            if start == 0 {
+                first_lead = extra;
+            }
+            pos.dy = dy;
             pass.note_extent(pos.column, top + lines[stop].0 + pos.dy);
             if !pass.dry {
                 let (dx, dy) = pos.delta(cols);
@@ -1844,7 +1959,10 @@ impl LayoutContext<'_> {
         if jumped {
             entry_pos
         } else {
-            shifts[0]
+            Offset {
+                dy: shifts[0].dy - first_lead,
+                ..shifts[0]
+            }
         }
     }
 
@@ -1885,6 +2003,11 @@ impl LayoutContext<'_> {
                             rect.y += dy;
                         }
                     }
+                }
+                // 与整块平移保持一致。隐藏子树无片段，contents 只有后代参与分栏。
+                NodeKind::Element { .. } if self.style(child).display == Display::None => {}
+                NodeKind::Element { .. } if self.style(child).display == Display::Contents => {
+                    self.move_inline_fragments(child, cols, shift);
                 }
                 NodeKind::Element { .. } => {
                     if let Some(r) = self.box_rects.get(&child).copied() {

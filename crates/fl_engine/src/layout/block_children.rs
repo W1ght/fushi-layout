@@ -115,6 +115,14 @@ impl<'a> LayoutContext<'a> {
         let mut strut = MarginStrut::default();
         let mut top_strut = MarginStrut::default();
         let mut leading = true;
+        let container = self.style(container_id);
+        let balance = container.columns.active() && !container.columns.sequential();
+        let inherited_space = if !has_top_barrier && matches!(container.height, LengthOrAuto::Auto)
+        {
+            self.horizontal_annotation_space.inherited()
+        } else {
+            AnnotationSpace::default()
+        };
         let mut cursor: f64 = 0.0;
         let mut first_baseline_rel: Option<f64> = None;
         let mut last_baseline_rel: Option<f64> = None;
@@ -226,20 +234,24 @@ impl<'a> LayoutContext<'a> {
                 }
             }
             // 前一兄弟留下的块轴结束侧空白加上二者之间的折叠外边距，供本条目自身的首行
-            // 吸收上侧注解溢出。首个条目没有前一兄弟，外层兄弟的空白也不下传到这里；
-            // 独立格式化上下文同样不借用外部空白。
+            // 吸收上侧注解溢出。首个流内子块仅在起始边可折叠时继承外层空白。
+            // 独立格式化上下文不借用外部空白。
             let independent_fc = match &entry {
                 FlowEntry::Block(child) => self.establishes_independent_fc(*child),
                 FlowEntry::Anonymous(_) => false,
             };
-            self.horizontal_annotation_space = if leading || independent_fc {
-                0.0
+            self.horizontal_annotation_space = if independent_fc || balance {
+                AnnotationSpace::default()
+            } else if leading {
+                inherited_space
             } else {
-                self.horizontal_annotation_end
-                    + strut
+                AnnotationSpace {
+                    trailing: self.horizontal_annotation_end,
+                    margin: strut
                         .joined(MarginStrut::from_margin(child_mt))
                         .value()
-                        .max(0.0)
+                        .max(0.),
+                }
             };
             let prev_annot_end = std::mem::take(&mut self.horizontal_annotation_end);
             let anonymous = matches!(entry, FlowEntry::Anonymous(_));
@@ -443,7 +455,7 @@ impl<'a> LayoutContext<'a> {
             self.horizontal_annotation_end += strut.value().max(0.0);
         }
         // 传入值只属于本层条目，不能残留给外层后续的行内内容。
-        self.horizontal_annotation_space = 0.0;
+        self.horizontal_annotation_space = Default::default();
 
         let (eff_mt, eff_mb, content_height) = if leading {
             if !has_top_barrier {

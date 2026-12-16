@@ -2,6 +2,48 @@
 use super::*;
 
 impl<'a> LayoutContext<'a> {
+    /// 显式换行在含注音与普通行使用同一个零宽光标盒，随所在行参与碎片化。
+    pub(super) fn place_horizontal_break(
+        &mut self,
+        line_items: &[InlineItem],
+        li: usize,
+        container_id: NodeId,
+        container_style: &ComputedStyle,
+        geom: LineGeom,
+        piece_start_x: f64,
+    ) {
+        let InlinePayload::ForcedBreak {
+            elem_id: br_id,
+            cluster,
+        } = line_items[li].payload
+        else {
+            unreachable!()
+        };
+        let owner = line_items[li].owner_elem;
+        let box_baseline = geom.baseline - self.inline_shift(owner, container_id, Some(geom));
+        // quirk 下所在盒没有文字度量时，片段是盒基线上的空矩形（line_height_quirk.rs）。
+        let (ascent, descent) =
+            if self.control_without_text_metrics(line_items, li, container_id, container_style) {
+                (0.0, 0.0)
+            } else {
+                let m = self.resolve_font_metrics(self.style(owner));
+                (m.ascent, m.descent)
+            };
+        let rect = Rect {
+            x: snap_layout_unit(piece_start_x),
+            y: snap_layout_unit(box_baseline - ascent),
+            width: 0.0,
+            height: snap_layout_unit(ascent + descent),
+        };
+        if let Some(idx) = cluster {
+            if let Some(tc) = self.text_clusters.get_mut(&br_id) {
+                tc.rects[idx].push(rect);
+            }
+        } else {
+            self.box_rects.insert(br_id, rect);
+        }
+    }
+
     /// 行尾连字符；每个字素簇的矩形取其所属行内盒主字体的 ascent / descent（Blink 文本片段高度）。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn place_single_line(
@@ -47,8 +89,8 @@ impl<'a> LayoutContext<'a> {
                 clusters: Vec<usize>,
             },
             Atomic(NodeId, usize),
-            /// （`<br>` 元素, 所在盒, 文本簇下标, `line_items` 下标）。
-            Break(NodeId, NodeId, Option<usize>, usize),
+            /// 换行项在 `line_items` 中的下标。
+            Break(usize),
             ListMarker,
         }
         struct PlacedVisualPiece {
@@ -245,11 +287,11 @@ impl<'a> LayoutContext<'a> {
                             total_advance: w,
                         });
                     }
-                    InlinePayload::ForcedBreak { elem_id, cluster } => {
+                    InlinePayload::ForcedBreak { .. } => {
                         flush_text(self, &mut text_group, &mut run_pieces);
                         run_pieces.push(PlacedVisualPiece {
                             edges: [line_items[li].edge_width(3), line_items[li].edge_width(1)],
-                            kind: PieceKind::Break(elem_id, line_items[li].owner_elem, cluster, li),
+                            kind: PieceKind::Break(li),
                             cluster_advances: Vec::new(),
                             total_advance: 0.0,
                         });
@@ -417,7 +459,7 @@ impl<'a> LayoutContext<'a> {
                 PieceKind::Atomic(elem_id, _) => {
                     self.dom.node(*elem_id).parent.unwrap_or(container_id)
                 }
-                PieceKind::Break(_, owner, _, _) => *owner,
+                PieceKind::Break(li) => line_items[*li].owner_elem,
                 PieceKind::ListMarker => container_id,
             };
             line_frags.enter_slot(&self.inline_chain(slot_owner, container_id), starts_run);
@@ -467,34 +509,15 @@ impl<'a> LayoutContext<'a> {
                     cursor_x = piece_start_x + piece.total_advance + justify_after + piece.edges[1];
                     continue;
                 }
-                PieceKind::Break(br_id, owner, cluster, li) => {
-                    let box_baseline =
-                        geom.baseline - self.inline_shift(owner, container_id, Some(geom));
-                    // quirk 下所在盒没有文字度量时，片段是盒基线上的空矩形（line_height_quirk.rs）。
-                    let (ascent, descent) = if self.control_without_text_metrics(
+                PieceKind::Break(li) => {
+                    self.place_horizontal_break(
                         line_items,
                         li,
                         container_id,
                         container_style,
-                    ) {
-                        (0.0, 0.0)
-                    } else {
-                        let m = self.resolve_font_metrics(self.style(owner));
-                        (m.ascent, m.descent)
-                    };
-                    let rect = Rect {
-                        x: snap_layout_unit(piece_start_x),
-                        y: snap_layout_unit(box_baseline - ascent),
-                        width: 0.0,
-                        height: snap_layout_unit(ascent + descent),
-                    };
-                    if let Some(idx) = cluster {
-                        if let Some(tc) = self.text_clusters.get_mut(&br_id) {
-                            tc.rects[idx].push(rect);
-                        }
-                    } else {
-                        self.box_rects.insert(br_id, rect);
-                    }
+                        geom,
+                        piece_start_x,
+                    );
                     continue;
                 }
                 PieceKind::ListMarker => {

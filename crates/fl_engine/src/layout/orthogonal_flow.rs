@@ -863,6 +863,13 @@ impl<'a> LayoutContext<'a> {
         let (has_start_barrier, has_end_barrier) =
             order_vertical_sides(is_lr, has_right_barrier, has_left_barrier);
 
+        let columns = &self.style(parent).columns;
+        let balance = columns.active() && !columns.sequential();
+        let inherited_space = if !has_start_barrier && explicit_w.is_none() {
+            self.vertical_annotation_space.inherited()
+        } else {
+            AnnotationSpace::default()
+        };
         let mut first_child_start: Option<f64> = None;
         let mut prev_end: f64 = 0.0;
         let mut cursor_b: f64 = 0.0;
@@ -931,13 +938,17 @@ impl<'a> LayoutContext<'a> {
                 let (child_start, _) =
                     order_vertical_sides(is_lr, child_style.margin[1], child_style.margin[3]);
                 // 独立格式化上下文同样不借用外部空白（同横排 `layout_block_children`）。
-                self.vertical_annotation_space = if placed.is_empty()
-                    || self.establishes_independent_fc(child)
-                {
-                    0.0
-                } else {
-                    self.vertical_annotation_end + collapse_margins(prev_end, child_start).max(0.0)
-                };
+                self.vertical_annotation_space =
+                    if balance || self.establishes_independent_fc(child) {
+                        AnnotationSpace::default()
+                    } else if placed.is_empty() {
+                        inherited_space
+                    } else {
+                        AnnotationSpace {
+                            trailing: self.vertical_annotation_end,
+                            margin: collapse_margins(prev_end, child_start).max(0.),
+                        }
+                    };
                 self.vertical_annotation_end = 0.0;
             }
             let res = self.layout_vertical_block(
@@ -985,7 +996,7 @@ impl<'a> LayoutContext<'a> {
         if has_end_barrier && !placed.is_empty() {
             self.vertical_annotation_end += prev_end.max(0.0);
         }
-        self.vertical_annotation_space = 0.0;
+        self.vertical_annotation_space = Default::default();
         let eff_start = if has_start_barrier {
             self_start
         } else {

@@ -733,9 +733,9 @@ impl<'a> LayoutContext<'a> {
         // 前一流内兄弟末行下侧的富余、其结束侧内边距与二者之间的折叠外边距相加后
         // 也可借用（块排版传入）；本盒起始边有边框时隔断。
         let carried = if vertical {
-            self.vertical_annotation_space
+            self.vertical_annotation_space.total()
         } else {
-            self.horizontal_annotation_space
+            self.horizontal_annotation_space.total()
         };
         // 匿名块没有自己的内边距与边框：前面已有兄弟时首行只借用传入的空白，父盒的
         // 起始内边距、外边距与边框都在前一兄弟之前，不再计入也不隔断。
@@ -778,6 +778,18 @@ impl<'a> LayoutContext<'a> {
             }
             previous
         };
+        // 平衡分栏先独立测量每个块。栏高未定时，块首不能用相邻块的剩余空间压低行高。
+        if !after_sibling
+            && self.dom.node(container).parent.is_some_and(|parent| {
+                if self.dom.tag_name(parent).is_none() {
+                    return false;
+                }
+                let cols = &self.style(parent).columns;
+                cols.active() && !cols.sequential()
+            })
+        {
+            previous = style.padding[edge];
+        }
         let mut prev_has_under = false;
         for (i, line) in lines.iter().enumerate() {
             let extent = (!vertical).then(|| {
@@ -896,6 +908,9 @@ impl<'a> LayoutContext<'a> {
             } else {
                 (start, has_over, end, has_under)
             };
+            if lead_has {
+                rows[i].fragment_lead = (-lead).max(0.);
+            }
             if prev_has_under || lead_has {
                 rows[i].gap_before = (-previous - lead).max(0.0);
             }

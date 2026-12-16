@@ -301,3 +301,152 @@ fn ruby_preserves_independent_paint_fragments() {
     assert!(accent_sizes.iter().any(|size| *size > 10.0));
     assert!(accent_sizes.iter().any(|size| *size < 10.0));
 }
+
+const RUBY_ROW: &str = "<ruby>X<rp>(</rp><rt>x</rt><rp>)</rp></ruby>Y";
+fn ruby_columns(rule: &str, body: &str) -> fl_tree::BoxNode {
+    let html = format!(
+        r#"<!doctype html><style>
+    @font-face{{font-family:A;src:url(ahem.woff)}}
+    body{{margin:0;font:20px/1.5 A}}rt{{font-size:10px}}
+    div{{columns:2;column-gap:0;width:640px;height:210px;column-fill:auto}}
+    p{{margin:0 0 22px}}{rule}</style><div>{body}</div>"#
+    );
+    let result = render_html(
+        &html,
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/assets"),
+        &options(),
+    )
+    .unwrap();
+    result.layout_dump.root.children[1].children[0].clone()
+}
+
+#[test]
+fn fragment_start_uses_only_space_from_its_own_column() {
+    let paragraphs = format!("<p>{RUBY_ROW}</p>").repeat(16);
+    for (rule, first, second) in [
+        ("", 35., 30.),
+        ("p{padding-top:2px}", 35., 32.),
+        ("p{padding-top:2px;box-decoration-break:clone}", 35., 32.),
+        ("p{height:35px}", 35., 35.),
+        ("div{column-fill:balance}", 35., 35.),
+    ] {
+        let div = ruby_columns(rule, &paragraphs);
+        for i in [0, 4, 8, 12] {
+            let p = &div.children[i];
+            assert_eq!(
+                (p.rect.x, p.rect.y, p.rect.height),
+                (320. * (i / 4) as f64, 0., first),
+                "{rule}"
+            );
+            let ruby = &p.children[0];
+            assert_eq!(ruby.children[1].rect.y, 0., "{rule}");
+            assert_eq!((ruby.children[0].rect.x, ruby.children[2].rect.y), (0., 0.));
+            assert_eq!(div.children[i + 1].rect.y, first + 22.);
+            assert_eq!(div.children[i + 1].rect.height, second);
+        }
+    }
+    let forced = ruby_columns("p:nth-child(3n+1){break-before:column}", &paragraphs);
+    assert_eq!(forced.children[3].rect.height, 35.);
+    let margin = ruby_columns(
+        "p{margin:12px 0}p:nth-child(3n+1){break-before:column}",
+        &paragraphs,
+    );
+    assert_eq!(
+        (margin.children[3].rect.y, margin.children[3].rect.height),
+        (12., 30.)
+    );
+}
+
+#[test]
+fn continuation_accounts_for_its_own_annotation_before_testing_capacity() {
+    let text = vec![RUBY_ROW; 16].join("<br>");
+    let div = ruby_columns("rt{font-size:20px}", &format!("<p>{text}</p>"));
+    let p = &div.children[0];
+    let rubies: Vec<_> = p.children.iter().filter(|c| c.tag == "ruby").collect();
+    assert_eq!(rubies.len(), 16);
+    for (index, column) in [(0, 0), (5, 1), (10, 2), (14, 3)] {
+        let ruby = rubies[index];
+        let rt = &ruby.children[1];
+        assert_eq!((rt.rect.x, rt.rect.y), (320. * column as f64, 0.));
+        assert_eq!(ruby.rect.y, 20.);
+        assert_eq!(p.children[2 * index + 1].rect.y, 20.);
+    }
+}
+
+#[test]
+fn nested_first_lines_and_vertical_columns_restart_annotation_clearance() {
+    let body = format!("<section><p>{RUBY_ROW}</p></section>").repeat(16);
+    let nested = ruby_columns("", &body);
+    assert_eq!(nested.children[1].rect.height, 30.);
+    assert_eq!(nested.children[4].rect.height, 35.);
+    assert_eq!(
+        nested.children[4].children[0].children[0].children[1]
+            .rect
+            .y,
+        0.
+    );
+    let paras = format!("<p>{RUBY_ROW}</p>").repeat(16);
+    for rule in [
+        "div{writing-mode:vertical-rl;width:210px;height:640px}p{margin:0 0 0 22px}",
+        "div{writing-mode:vertical-lr;width:210px;height:640px}p{margin:0 22px 0 0}ruby{ruby-position:under}"
+    ]{
+        let div=ruby_columns(rule,&paras);
+        assert_eq!(div.children[4].rect.y,320.);
+        assert_eq!(div.children[0].rect.width,div.children[4].rect.width);
+        assert_eq!(div.children[0].children[0].children[1].rect.x,div.children[4].children[0].children[1].rect.x);
+    }
+}
+
+#[test]
+fn page_start_recomputes_ruby_space_after_width_changes() {
+    let body = format!("<p>{RUBY_ROW}</p>").repeat(16);
+    let html = format!(
+        r#"<!doctype html><style>
+    @font-face{{font-family:A;src:url(ahem.woff)}}
+    @page{{size:320px 210px;margin:0}}@page:left{{size:280px 210px}}
+    body{{font:20px/1.5 A;margin:0}}p{{margin:0 0 22px}}rt{{font-size:10px}}
+    </style><body>{body}"#
+    );
+    let result = fl_engine::pipeline::render_paged(
+        &html,
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/assets"),
+        &options(),
+        &fl_engine::pipeline::Axes::default(),
+        &fl_engine::paged::PageOptions::new(),
+    )
+    .unwrap();
+    let blocks = &result.output.layout_dump.root.children[1].children;
+    assert_eq!(result.pages.len(), 4);
+    assert_eq!(blocks.len(), 16);
+    for (i, page) in result.pages.iter().enumerate() {
+        let area = page.page_area;
+        assert_eq!(area.width, if i % 2 == 0 { 320. } else { 280. });
+        let first = &blocks[4 * i];
+        assert_eq!(
+            (first.rect.x, first.rect.y, first.rect.height),
+            (area.x, area.y, 35.)
+        );
+        assert_eq!(first.children[0].children[1].rect.y, area.y);
+        assert_eq!(blocks[4 * i + 1].rect.y, area.y + 57.);
+    }
+}
+
+/// 直接兄弟可借前一行的字形留白，嵌套首子只能继承两块间真正折叠的外边距。
+#[test]
+fn nested_annotations_do_not_borrow_the_previous_siblings_font_space() {
+    for margin in [0, 1, 3, 5, 22] {
+        let css = format!("div{{columns:auto}}p{{margin:0 0 {margin}px}}");
+        let direct = ruby_columns(&css, &format!("<p>{RUBY_ROW}</p>").repeat(2));
+        assert_eq!(direct.children[1].rect.height, 30.);
+        for tag in ["section", "li"] {
+            let nested = ruby_columns(&css, &format!("<{tag}><p>{RUBY_ROW}</p></{tag}>").repeat(2));
+            let second = &nested.children[1].children[0];
+            assert_eq!(second.rect.y, 35. + f64::from(margin));
+            assert_eq!(
+                second.rect.height,
+                35. - f64::from(margin.min(5)),
+                "{tag} {margin}"
+            );
+        }
+    }
+}

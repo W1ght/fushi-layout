@@ -8,6 +8,7 @@ impl<'a> LayoutContext<'a> {
         &mut self,
         line_items: &[InlineItem],
         para: ParagraphContext<'_>,
+        container_id: NodeId,
         container_style: &ComputedStyle,
         origin_x: f64,
         geom: LineGeom,
@@ -84,9 +85,18 @@ impl<'a> LayoutContext<'a> {
                     cursor_x = snap_layout_unit(cursor_x + *width);
                     i += 1;
                 }
-                InlinePayload::TextCombine { .. }
-                | InlinePayload::ForcedBreak { .. }
-                | InlinePayload::Atomic { .. } => {
+                InlinePayload::ForcedBreak { .. } => {
+                    self.place_horizontal_break(
+                        line_items,
+                        i,
+                        container_id,
+                        container_style,
+                        geom,
+                        cursor_x,
+                    );
+                    i += 1;
+                }
+                InlinePayload::TextCombine { .. } | InlinePayload::Atomic { .. } => {
                     i += 1;
                 }
             }
