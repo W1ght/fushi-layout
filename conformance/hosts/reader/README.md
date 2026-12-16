@@ -84,6 +84,20 @@ node conformance/hosts/reader/host.mjs roundtrip --codehibiki $env:FUSHI_REPO --
 
 使用含 [Fushi #5308](https://github.com/hajisensai/Fushi/pull/5308) 修复的检出重新 prepare。旧版本曾沿分页轴计数跨屏长段末边。独立保存旧导出，避免跨版本混用。anchors 的连续组调用 `window.fushiProgressDetails()`，按初始位置、四个旧进度、从 50% 落点沿块轴前进 17、60、160、317 CSS px 的顺序记录窗口及四段数据。位移会被浏览器夹到实际可滚范围，因此九个采样步骤可能落在同一个位置。Flutter 回放滚动坐标后严格比较章节总数、已读数、精确偏移和可见终点。滚动取整误差仍按 0.5 CSS px 验证。
 
+## 原生单页回归
+
+先完成上面的原创 EPUB 导出与 anchors。下列命令从仓库根目录执行。使用独立分页输入，保留原始连续流和多栏参考。两本原创书没有刻意留空的页面，要求每一页都包含正文。另用 Rust 测试显式空白块、强制分页和隐藏文字。
+
+```powershell
+cargo test --locked -p fl_host --test chapter native_
+cargo build --locked --release -p fl_host --example fl_view_host
+$env:FL_READER_CASES = (Resolve-Path conformance/out/reader-study).Path
+Set-Location bindings/flutter/example
+flutter test --no-pub -r expanded tool/native_page_test.dart
+```
+
+逐页要求学习单位区间连续、顺序单调、无未归页单位。对照连续文档的 DOM 坐标并检查页首尾字形矩形内有不同颜色的像素。此检查可发现整页被裁掉的情形，不能判定字形外观是否与浏览器逐像素相同。用同一条记录跨窗口和方向恢复，另对每个组合查验五种旧书签。上述 roundtrip 命令还会把重开的真实临时库位置交给原生分页选页，断言命中原位置。
+
 ## 原生分页验收草案
 
 本节梳理 [#44](https://github.com/hajisensai/fushi-layout/issues/44) 的行为约束。下表的输出是测试要求，尚未更改公共转储契约。断点规则、引擎实现与对照方式的完整规范见 [docs/pagination.md](../../../docs/pagination.md)。
@@ -96,4 +110,4 @@ node conformance/hosts/reader/host.mjs roundtrip --codehibiki $env:FUSHI_REPO --
 | 自动断页 | 依 [§4.4](https://www.w3.org/TR/css-break-3/#unforced-breaks) 区分块间、行间与内容边缘断点。优先同时满足避免断开和孤行约束，空间不足先放宽孤行限制，再放宽避免断开。超高的不可分对象也要保证向前推进。允许多个合法断点时验证约束，避免把浏览器某个选择定为唯一正确值。 |
 | 跨页片段 | 区分 `box-decoration-break: slice` 与 `clone`，核对每段背景、边框、内边距和文字范围。空段、图片、嵌套块与竖排同测，逐页验证无丢字、重字和死循环。 |
 
-L1 当前的元素并集框无法表达跨页位置。[#43](https://github.com/hajisensai/fushi-layout/issues/43) 的分段矩形与页盒字段需在公共契约评审后同步更新引擎、参考端与差异工具。Chromium 打印和 Fushi 多栏只提供调查线索。原生分页仍需独立的逐段几何、像素和规范用例。
+当前 fl-tree/2 已包含跨片段的矩形列表（[#43](https://github.com/hajisensai/fushi-layout/issues/43)）。页盒和页内学习单位信息通过实验宿主接口输出，没有修改公共转储格式。Chromium 打印和 Fushi 多栏只提供调查线索。原生分页仍需独立的逐段几何、像素和规范用例。

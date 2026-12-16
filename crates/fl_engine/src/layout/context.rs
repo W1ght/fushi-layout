@@ -11,6 +11,12 @@ impl<'a> LayoutContext<'a> {
             styles: env.styles,
             fonts: env.fonts,
             hyphenation: env.hyphenation,
+            paint_extent: Rect {
+                x: 0.,
+                y: 0.,
+                width: viewport[0],
+                height: viewport[1],
+            },
             viewport_width: viewport[0],
             viewport_height: viewport[1],
             dpr: env.dpr,

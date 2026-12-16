@@ -1,5 +1,6 @@
 //! 静态章节的学习单位索引。与 Fushi reader_engine/study_unit.js 的逐文本节点口径对照。
 //! 索引以源 DOM 为准，重排只重新解析字素矩形。精确定位不能顺延，只有旧进度按可绘制节点兜底。
+pub(crate) mod pages;
 use super::{Endpoint, Reply};
 use crate::{
     text::{Position, Span},
@@ -12,7 +13,7 @@ use serde_json::{json, Value};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Anchor {
+pub(crate) struct Anchor {
     chapter: String,
     unit: usize,
     cp: u32,
@@ -264,10 +265,13 @@ impl Index {
     // 对照 reader.findNodeAtProgress。先按包含隐藏文字的总数选节点，
     // 再往后找有排版盒的正文节点，直到章末仍找不到才回看前一个。
     fn progress_unit(&self, s: &Snapshot, norm: u16) -> Option<usize> {
+        let g = self.geometry(s);
+        self.estimate(norm, |i| g.heads[i].is_some())
+    }
+    fn estimate(&self, norm: u16, drawn: impl Fn(usize) -> bool) -> Option<usize> {
         // 保持 JS 先除后乘的浮点顺序，短章向上取整后可能没有目标。
         let offset = (self.units.len() as f64 * (f64::from(norm) / 10000.)).ceil() as usize;
         let target = self.units.get(offset)?;
-        let g = self.geometry(s);
         let mut previous = None;
         let mut last = None;
         for (i, u) in self.units.iter().enumerate() {
@@ -276,7 +280,7 @@ impl Index {
                 continue;
             }
             last = Some(node);
-            if g.heads[i].is_some() {
+            if drawn(i) {
                 if i >= offset || node == (target.parent, target.node) {
                     return Some(i);
                 }

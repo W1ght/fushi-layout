@@ -39,6 +39,20 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 - 若向上取整后已到总数，或没有可绘制的正文节点，返回 unresolved 和空 point，原滚动位置和版本保持不变。调用方不可把该状态当作成功跳转。
 - 近似落点不可用于删除书签。未实现嵌套滚动容器、行内轴自动滚动、scroll-margin、scroll-padding、迟到图片重锚及数据库写入。
 
+## 静态章节原生分页（C3b 原型，待入口评审）
+
+协议 1 的 `native_page` 接收当前静态章节 version 和 target。调用不改变连续视图、滚动位置、版本或当前页。宿主自行持有正在显示的页号。分页复用已解析的章节、包内目录、指针能力和资源提供方，按当前视图和 `@page` 重新排版。视图变化后废弃原分页缓存，调用方须拿新版本按稳定锚点找页。
+
+| target.kind | 字段 | 结果 |
+|---|---|---|
+| page | index | 从 0 开始的物理页号，无正文页也计数 |
+| anchor | anchor | 按章节键、学习单位与首码点严格定位，错误或不可见目标失败 |
+| bookmark | chapter、char_offset、norm | 旧记录按精确值优先。零回首页，精确越界标 invalid_start。负偏移按章内进度估算节点，0 回首页，9900 及以上到最后一页。中间进度无可用节点时拒绝选页 |
+
+回复含 PNG、viewport、dpr、页内版心 area、page、pages、CSS 左右页 side、页带向左推进标志 reverse、所在页首尾学习单位 first 和 last、该页有首字素的单位数 count。按内容定位时另有 selected 和 landing。点包含序号、首码点、DOM 路径、文本节点、UTF-16 偏移及页内字形矩形。跨页单词按首字素归属，注音不另占学习单位。unplaced 是全章没有可归页首字素的单位数（含隐藏文字），ordered 标记正文单位所属页号是否单调。二者只作诊断，不代表全部像素均已验证。
+
+排版阶段仍生成整章命令，建立索引后释放分页布局树及计算样式，取图时只分配目标页的输出位图。页内坐标不能直接交给连续视图的 hit。尚未提供分页点击、对开合成、跨章连续翻页或移动端桥接。入口讨论见 [#144](https://github.com/hajisensai/fushi-layout/issues/144)。
+
 ## 语义与 Flutter 示例
 
 静态会话按 DOM 阅读顺序生成文本、标题、链接和图片条目。标题保留级别，链接只交付路径。隐藏的子树不朗读，CSS visibility 允许后代重新显示。Rust 和 [Flutter 示例](../bindings/flutter/README.md) 分别验证条目顺序、分段与首句高亮。实际移动端读屏和跨窗口焦点待验证。

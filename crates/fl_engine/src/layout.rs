@@ -343,6 +343,8 @@ struct LayoutContext<'a> {
     hyphenation: &'a HyphenationRegistry,
     viewport_width: f64,
     viewport_height: f64,
+    // 单轴溢出裁剪的另一轴必须覆盖全部页盒，不能拿首页的排版视口代替。
+    paint_extent: Rect,
     /// 设备像素比。Blink 以 zoom-for-DSF 排版，少数按设备像素取整的量（如日期 / 时间编辑区宽度）需要它。
     dpr: f64,
     /// 正在为行内块求基线（Blink `BaselineAlgorithmType::kInlineBlock`）：行内块的块流后代沿用，
@@ -1046,6 +1048,9 @@ fn layout_run(
     if let Some(f) = &fragments {
         // 页面区域在页盒内按页边距偏移（css-page-3 §3.2）。碎片化与定位都在参照页的坐标里
         // 完成（其余各页相对参照页的平移已在碎片化时施加），最后整体平移一次。
+        if let Some(extent) = f.pages.iter().map(|p| p.page_box).reduce(union_rect) {
+            ctx.paint_extent = extent;
+        }
         let (left, top) = f.origin;
         if left != 0. {
             ctx.shift_subtree_x(root_id, left);

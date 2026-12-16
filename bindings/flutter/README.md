@@ -97,6 +97,12 @@ flutter test --no-pub -r expanded tool/diagnostics_test.dart
 
 退出时调用 `FlSession.readingWindow(page)`。使用 progress 保存章内进度，用 point 的学习单位序号保存重开位置。两者独立，章末进度为 1 时仍可能有精确位置。range 是可空的半开区间。无可见正文点或超时时勿编造精确位置。只需按字形中心是否可见查询时可另用 `firstVisibleUnit(page)`。桌面调试桥 `preview_transport.dart` 在本包与示例间共享，供[跨仓临时库验收](../../conformance/hosts/reader/README.md#旧书签与阅读位置往返)直接使用。调试桥需要本地可执行文件，未接入移动端生产应用。
 
+## 原生单页预览
+
+静态章节加载后，`FlSession.pageAt(version, index)` 返回页号从 0 开始的 FlNativePage。按阅读顺序翻页时增加或减少 index，reverse 只用于决定屏幕上的推进方向。保存 first 或 selected 的 anchor，重排后用新版本调用 pageForAnchor。旧库持久化位置用 pageForBookmark。每个返回的 image 由使用方释放。查询不改变同时打开的连续视图。
+
+Fushi 生成的连续流样式在章末追加了滚动缓冲区。构造独立的原生分页输入时，可在宿主样式末尾追加 `reader.dart` 的 fushiNativePageCss，或对该阅读器已经净化、装配好的连续文档调用 fushiNativePageDocument。普通 HTML、未经净化的书籍和旧多栏页面都不能使用这个适配器。详见[分页回归](../../conformance/hosts/reader/README.md#原生单页回归)。
+
 ## 窗口变化与媒体查询
 
 通过 `FlSession.reflow` 提交新视图。交互主文档的窗口和媒体查询监听器在同一帧内响应。实时页面继续使用回复里的 timeline。重排失败时保留上一张图，脚本出错后需重新加载才可继续交互。

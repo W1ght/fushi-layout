@@ -84,6 +84,10 @@ enum Request {
         units: usize,
         entry: Option<String>,
     },
+    NativePage {
+        version: Version,
+        target: chapter::pages::Target,
+    },
     ReadingWindow {
         version: Version,
     },
@@ -261,6 +265,7 @@ impl Endpoint {
                 units,
                 entry,
             } => self.load_chapter(&html, view.checked()?, chapter, units, entry),
+            Request::NativePage { version, target } => self.native_page(version, target),
             Request::ReadingWindow { version } => self.reading_window(version),
             Request::FirstVisibleUnit { version } => self.first_visible_unit(version),
             Request::ChapterPoints { version, offsets } => self.chapter_points(version, &offsets),

@@ -17,6 +17,7 @@ import 'package:sqlite3/sqlite3.dart' as sqlite;
 import '../../../../bindings/flutter/lib/fushi_layout.dart';
 import '../../../../bindings/flutter/lib/preview_transport.dart';
 import '../../../../bindings/flutter/lib/session.dart';
+import '../../../../bindings/flutter/lib/reader.dart';
 
 Map<String, dynamic> readMap(String path) =>
     jsonDecode(File(path).readAsStringSync()) as Map<String, dynamic>;
@@ -270,6 +271,37 @@ void main() {
                   point.rect.center,
                 );
                 expect(hit.anchor?.toJson(), saved.anchor.toJson());
+                // 同一条持久化位置再由原生分页独立选页，不传旧版页号。
+                final source = await session.loadChapter(
+                  fushiNativePageDocument(html),
+                  view,
+                  chapter: key,
+                  entry: entry,
+                  units: total,
+                );
+                try {
+                  final native = await session.pageForBookmark(
+                    source.version,
+                    chapter: key,
+                    charOffset: opened!.charOffset!,
+                    normCharOffset: opened.normCharOffset,
+                  );
+                  try {
+                    expect(native.landing, FlBookmarkLanding.exact);
+                    expect(native.unplaced, 0);
+                    expect(native.ordered, true);
+                    final selected = native.selected!;
+                    expect(selected.anchor.toJson(), saved.anchor.toJson());
+                    expect(
+                      [selected.path, selected.nodeIndex, selected.offset],
+                      [saved.path, saved.nodeIndex, saved.offset],
+                    );
+                  } finally {
+                    native.image.dispose();
+                  }
+                } finally {
+                  source.image.dispose();
+                }
                 records.add({
                   'caseId': caseId,
                   'version': map['version'],

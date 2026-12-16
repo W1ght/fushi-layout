@@ -151,6 +151,7 @@ impl Resources {
 }
 
 struct Document {
+    pages: Option<Box<endpoint::chapter::pages::Deck>>,
     chapter: Option<std::sync::Arc<endpoint::chapter::Index>>,
     parsed: ParsedDocument,
     root: Resources,
@@ -327,6 +328,7 @@ impl Session {
         )?;
         let reply = prepare(&snapshot)?;
         self.document = Some(Document {
+            pages: None,
             chapter: chapter.map(std::sync::Arc::new),
             parsed,
             root,
@@ -429,7 +431,11 @@ impl Session {
             )?,
         };
         let reply = prepare(&snapshot)?;
-        self.document.as_mut().ok_or(Error::Empty)?.snapshot = snapshot;
+        let active = self.document.as_mut().ok_or(Error::Empty)?;
+        if active.snapshot.view != snapshot.view {
+            active.pages = None;
+        }
+        active.snapshot = snapshot;
         self.inputs.clear();
         Ok(reply)
     }

@@ -290,3 +290,166 @@ fn wrapped_word_is_read_at_its_last_letter_and_media_never_fabricates_text() {
         assert!(probe["point"].is_null());
     }
 }
+
+fn native(host: &mut Endpoint, page: &Reply, target: Value) -> Result<Reply, Error> {
+    call(
+        host,
+        json!({"op":"native_page","version":version(page),"target":target}),
+    )
+}
+fn by_page(n: usize) -> Value {
+    json!({"kind":"page","index":n})
+}
+fn by_unit(n: usize, cp: u32) -> Value {
+    json!({"kind":"anchor","anchor":{"chapter":"v1/3","unit":n,"cp":cp}})
+}
+
+#[test]
+fn native_forced_break_blank_page_and_byte_exact_repeated_paint() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page=call(&mut host,chapter("<style>body{background:#efefef}p{background:green}</style><p>one</p><div style='break-before:right;height:2px'></div><p style='break-before:page'>one</p>",2)).unwrap();
+    let first = native(&mut host, &page, by_page(0)).unwrap();
+    // 仓库按 Blink 的断页规则，right 只换页。中间页由空块显式占用。
+    assert_eq!(first.metadata["pages"], 3);
+    assert_eq!(first.metadata["count"], 1);
+    assert_eq!(first.metadata["side"], "right");
+    let blank = native(&mut host, &page, by_page(1)).unwrap();
+    assert_eq!(blank.metadata["side"], "left");
+    assert!(blank.metadata["first"].is_null() && blank.metadata["last"].is_null());
+    assert_eq!(blank.metadata["count"], 0);
+    assert_ne!(first.png, blank.png);
+    let last = native(&mut host, &page, by_unit(1, 111)).unwrap();
+    assert_eq!(last.metadata["page"], 2);
+    assert_eq!(last.metadata["first"], last.metadata["selected"]);
+    assert_eq!(last.png, first.png);
+    assert_eq!(native(&mut host, &page, by_page(0)).unwrap().png, first.png);
+    assert!(matches!(
+        native(&mut host, &page, by_unit(1, 112)),
+        Err(Error::InvalidRange)
+    ));
+    assert!(matches!(
+        native(&mut host, &page, by_page(3)),
+        Err(Error::InvalidRange)
+    ));
+    assert_eq!(window(&mut host, &page).unwrap()["point"]["unit"], 0);
+}
+
+#[test]
+fn native_reflow_preserves_exact_unit_across_axes_and_rejects_stale_pages() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(&mut host, chapter(&"<p>one two</p>".repeat(40), 80)).unwrap();
+    let anchor = by_unit(55, 116);
+    let before = native(&mut host, &page, anchor.clone()).unwrap();
+    let wide = call(
+        &mut host,
+        json!({"op":"reflow","version":version(&page),"view":settings("vertical-rl",20)}),
+    )
+    .unwrap();
+    assert!(matches!(
+        native(&mut host, &page, by_page(0)),
+        Err(Error::Stale)
+    ));
+    let after = native(&mut host, &wide, anchor).unwrap();
+    assert_eq!(after.metadata["reverse"], true);
+    assert_ne!(after.metadata["page"], before.metadata["page"]);
+    for k in ["path", "node_index", "unit", "offset", "cp"] {
+        assert_eq!(
+            after.metadata["selected"][k],
+            before.metadata["selected"][k]
+        );
+    }
+    let mut unit = 0;
+    let pages = after.metadata["pages"].as_u64().unwrap() as usize;
+    for n in 0..pages {
+        let p = native(&mut host, &wide, by_page(n)).unwrap();
+        assert_eq!(p.metadata["ordered"], true);
+        assert_eq!(p.metadata["unplaced"], 0);
+        assert_eq!(p.metadata["first"]["unit"], unit);
+        unit += p.metadata["count"].as_u64().unwrap();
+        assert_eq!(p.metadata["last"]["unit"], unit - 1);
+        let r = &p.metadata["first"]["rect"];
+        assert!((0. ..240.).contains(&r["x"].as_f64().unwrap()));
+    }
+    assert_eq!(unit, 80);
+    for (offset, norm, landing, n) in [
+        (0, 10000, "start", 0),
+        (-1, 9900, "end", pages - 1),
+        (80, 2000, "invalid_start", 0),
+        (
+            55,
+            0,
+            "exact",
+            after.metadata["page"].as_u64().unwrap() as usize,
+        ),
+    ] {
+        let p = native(
+            &mut host,
+            &wide,
+            json!({"kind":"bookmark","chapter":"v1/3","char_offset":offset,"norm":norm}),
+        )
+        .unwrap();
+        assert_eq!(p.metadata["page"], n);
+        assert_eq!(p.metadata["landing"], landing);
+    }
+    let approx = native(
+        &mut host,
+        &wide,
+        json!({"kind":"bookmark","chapter":"v1/3","char_offset":-1,"norm":5000}),
+    )
+    .unwrap();
+    assert_eq!(approx.metadata["landing"], "approximate");
+    assert_eq!(approx.metadata["selected"]["unit"], 40);
+}
+
+#[test]
+fn native_vertical_page_paint_keeps_shifted_text_visible() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    for css in [
+        "",
+        "html{overflow-y:hidden}",
+        "body{overflow-y:clip}",
+        "body{clip-path:inset(0)}",
+        "body{isolation:isolate;position:relative}",
+        "html{overflow-y:hidden}body{overflow-y:clip;clip-path:inset(0);isolation:isolate;position:relative}",
+    ]{
+        let mut req=chapter(&format!("<style>html,body{{writing-mode:vertical-rl;background:white}}{css}</style><p>one</p><p style='break-before:page'>one</p>"),2);
+        req["view"]=settings("vertical-rl",16);
+        let page=call(&mut host,req).unwrap();
+        let a=native(&mut host,&page,by_page(0)).unwrap();
+        let b=native(&mut host,&page,by_page(1)).unwrap();
+        assert_eq!(a.metadata["first"]["rect"],b.metadata["first"]["rect"]);
+        assert!(a.png==b.png,"竖排后续页与首页不一致 {css} {} {}",a.png.len(),b.png.len());
+    }
+}
+
+#[test]
+fn native_insets_do_not_map_hidden_units_to_another_page() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page=call(&mut host,chapter("<style>@page{size:200px 100px;margin:10px 20px}</style><p>first</p><p hidden>secret</p><p style='break-before:page'>last</p>",3)).unwrap();
+    let last = native(&mut host, &page, by_unit(2, 108)).unwrap();
+    assert_eq!(last.metadata["viewport"], json!([200., 100.]));
+    assert_eq!(
+        last.metadata["area"],
+        json!({"x":20.,"y":10.,"width":160.,"height":80.})
+    );
+    assert_eq!(last.metadata["unplaced"], 1);
+    assert_eq!(last.metadata["selected"]["rect"]["x"], 20.);
+    for bad in [
+        by_unit(1, 115),
+        json!({"kind":"bookmark","chapter":"other","char_offset":0,"norm":0}),
+        json!({"kind":"bookmark","chapter":"v1/3","char_offset":1,"norm":5000}),
+    ] {
+        assert!(matches!(
+            native(&mut host, &page, bad),
+            Err(Error::InvalidRange)
+        ));
+    }
+    let estimate = native(
+        &mut host,
+        &page,
+        json!({"kind":"bookmark","chapter":"v1/3","char_offset":-1,"norm":2500}),
+    )
+    .unwrap();
+    assert_eq!(estimate.metadata["selected"], last.metadata["selected"]);
+    assert_eq!(estimate.png, last.png);
+}

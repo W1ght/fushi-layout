@@ -278,6 +278,50 @@ final class FlSession {
         }
       });
 
+  /// 原生页号从 0 开始。查询不滚动连续视图，不改变当前版本。
+  Future<FlNativePage> pageAt(FlVersion version, int index) {
+    if (index < 0) throw ArgumentError.value(index);
+    return _nativePage(version, {'kind': 'page', 'index': index});
+  }
+
+  Future<FlNativePage> pageForAnchor(
+          FlVersion version, FlChapterAnchor anchor) =>
+      _nativePage(version, {'kind': 'anchor', 'anchor': anchor.toJson()});
+
+  Future<FlNativePage> pageForBookmark(FlVersion version,
+          {required String chapter,
+          required int charOffset,
+          required int normCharOffset}) =>
+      _nativePage(version, {
+        'kind': 'bookmark',
+        'chapter': chapter,
+        'char_offset': charOffset,
+        'norm': normCharOffset.clamp(0, 10000)
+      });
+
+  Future<FlNativePage> _nativePage(
+          FlVersion version, Map<String, dynamic> target) =>
+      _serial(() async {
+        final c = _chapter;
+        if (c == null || c.document != version.document)
+          throw StateError('分页需要当前静态章节');
+        final data = await _send({
+          'op': 'native_page',
+          'version': _version(version),
+          'target': target
+        });
+        if (_readVersion(data) != version ||
+            data['chapter'] != c.key ||
+            data['total'] != c.units) throw StateError('分页版本或章节不一致');
+        final image = await _decode(data['png'] as String);
+        try {
+          return FlNativePage._read(version, image, data, target);
+        } catch (_) {
+          image.dispose();
+          rethrow;
+        }
+      });
+
   /// 精确位置、持久化进度和可见区间终点来自同一帧，彼此不能替代。
   Future<FlReadingWindow> readingWindow(FlRaster page) => _serial(() async {
         final chapter = _chapter;
@@ -648,6 +692,180 @@ final class FlSession {
       _clear();
       await _transport.close();
     }
+  }
+}
+
+/// 静态分页的页内坐标。切回连续阅读时只携带 anchor。
+typedef FlPagePoint = ({
+  FlChapterAnchor anchor,
+  String path,
+  int nodeIndex,
+  int offset,
+  ui.Rect rect
+});
+
+/// 原生单页。image 由调用方释放。无正文的页面仍占用页号。
+final class FlNativePage {
+  const FlNativePage._(
+      this.version,
+      this.image,
+      this.size,
+      this.dpr,
+      this.area,
+      this.index,
+      this.pages,
+      this.left,
+      this.reverse,
+      this.count,
+      this.unplaced,
+      this.ordered,
+      this.first,
+      this.last,
+      this.selected,
+      this.landing);
+  final FlVersion version;
+  final ui.Image image;
+  final ui.Size size;
+  final double dpr;
+  final ui.Rect area;
+  final int index, pages, count, unplaced;
+  final bool left, reverse, ordered;
+  final FlPagePoint? first, last, selected;
+  final FlBookmarkLanding? landing;
+
+  static FlNativePage _read(FlVersion version, ui.Image image,
+      Map<String, dynamic> data, Map<String, dynamic> target) {
+    const error = FormatException('分页回复无效');
+    ui.Rect rect(dynamic raw) {
+      if (raw case {'x': num x, 'y': num y, 'width': num w, 'height': num h}
+          when w > 0 &&
+              h > 0 &&
+              [x, y, w, h, x + w, y + h].every((n) => n.isFinite)) {
+        return ui.Rect.fromLTWH(
+            x.toDouble(), y.toDouble(), w.toDouble(), h.toDouble());
+      }
+      throw error;
+    }
+
+    final size = ui.Size((data['viewport'][0] as num).toDouble(),
+        (data['viewport'][1] as num).toDouble());
+    final dpr = (data['dpr'] as num).toDouble();
+    final index = data['page'] as int,
+        pages = data['pages'] as int,
+        total = data['total'] as int,
+        count = data['count'] as int,
+        unplaced = data['unplaced'] as int;
+    if (index < 0 ||
+        index >= pages ||
+        count < 0 ||
+        unplaced < 0 ||
+        count + unplaced > total ||
+        !['left', 'right'].contains(data['side']) ||
+        !size.isFinite ||
+        size.isEmpty ||
+        !dpr.isFinite ||
+        dpr <= 0 ||
+        (image.width - size.width * dpr).abs() >= 1 ||
+        (image.height - size.height * dpr).abs() >= 1) throw error;
+    FlPagePoint? point(String name) {
+      if (!data.containsKey(name)) throw error;
+      final value = data[name];
+      if (value == null) return null;
+      if (value
+          case {
+            'unit': int unit,
+            'cp': int cp,
+            'path': String path,
+            'node_index': int node,
+            'offset': int offset
+          } when unit >= 0 && unit < total && node >= 0 && offset >= 0) {
+        final box = rect(value['rect']);
+        if (!box.overlaps(ui.Offset.zero & size)) throw error;
+        final anchor = FlChapterAnchor.fromJson(
+            {'chapter': data['chapter'], 'unit': unit, 'cp': cp});
+        return (
+          anchor: anchor,
+          path: path,
+          nodeIndex: node,
+          offset: offset,
+          rect: box
+        );
+      }
+      throw error;
+    }
+
+    final first = point('first'),
+        last = point('last'),
+        selected = point('selected');
+    final landing = switch (data['landing']) {
+      'page' => null,
+      'exact' => FlBookmarkLanding.exact,
+      'approximate' => FlBookmarkLanding.approximate,
+      'start' => FlBookmarkLanding.start,
+      'end' => FlBookmarkLanding.end,
+      'invalid_start' => FlBookmarkLanding.invalidStart,
+      _ => throw error,
+    };
+    if ((first == null) != (count == 0) ||
+        (last == null) != (count == 0) ||
+        (first != null &&
+            last != null &&
+            first.anchor.unit > last.anchor.unit) ||
+        ((landing == FlBookmarkLanding.exact ||
+                landing == FlBookmarkLanding.approximate) !=
+            (selected != null)) ||
+        (selected != null &&
+            (first == null ||
+                last == null ||
+                selected.anchor.unit < first.anchor.unit ||
+                selected.anchor.unit > last.anchor.unit))) throw error;
+    switch (target['kind']) {
+      case 'page':
+        if (landing != null || index != target['index']) throw error;
+      case 'anchor':
+        final a = target['anchor'];
+        if (landing != FlBookmarkLanding.exact ||
+            selected?.anchor.chapter != a['chapter'] ||
+            selected?.anchor.unit != a['unit'] ||
+            selected?.anchor.codePoint != a['cp']) throw error;
+      case 'bookmark':
+        final offset = target['char_offset'] as int;
+        final norm = target['norm'] as int;
+        final expected = offset > 0
+            ? (offset >= total
+                ? FlBookmarkLanding.invalidStart
+                : FlBookmarkLanding.exact)
+            : (offset == 0 || norm == 0)
+                ? FlBookmarkLanding.start
+                : norm >= 9900
+                    ? FlBookmarkLanding.end
+                    : FlBookmarkLanding.approximate;
+        if (landing != expected ||
+            target['chapter'] != data['chapter'] ||
+            (landing == FlBookmarkLanding.exact &&
+                selected?.anchor.unit != offset) ||
+            (landing == FlBookmarkLanding.end && index != pages - 1) ||
+            ((landing == FlBookmarkLanding.start ||
+                    landing == FlBookmarkLanding.invalidStart) &&
+                index != 0)) throw error;
+    }
+    return FlNativePage._(
+        version,
+        image,
+        size,
+        dpr,
+        rect(data['area']),
+        index,
+        pages,
+        data['side'] == 'left',
+        data['reverse'] as bool,
+        count,
+        unplaced,
+        data['ordered'] as bool,
+        first,
+        last,
+        selected,
+        landing);
   }
 }
 

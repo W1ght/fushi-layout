@@ -510,6 +510,93 @@ pub(crate) fn script_media_env(opts: &RenderOptions) -> crate::style::MediaEnv {
     )
 }
 
+/// 静态宿主的原生分页结果（#144，待评审）。在同一条分页带上选择页盒，
+/// 每次只分配目标页的位图。与连续帧一样，字体必须取自该次排版。
+pub struct HostPages {
+    pub layout: LayoutOutput,
+    pub styles: BTreeMap<NodeId, ComputedStyle>,
+    pub paint: HostPagePaint,
+}
+
+/// 保留页盒、字体和绘制命令。建立定位索引后，宿主可释放分页排版树和计算样式。
+pub struct HostPagePaint {
+    pages: Vec<Page>,
+    fonts: FontRegistry,
+    frame: Frame,
+    origin: usize,
+}
+
+impl HostPagePaint {
+    pub fn pages(&self) -> &[Page] {
+        &self.pages
+    }
+
+    /// 画布底色铺满每个页盒。所有前景命令（包括裁剪与子框架）共用
+    /// 页盒的平移，避免逐条改写原始坐标造成翻页往返漂移。
+    pub fn page_frame(&mut self, index: usize) -> Result<(&Frame, &FontRegistry), String> {
+        use crate::frame::Command;
+        let page = self.pages.get(index).ok_or("页号越界")?.page_box;
+        self.frame.viewport = [page.width, page.height];
+        for item in &mut self.frame.commands[..self.origin] {
+            let Command::Box { rect, .. } = item else {
+                return Err("画布底色命令无效".into());
+            };
+            rect.width = page.width;
+            rect.height = page.height;
+        }
+        self.frame.commands[self.origin] = Command::PushTransform {
+            matrix: [1., 0., -page.x, 0., 1., -page.y, 0., 0., 1.],
+            layer: false,
+        };
+        Ok((&self.frame, &self.fonts))
+    }
+}
+
+/// 对宿主已解析的静态章节执行与 render_paged 相同的原生分页，沿用包资源边界。
+pub fn render_host_pages(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    root: crate::local_resource::ResourceRoot,
+    pointers: crate::style::Pointers,
+    page: &PageOptions,
+) -> Result<HostPages, String> {
+    check_matrix(opts, axes)?;
+    let mut env = FrameEnv::with_root(axes, RasterMode::Portable, opts, root)?;
+    env.pointers = pointers;
+    let frames = Frames::Static {
+        ancestors: Vec::new(),
+        sandbox: crate::subframe::Sandbox::NONE,
+    };
+    let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), Some(page))?;
+    let (layout, scene, pages) = env.layout_styled(&mut styled, base_dir, opts, &frames)?;
+    let origin = scene.canvas_prefix;
+    let mut frame = scene.frame(
+        [opts.viewport_width, opts.viewport_height],
+        opts.device_pixel_ratio,
+        &styled.fonts,
+    )?;
+    frame.commands.insert(
+        origin,
+        crate::frame::Command::PushTransform {
+            matrix: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+            layer: false,
+        },
+    );
+    frame.commands.push(crate::frame::Command::Pop);
+    Ok(HostPages {
+        layout,
+        styles: styled.styles,
+        paint: HostPagePaint {
+            pages,
+            fonts: styled.fonts,
+            frame,
+            origin,
+        },
+    })
+}
+
 /// 原生分页（新增 API，见 docs/pagination.md）。`opts` 的视口尺寸是 `@page { size: auto }`
 /// 时的页盒尺寸；排版用的视口是首页的页面区域（页盒减去页边距）。子框架按属性静态加载。
 pub fn render_paged(
