@@ -64,12 +64,14 @@ class FlSpreadView extends StatefulWidget {
       this.onPick,
       this.onTurn,
       this.onBoundary,
+      this.onActivateLink,
       this.highlight = const Color(0x66ffb727)});
   final FlSpread spread;
   final double gap;
   final List<FlPagePick> picks;
   final void Function(FlPageLocation origin, FlPageLocation? focus)? onPick;
   final ValueChanged<int>? onTurn;
+  final void Function(FlNativePage page, String path)? onActivateLink;
 
   /// 已到章节边界时交由书脊导航决定是否换章，true 表示顺读。
   final ValueChanged<bool>? onBoundary;
@@ -117,83 +119,96 @@ class _FlSpreadViewState extends State<FlSpreadView> {
       if (origin != null && tip != null) widget.onPick?.call(origin!, tip);
     }
 
-    return FittedBox(
-        fit: BoxFit.contain,
-        child: GestureDetector(
-          key: ObjectKey(s),
-          behavior: HitTestBehavior.opaque,
-          onTapUp: widget.onPick == null
-              ? null
-              : (d) {
-                  final point = at(d.localPosition);
-                  if (point != null) widget.onPick!(point, null);
-                },
-          onLongPressStart: widget.onPick == null
-              ? null
-              : (d) {
-                  origin = at(d.localPosition);
-                  if (origin != null) widget.onPick!(origin!, origin);
-                },
-          onLongPressMoveUpdate:
-              widget.onPick == null ? null : (d) => extend(d.localPosition),
-          onLongPressEnd: widget.onPick == null
-              ? null
-              : (d) {
-                  extend(d.localPosition);
-                  origin = null;
-                },
-          onLongPressCancel: () {
-            origin = null;
-          },
-          onHorizontalDragStart: widget.onTurn == null
-              ? null
-              : (_) {
-                  drag = 0;
-                },
-          onHorizontalDragUpdate: widget.onTurn == null
-              ? null
-              : (d) {
-                  drag += d.delta.dx;
-                },
-          onHorizontalDragEnd: widget.onTurn == null
-              ? null
-              : (d) {
-                  final speed = d.primaryVelocity ?? 0;
-                  final delta = drag.abs() >= size.width * 0.1
-                      ? drag
-                      : speed.abs() >= 400
-                          ? speed
-                          : 0;
-                  drag = 0;
-                  if (delta == 0) return;
-                  final forward = (delta > 0) == s.reverse;
-                  final target = forward ? s.next : s.previous;
-                  if (target != null) {
-                    widget.onTurn!(target);
-                  } else {
-                    widget.onBoundary?.call(forward);
-                  }
-                },
-          child: SizedBox.fromSize(
-              size: size,
-              child: Stack(children: [
-                for (final v in panels)
-                  Positioned.fromRect(
-                      rect: v.rect,
-                      child: ClipRect(
-                          child: CustomPaint(
-                        foregroundPainter: _SelectionPainter([
-                          for (final pick in widget.picks)
-                            if (pick.matches(v.page)) ...?pick.selection?.rects
-                        ], widget.highlight),
-                        child: RawImage(
-                            image: v.page.image,
-                            scale: v.page.dpr,
-                            fit: BoxFit.fill,
-                            filterQuality: FilterQuality.low),
-                      ))),
-              ])),
-        ));
+    return FocusTraversalGroup(
+        policy: OrderedTraversalPolicy(),
+        child: FittedBox(
+            fit: BoxFit.contain,
+            child: GestureDetector(
+              key: ObjectKey(s),
+              behavior: HitTestBehavior.opaque,
+              excludeFromSemantics: true,
+              onTapUp: widget.onPick == null
+                  ? null
+                  : (d) {
+                      final point = at(d.localPosition);
+                      if (point != null) widget.onPick!(point, null);
+                    },
+              onLongPressStart: widget.onPick == null
+                  ? null
+                  : (d) {
+                      origin = at(d.localPosition);
+                      if (origin != null) widget.onPick!(origin!, origin);
+                    },
+              onLongPressMoveUpdate:
+                  widget.onPick == null ? null : (d) => extend(d.localPosition),
+              onLongPressEnd: widget.onPick == null
+                  ? null
+                  : (d) {
+                      extend(d.localPosition);
+                      origin = null;
+                    },
+              onLongPressCancel: () {
+                origin = null;
+              },
+              onHorizontalDragStart: widget.onTurn == null
+                  ? null
+                  : (_) {
+                      drag = 0;
+                    },
+              onHorizontalDragUpdate: widget.onTurn == null
+                  ? null
+                  : (d) {
+                      drag += d.delta.dx;
+                    },
+              onHorizontalDragEnd: widget.onTurn == null
+                  ? null
+                  : (d) {
+                      final speed = d.primaryVelocity ?? 0;
+                      final delta = drag.abs() >= size.width * 0.1
+                          ? drag
+                          : speed.abs() >= 400
+                              ? speed
+                              : 0;
+                      drag = 0;
+                      if (delta == 0) return;
+                      final forward = (delta > 0) == s.reverse;
+                      final target = forward ? s.next : s.previous;
+                      if (target != null) {
+                        widget.onTurn!(target);
+                      } else {
+                        widget.onBoundary?.call(forward);
+                      }
+                    },
+              child: SizedBox.fromSize(
+                  size: size,
+                  child: Stack(children: [
+                    for (final v in panels)
+                      Positioned.fromRect(
+                          rect: v.rect,
+                          child: ClipRect(
+                              child: CustomPaint(
+                            foregroundPainter: _SelectionPainter([
+                              for (final pick in widget.picks)
+                                if (pick.matches(v.page))
+                                  ...?pick.selection?.rects
+                            ], widget.highlight),
+                            child: Stack(fit: StackFit.expand, children: [
+                              RawImage(
+                                  image: v.page.image,
+                                  scale: v.page.dpr,
+                                  fit: BoxFit.fill,
+                                  filterQuality: FilterQuality.low),
+                              FlReadingLayer(
+                                  nodes: v.page.semantics,
+                                  order: v.page.index,
+                                  onActivateLink: widget.onActivateLink == null
+                                      ? null
+                                      : (path) =>
+                                          widget.onActivateLink!(v.page, path))
+                            ]),
+                          ))),
+                  ])),
+            )));
   }
 }
 

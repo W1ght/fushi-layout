@@ -95,6 +95,12 @@ Flutter 的 restoreBookmark 为连续阅读提供旧格式跳转。非负 charOf
 
 资源请求须附文档代号、请求号、类型和包内路径，由宿主校验授权与尺寸。媒体、外链、制卡等动作需要可信用户手势。合成事件和导入脚本只拥有内容能力。禁止在 Rust 回调里同步重入同一会话。脚本、实时动画、宿主资源提供、语义树、分页存档、原生 ABI 和设备绘制需分别验收。
 
+### 分页和连续阅读的无障碍节点（H12 原型）
+
+- native_page 的 semantics 按实际页盒归属和裁切，跨页段落只下发本页的文字，显式换行保留停顿。aria-label 和图片 alt 作为整体标签，注音与 aria-hidden 子树不重复朗读。连续位图的全章语义仍可用。
+- `reading_nodes` 需要静态章 version 和阅读方向上的 visible 半开区间，返回同一帧中与该区间相交的字素及朗读组。矩形仍是单章位图坐标。连续流宿主只把当前切片的语义交给 Flutter。
+- `reading_link` 在当前 version 上接收路径及 page、visible 之一。只有当前可见的链接条目才能取地址，地址不出现在语义标签中。调用方必须重新按文档包边界和导航策略判权。
+
 ## 浏览器插入点与范围对照
 
 令 `FL_CHROME` 指向安装的 chrome-headless-shell，在仓库根目录运行 `node conformance/fonts/fetch_fonts.mjs` 和 `cargo test -p fl_host --test browser_caret -- --ignored`。普通单测不启动浏览器，须另跑这条命令。Windows Chrome for Testing 158、DirectWrite，横排、日文竖排 ruby 基文与注音、跨栏四组共 27 个字素矩形和 54 个文内插入点通过。每个字素在行进方向 20% 和 80% 处各取一次 `caretPositionFromPoint`，按 DOM 路径和 UTF-16 偏移比对，范围取 `Range.getClientRects`，矩形沿用 1/64 CSS px。真实字体加载来自同一份锁定 CSS。

@@ -256,6 +256,7 @@ pub struct Model {
     pub body: Text,
     pub ruby: Text,
     pub semantics: Vec<crate::semantics::Entry>,
+    pub(crate) pieces: crate::semantics::Pieces,
     pub(crate) paths: HashMap<NodeId, String>,
     pub(crate) body_padding: [f64; 4],
     pub(crate) chapter_geometry:
@@ -274,6 +275,7 @@ impl Model {
                 span.rects.iter_mut().for_each(shift);
             }
         }
+        model.pieces.translate(dx, dy);
         for entry in &mut model.semantics {
             shift(&mut entry.bounds);
         }
@@ -296,7 +298,7 @@ impl Model {
                 Selection::Text,
             );
         }
-        model.semantics.retain(|e| !e.label.trim().is_empty());
+        model.pieces.finish(&mut model.semantics);
         model.body.finish_paragraph();
         model.ruby.finish_paragraph();
         model
@@ -360,9 +362,10 @@ impl Model {
         if paragraph {
             self.body.finish_paragraph();
         }
-        let ctx = parent.enter(dom, id, node, paragraph, visible, &mut self.semantics);
+        let ctx = parent.enter(dom, id, node, paragraph, visible, self);
         let annotation = ctx.annotation;
         if visible && node.tag == "br" && (node.rect.width > 0. || node.rect.height > 0.) {
+            ctx.append(self, "\n", &[]);
             let text = if annotation {
                 &mut self.ruby
             } else {
@@ -394,16 +397,16 @@ impl Model {
                 }
                 NodeKind::Text(_) if visible => {
                     if let Some(run) = runs.next_if(|run| run.node_index as usize == index) {
-                        let text = if annotation {
-                            &mut self.ruby
-                        } else {
-                            &mut self.body
-                        };
                         for cluster in &run.clusters {
                             if cluster.rects.is_empty() || cluster.text.is_empty() {
                                 continue;
                             }
-                            ctx.append(&mut self.semantics, &cluster.text, &cluster.rects);
+                            ctx.append(self, &cluster.text, &cluster.rects);
+                            let text = if annotation {
+                                &mut self.ruby
+                            } else {
+                                &mut self.body
+                            };
                             text.push(
                                 &cluster.text,
                                 Position {

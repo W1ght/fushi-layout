@@ -10,7 +10,8 @@ import 'spine.dart';
 /// 同一视口内的一段。clip 和 shift 为视口 CSS 坐标，visible 是章内位图的逻辑区间。
 final class FlFlowSlice {
   const FlFlowSlice._(this.section, this.raster, this.clip, this.shift,
-      this.visible, this.start, this.end);
+      this.visible, this.start, this.end, this.semantics);
+  final List<FlReadingNode> semantics;
   final int section;
   final FlRaster raster;
   final ui.Rect clip;
@@ -255,8 +256,10 @@ final class FlFlowReader {
             .toDouble();
         final end = math.min(extent, start + (p.end - p.start));
         if (end <= start) throw StateError('连续阅读裁切区间无效');
+        final visible = (start: start, end: end);
+        final semantics = await leaf.session.readingNodes(leaf.page, visible);
         slices.add(FlFlowSlice._(p.section, leaf.page, _clip(p.start, p.end),
-            _shift(p.start - start), (start: start, end: end), p.start, p.end));
+            _shift(p.start - start), visible, p.start, p.end, semantics));
       }
       _checkOpen();
       final head = parts.first, last = parts.last;
@@ -308,7 +311,7 @@ final class FlFlowReader {
             List.unmodifiable([
               for (final s in old.slices)
                 FlFlowSlice._(s.section, _cache[s.section]!.page, s.clip,
-                    s.shift, s.visible, s.start, s.end)
+                    s.shift, s.visible, s.start, s.end, s.semantics)
             ]),
             old.section,
             old.sequence,
@@ -449,6 +452,17 @@ final class FlFlowReader {
             reverse || parts.first.selection.backward);
       });
 
+  Future<String> link(FlFlowViewport view, int section, String path) =>
+      _serial(() async {
+        _checkView(view);
+        final slice = view.slices.firstWhere((s) => s.section == section);
+        if (!slice.semantics.any((n) => n.role == 'link' && n.path == path))
+          throw StateError('链接不在当前切片');
+        return _cache[section]!
+            .session
+            .sliceLink(slice.raster, path, slice.visible);
+      });
+
   Future<FlFlowHit?> tap(FlFlowViewport view, ui.Offset point) =>
       _serial(() async {
         _checkView(view);
@@ -502,57 +516,65 @@ class FlFlowView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final size = reader.settings.size;
-    return FittedBox(
-        fit: BoxFit.contain,
-        child: Listener(
-            onPointerSignal: (event) {
-              if (event is! PointerScrollEvent) return;
-              GestureBinding.instance.pointerSignalResolver.register(event,
-                  (_) {
-                final d = event.scrollDelta;
-                if (reader.vertical && d.dx.abs() > d.dy.abs()) {
-                  onScroll(reader.reverse ? -d.dx : d.dx);
-                } else {
-                  onScroll(d.dy);
-                }
-              });
-            },
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onPanUpdate: (d) => onScroll(-reader._position(d.delta)),
-              onTapUp: onTap == null ? null : (d) => onTap!(d.localPosition),
-              onLongPressStart: onSelect == null
-                  ? null
-                  : (d) => onSelect!(d.localPosition, d.localPosition),
-              onLongPressMoveUpdate: onSelect == null
-                  ? null
-                  : (d) => onSelect!(d.localPosition - d.localOffsetFromOrigin,
-                      d.localPosition),
-              child: SizedBox.fromSize(
-                  size: size,
-                  child: Stack(children: [
-                    for (final s in viewport.slices)
-                      Positioned.fromRect(
-                          rect: s.clip,
-                          child: ClipRect(
-                              child: Stack(children: [
-                            Positioned.fromRect(
-                                rect: (s.shift - s.clip.topLeft) & size,
-                                child: FlRasterSurface(
-                                    raster: s.raster,
-                                    overlay: identical(
-                                            selection?.view, viewport)
-                                        ? selection!.overlayFor(s.section)
-                                        : hit?.section == s.section &&
-                                                identical(hit?.view, viewport)
-                                            ? hit!.mark.overlay
-                                            : null,
-                                    onActivateLink: onActivateLink == null
-                                        ? null
-                                        : (v, path) => onActivateLink!(
-                                            s.section, v, path)))
-                          ])))
-                  ])),
-            )));
+    return FocusTraversalGroup(
+        policy: OrderedTraversalPolicy(),
+        child: FittedBox(
+            fit: BoxFit.contain,
+            child: Listener(
+                onPointerSignal: (event) {
+                  if (event is! PointerScrollEvent) return;
+                  GestureBinding.instance.pointerSignalResolver.register(event,
+                      (_) {
+                    final d = event.scrollDelta;
+                    if (reader.vertical && d.dx.abs() > d.dy.abs()) {
+                      onScroll(reader.reverse ? -d.dx : d.dx);
+                    } else {
+                      onScroll(d.dy);
+                    }
+                  });
+                },
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  excludeFromSemantics: true,
+                  onPanUpdate: (d) => onScroll(-reader._position(d.delta)),
+                  onTapUp:
+                      onTap == null ? null : (d) => onTap!(d.localPosition),
+                  onLongPressStart: onSelect == null
+                      ? null
+                      : (d) => onSelect!(d.localPosition, d.localPosition),
+                  onLongPressMoveUpdate: onSelect == null
+                      ? null
+                      : (d) => onSelect!(
+                          d.localPosition - d.localOffsetFromOrigin,
+                          d.localPosition),
+                  child: SizedBox.fromSize(
+                      size: size,
+                      child: Stack(children: [
+                        for (final s in viewport.slices)
+                          Positioned.fromRect(
+                              rect: s.clip,
+                              child: ClipRect(
+                                  child: Stack(children: [
+                                Positioned.fromRect(
+                                    rect: (s.shift - s.clip.topLeft) & size,
+                                    child: FlRasterSurface(
+                                        raster: s.raster,
+                                        readingNodes: s.semantics,
+                                        readingOrder: s.section,
+                                        overlay: identical(
+                                                selection?.view, viewport)
+                                            ? selection!.overlayFor(s.section)
+                                            : hit?.section == s.section &&
+                                                    identical(
+                                                        hit?.view, viewport)
+                                                ? hit!.mark.overlay
+                                                : null,
+                                        onActivateLink: onActivateLink == null
+                                            ? null
+                                            : (v, path) => onActivateLink!(
+                                                s.section, v, path)))
+                              ])))
+                      ])),
+                ))));
   }
 }

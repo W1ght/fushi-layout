@@ -113,6 +113,11 @@ void main() {
               frame.slices.first.clip.overlaps(frame.slices.last.clip), false);
           final taps = <Offset>[];
           for (final s in frame.slices) {
+            expect(s.semantics, isNotEmpty);
+            for (final node in s.semantics) {
+              final bounds = node.bounds.shift(s.shift);
+              expect(s.clip.intersect(bounds), bounds, reason: '$id $b 切片越界');
+            }
             final window =
                 await reader.reading(reader.current!, section: s.section);
             expect(window.total, chapters[s.section]['study']['total']);

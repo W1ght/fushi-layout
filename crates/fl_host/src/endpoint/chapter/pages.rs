@@ -89,7 +89,7 @@ impl Deck {
         if pages.is_empty() {
             return Err(Error::InvalidRange);
         }
-        let mut model = Model::build(&doc.parsed.dom, &book.layout.layout_dump.root, &book.styles);
+        let model = Model::build(&doc.parsed.dom, &book.layout.layout_dump.root, &book.styles);
         let mut rects = std::collections::HashMap::new();
         for span in &model.body.spans {
             if let Some(r) = span.rects.iter().find(|r| r.width > 0. && r.height > 0.) {
@@ -192,7 +192,6 @@ impl Deck {
             r.last = Some(i);
             r.count += 1;
         }
-        model.semantics = Vec::new();
         Ok(Self {
             text: model,
             hits: book.layout.hit_map,
@@ -376,6 +375,49 @@ impl Endpoint {
 }
 
 impl Endpoint {
+    /// 只在宿主明确激活当前可见链接时解析地址，语义树本身不下发 URL。
+    pub(crate) fn reading_link(
+        &self,
+        version: Version,
+        path: &str,
+        page: Option<usize>,
+        visible: Option<[f64; 2]>,
+    ) -> Result<Reply, Error> {
+        let doc = self.session.current(version)?;
+        let chapter = doc.chapter.as_ref().ok_or(Error::InvalidRequest)?;
+        let (model, clip) = match (page, visible) {
+            (Some(n), None) => {
+                let deck = doc.pages.as_ref().ok_or(Error::InvalidRequest)?;
+                let b = deck
+                    .book
+                    .pages()
+                    .get(n)
+                    .ok_or(Error::InvalidRange)?
+                    .page_box;
+                (&deck.text, b.into())
+            }
+            (None, Some(band)) => (&doc.snapshot.text, Self::band_rect(&doc.snapshot, band)?),
+            _ => return Err(Error::InvalidRequest),
+        };
+        if !model
+            .reading_entries(clip, page.is_some())
+            .iter()
+            .any(|n| n.role == crate::semantics::Role::Link && n.path == path)
+        {
+            return Err(Error::InvalidRange);
+        }
+        let href = model
+            .paths
+            .iter()
+            .find(|(_, p)| p.as_str() == path)
+            .and_then(|(&id, _)| doc.parsed.dom.attr(id, "href"))
+            .ok_or(Error::InvalidRange)?;
+        Ok(Reply {
+            metadata: json!({"document":version.document,"revision":version.revision,"chapter":chapter.key,"path":path,"page":page,"href":href}),
+            png: Vec::new(),
+        })
+    }
+
     pub(crate) fn native_page(&mut self, version: Version, target: Target) -> Result<Reply, Error> {
         self.session.current(version)?;
         let doc = self.session.document.as_mut().ok_or(Error::Empty)?;
@@ -421,6 +463,7 @@ impl Endpoint {
             "page":n,"pages":deck.ranges.len(),"side":side,"reverse":deck.reverse,"area":area,
             "viewport":[b.width,b.height],"dpr":dpr,"first":point(range.first)?,"last":point(range.last)?,
             "count":range.count,"total":index.units.len(),"unplaced":deck.unplaced,"ordered":deck.ordered,
+            "semantics":crate::semantics::metadata(&deck.text.reading_entries(b.into(),true)),
             "landing":landing,"selected":point(selected)?});
         let (frame, fonts) = deck.book.page_frame(n).map_err(Error::Render)?;
         let png = doc

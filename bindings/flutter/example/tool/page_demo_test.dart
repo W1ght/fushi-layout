@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:ui' show SemanticsAction;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi_layout/session.dart';
@@ -101,6 +102,13 @@ void main() {
     await until(() => find.text('旧线笔记').evaluate().isNotEmpty);
     await turn('返回原文');
     expect(find.text('河岸小站'), findsOneWidget);
+    final link = tester.semantics
+        .simulatedAccessibilityTraversal()
+        .singleWhere((n) => n.label == '河岸小站' && n.flagsCollection.isLink);
+    expect(link.getSemanticsData().hasAction(SemanticsAction.tap), true);
+    link.owner!.performAction(link.id, SemanticsAction.tap);
+    await until(() => find.text('旧线笔记').evaluate().isNotEmpty);
+    await turn('返回原文');
     final firstChapter = spread().first.first!.anchor.chapter;
     final count = spread().first.pages;
     for (int i = 2; i < count; i += 2) {

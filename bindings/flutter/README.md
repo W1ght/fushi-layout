@@ -16,6 +16,28 @@
 
 仅在 `PreviewTransport.start` 指定包回调和 `interactive: true` 才启动可执行脚本的端点。用 `FlSession.loadInteractive` 加载，再用 `activate` 发送当前帧上的真实点击。成功返回新帧和可选动作。宿主验证文档版本和允许的目标后再处理动作。示例只接收两个已知目标，包回调只提供一个样式表和两个字体。完整限制见[脚本沙箱复核](../../docs/script-sandbox.md)。
 
+## Android 阅读器调试预览
+
+这是内置原创章节的独立 APK，默认单页，可切对开和连续阅读。它在应用的安装目录中启动随包的 Rust 预览宿主，沿用桌面消息协议。只读取 APK 内登记的字体与样式，不打开个人书架。未接入生产 C ABI 或移动端正式发布渠道。
+
+在 Windows 上使用 PowerShell 7、JDK 21、Python 3、Node、Flutter 3.50 模板、Android SDK 和 NDK 28.2.13676358。从仓库根目录执行以下命令，确保 ANDROID_HOME 指向 SDK。脚本使用当前 Rust 工具链、ARM64 和 x86_64 两个 Android 目标，仅在 target 下创建新工程。
+
+```powershell
+rustup target add aarch64-linux-android x86_64-linux-android
+./bindings/flutter/build_android_preview.ps1 -Flutter <flutter.bat绝对路径>
+```
+
+可用 -Ndk 指定 NDK 目录。-Offline 只让 pub 和 Gradle 使用本地缓存，首次构建仍需提前准备 Rust 依赖、SDK、锁定字体与许可。产物是调试签名 APK，最低 API 26。不提供 32 位库。该构建不改动 Fushi 主仓库。
+
+## 阅读器语义和焦点
+
+FlReadingLayer 按章节和物理页的阅读顺序输出语义组，组内按 DOM 顺序提供正文、标题级别、链接和图片替代文本。对开和跨章视图可以 Tab 逐段聚焦，按 Enter 或空格激活链接。分页链接经 pageLink 校验页号、排版版本与可见路径，应用自行决定是否跳转。连续阅读通过 FlFlowReader.link 解析当前切片里的链接。非交互的独立位图仍保留原有语义接口。
+
+```powershell
+cd bindings/flutter/example
+flutter test --no-pub -r expanded tool/reading_nodes_test.dart tool/page_demo_test.dart
+```
+
 ## 练习卡
 
 在顶部点“练习卡”图标，点按卡面输入框，在 Flutter 输入窗口提交平假名，再点“显示答案”。背面的例句可用滚轮滚动。练习卡使用原创内容，答案只保留在页面状态中，不读写复习记录。

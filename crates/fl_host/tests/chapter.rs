@@ -767,3 +767,72 @@ fn continuous_selection_keeps_annotations_separate() {
         Err(Error::InvalidRange)
     ));
 }
+
+fn nodes(host: &mut Endpoint, doc: &Reply, a: f64, b: f64) -> Result<Value, Error> {
+    let r = call(
+        host,
+        json!({"op":"reading_nodes","version":version(doc),"visible":[a,b]}),
+    )?;
+    assert!(r.png.is_empty());
+    Ok(r.metadata["semantics"].clone())
+}
+
+#[test]
+fn spoken_text_is_split_by_actual_page_and_link_activation_is_scoped() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let mut req=chapter("<style>@page{size:64px 64px}p{orphans:1;widows:1}</style><p>ab<br>cd<br>ef<br>gh</p><p style='break-before:page'><a href='other.xhtml#part' aria-label='next'>x</a><span aria-hidden='true'>h</span></p>",6);
+        req["view"] = settings(mode, 16);
+        let doc = call(&mut host, req.clone()).unwrap();
+        let mut path = Value::Null;
+        for (i, label) in ["ab\ncd\n", "ef\ngh", "next"].iter().enumerate() {
+            let page = native(&mut host, &doc, by_page(i)).unwrap();
+            let entries = page.metadata["semantics"].as_array().unwrap();
+            assert_eq!(entries.len(), 1, "{mode} {i} {entries:?}");
+            assert_eq!(entries[0]["label"], *label);
+            assert_eq!(entries[0]["role"], if i == 2 { "link" } else { "text" });
+            assert!(entries[0].get("href").is_none());
+            let r = &entries[0]["rect"];
+            for (a, len) in [("x", "width"), ("y", "height")] {
+                assert!(r[a].as_f64().unwrap() >= 0.);
+                assert!(r[a].as_f64().unwrap() + r[len].as_f64().unwrap() <= 64.);
+            }
+            path = entries[0]["path"].clone();
+        }
+        let link = |n| json!({"op":"reading_link","version":version(&doc),"page":n,"path":path});
+        assert!(matches!(call(&mut host, link(0)), Err(Error::InvalidRange)));
+        assert_eq!(
+            call(&mut host, link(2)).unwrap().metadata["href"],
+            "other.xhtml#part"
+        );
+        call(&mut host, req).unwrap();
+        assert!(matches!(call(&mut host, link(2)), Err(Error::Stale)));
+    }
+}
+
+#[test]
+fn spoken_segments_follow_projected_scroll_and_actual_slice() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(
+        &mut host,
+        chapter("<p>aa<br>bb<br>cc<br>dd<br>ee<br>ff<br>gg</p>", 7),
+    )
+    .unwrap();
+    assert_eq!(
+        nodes(&mut host, &page, 32., 96.).unwrap()[0]["label"],
+        "bb\ncc\n"
+    );
+    let moved = scroll(&mut host, &page, 64.);
+    assert_eq!(
+        nodes(&mut host, &moved, 32., 96.).unwrap()[0]["label"],
+        "dd\nee\n"
+    );
+    assert!(matches!(
+        nodes(&mut host, &page, 32., 96.),
+        Err(Error::Stale)
+    ));
+    assert!(matches!(
+        nodes(&mut host, &moved, 32., 32.),
+        Err(Error::InvalidRange)
+    ));
+}

@@ -1,7 +1,6 @@
 //! 宿主命令与回复。传输由调用端负责。资源根由宿主在构建实例时锁定，消息不能更改。
 use crate::{
     overlay::{Highlight, Track},
-    semantics::Role,
     Error, Session, Snapshot, Version, View,
 };
 use serde::Deserialize;
@@ -101,6 +100,16 @@ enum Request {
     },
     ChapterExtent {
         version: Version,
+    },
+    ReadingNodes {
+        version: Version,
+        visible: [f64; 2],
+    },
+    ReadingLink {
+        version: Version,
+        path: String,
+        page: Option<usize>,
+        visible: Option<[f64; 2]>,
     },
     ReadingWindow {
         version: Version,
@@ -202,20 +211,7 @@ pub struct Reply {
 
 impl Snapshot {
     pub fn metadata(&self) -> Value {
-        let entries: Vec<_> = self
-            .text
-            .semantics
-            .iter()
-            .map(|e| {
-                let (role, level) = match e.role {
-                    Role::Text => ("text", 0),
-                    Role::Heading(n) => ("heading", n),
-                    Role::Link => ("link", 0),
-                    Role::Image => ("image", 0),
-                };
-                json!({"role":role,"level":level,"label":e.label,"path":e.path,"rect":e.bounds})
-            })
-            .collect();
+        let entries = crate::semantics::metadata(&self.text.semantics);
         let mut result = json!({"scroll":self.layout.script_geometry.viewport_scroll,
             "limits":self.layout.script_geometry.viewport_scroll_range,
             "semantics":entries,"document":self.version.document,"revision":self.version.revision,
@@ -293,6 +289,13 @@ impl Endpoint {
                 focus,
             } => self.flow_select(version, origin, focus),
             Request::ChapterExtent { version } => self.chapter_extent(version),
+            Request::ReadingNodes { version, visible } => self.reading_nodes(version, visible),
+            Request::ReadingLink {
+                version,
+                path,
+                page,
+                visible,
+            } => self.reading_link(version, &path, page, visible),
             Request::ReadingWindow { version, visible } => self.reading_window(version, visible),
             Request::FirstVisibleUnit { version } => self.first_visible_unit(version),
             Request::ChapterPoints { version, offsets } => self.chapter_points(version, &offsets),

@@ -66,7 +66,8 @@ h1{font-size:1.4em;color:#276650}a{color:inherit}p{margin:0 0 .75em;text-indent:
 }
 
 class PageDemo extends StatefulWidget {
-  const PageDemo({super.key, required this.connect});
+  const PageDemo({super.key, required this.connect, this.initialPaired = true});
+  final bool initialPaired;
   final Future<FlTransport> Function() connect;
   @override
   State<PageDemo> createState() => _PageDemoState();
@@ -97,12 +98,13 @@ class _PageDemoState extends State<PageDemo> {
   @override
   void initState() {
     super.initState();
+    paired = widget.initialPaired;
     reader = FlSpineReader(
         spine: _spine,
         connect: (_) => widget.connect(),
         load: _source,
         settings: settings(false),
-        paired: true);
+        paired: paired);
     unawaited(showPage(0));
   }
 
@@ -163,6 +165,22 @@ class _PageDemoState extends State<PageDemo> {
       if (mounted)
         setState(() {
           busy = false;
+        });
+    }
+  }
+
+  Future<void> activateReadingLink(FlNativePage page, String path) async {
+    final token = epoch;
+    if (busy ||
+        spread == null ||
+        (page != spread!.first && page != spread!.second)) return;
+    try {
+      final href = await session!.pageLink(page, path);
+      if (mounted && token == epoch && !busy) await showPage(0, link: href);
+    } catch (_) {
+      if (mounted && token == epoch)
+        setState(() {
+          message = '链接已失效';
         });
     }
   }
@@ -309,6 +327,7 @@ class _PageDemoState extends State<PageDemo> {
                               spread: book,
                               picks: picks,
                               onPick: pick,
+                              onActivateLink: activateReadingLink,
                               onTurn: (n) =>
                                   showPage(0, turn: n > book.first.index),
                               onBoundary: (forward) {

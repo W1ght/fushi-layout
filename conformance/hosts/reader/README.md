@@ -126,6 +126,10 @@ flutter test --no-pub -r expanded tool/spine_w3c_test.dart
 
 Fushi 参考行为可用其检出中的 `tool/reader_pitch_headless/continuous_seamless_chapters_probe.mjs` 和指定的 puppeteer-core 执行。CHROME_PATH 指向本机 Chromium，FUSHI_ENGINE_JS 指向原始导出批次 host 目录的 engine-windows-continuous.js。该探针有独立用书与交互序列，单独报告，不能作为新宿主同一事件轨迹的逐帧对照结果。
 
+## 朗读节点回归
+
+从 bindings/flutter/example 运行 `flutter test --no-pub -r expanded tool/reading_nodes_test.dart tool/page_demo_test.dart`。对照 Flutter 模拟无障碍遍历顺序、Tab 逐段焦点、标题、图片替代文本、链接操作和已滚过链接的拒绝。另在 native_page_test 中按页拼回整章朗读文本，逐字与同一输入的完整阅读节点比较。flow_epub_test 检查每个可见章的朗读矩形都在切片内。此类自动测试不评价语音合成质量。
+
 ## 原生分页验收草案
 
 本节梳理 [#44](https://github.com/hajisensai/fushi-layout/issues/44) 的行为约束。下表的输出是测试要求，尚未更改公共转储契约。断点规则、引擎实现与对照方式的完整规范见 [docs/pagination.md](../../../docs/pagination.md)。

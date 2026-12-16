@@ -37,7 +37,7 @@ void main() {
               : null;
         }));
     addTearDown(session.close);
-    int picks = 0, drags = 0;
+    int picks = 0, drags = 0, readingNodes = 0, readChapters = 0;
     int combinations = 0,
         pages = 0,
         anchors = 0,
@@ -82,6 +82,8 @@ void main() {
           final raster = await session.loadChapter(native, view,
               chapter: key, units: total, entry: entry);
           final version = raster.version;
+          final expectedReading = raster.semantics.map((s) => s.label).join();
+          final spoken = StringBuffer();
           raster.image.dispose();
           FlPagePick? previous;
           int next = 0, limit = 1;
@@ -91,6 +93,13 @@ void main() {
             try {
               if (i == 0) limit = page.pages;
               expect(page.pages, limit);
+              expect(page.semantics, isNotEmpty);
+              for (final node in page.semantics) {
+                expect(node.bounds.intersect(ui.Offset.zero & page.size),
+                    node.bounds);
+                spoken.write(node.label);
+                readingNodes++;
+              }
               expect(page.index, i);
               expect(page.size, view.size);
               expect(page.dpr, view.dpr);
@@ -192,6 +201,9 @@ void main() {
               page.image.dispose();
             }
           }
+          expect(spoken.toString() == expectedReading, true,
+              reason: '$b $section $id 朗读内容不一致');
+          readChapters++;
           pages += limit;
           combinations++;
           if (!valid || next != total) {
@@ -257,6 +269,8 @@ void main() {
     }
     print(
         '原生分页 组合 $combinations 页 $pages 无正文 $empty 首尾 $anchors 恢复 $restored 变页 $moved 书签 $bookmarks 点击 $picks 跨页 $drags 异常 $failures');
+    print('原生页朗读节点 $readingNodes 全章内容一致 $readChapters');
+    expect(readChapters, 24);
     expect(failures, 0);
     expect(picks, anchors);
     expect(drags, pages - combinations);

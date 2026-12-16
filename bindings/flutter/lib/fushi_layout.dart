@@ -3,6 +3,7 @@ library;
 
 import 'dart:ui' as ui;
 import 'package:flutter/widgets.dart';
+import 'package:flutter/services.dart' show KeyDownEvent, LogicalKeyboardKey;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/semantics.dart';
 
@@ -274,7 +275,14 @@ class _FlViewState extends State<FlView> {
 /// 不安装手势或缩放的位图、语义与选区表面，供连续跨章视口和单章视图共用。
 class FlRasterSurface extends StatelessWidget {
   const FlRasterSurface(
-      {super.key, required this.raster, this.overlay, this.onActivateLink});
+      {super.key,
+      required this.raster,
+      this.overlay,
+      this.onActivateLink,
+      this.readingNodes,
+      this.readingOrder});
+  final List<FlReadingNode>? readingNodes;
+  final int? readingOrder;
   final FlRaster raster;
   final FlOverlay? overlay;
   final void Function(FlVersion version, String path)? onActivateLink;
@@ -298,21 +306,12 @@ class FlRasterSurface extends StatelessWidget {
           if (overlay != null)
             IgnorePointer(
                 child: CustomPaint(painter: _HighlightPainter(overlay))),
-          for (final (int i, FlReadingNode node) in page.semantics.indexed)
-            Positioned.fromRect(
-                rect: node.bounds,
-                child: Semantics(
-                  container: true,
-                  sortKey: OrdinalSortKey(i.toDouble()),
-                  label: node.label,
-                  headingLevel: node.role == 'heading' ? node.level : null,
-                  link: node.role == 'link',
-                  image: node.role == 'image',
-                  onTap: node.role == 'link' && onActivateLink != null
-                      ? () => onActivateLink!(page.version, node.path)
-                      : null,
-                  child: const SizedBox.expand(),
-                )),
+          FlReadingLayer(
+              nodes: readingNodes ?? page.semantics,
+              order: readingOrder,
+              onActivateLink: onActivateLink == null
+                  ? null
+                  : (path) => onActivateLink!(page.version, path)),
         ])));
   }
 }
@@ -330,4 +329,88 @@ class _HighlightPainter extends CustomPainter {
   @override
   bool shouldRepaint(_HighlightPainter oldDelegate) =>
       overlay != oldDelegate.overlay;
+}
+
+/// 页面之间按阅读序号排列，页面内部按 DOM 顺序。原始 URL 不进入语义树。
+class FlReadingLayer extends StatelessWidget {
+  const FlReadingLayer(
+      {super.key, required this.nodes, this.order, this.onActivateLink});
+  final List<FlReadingNode> nodes;
+  final int? order;
+  final ValueChanged<String>? onActivateLink;
+  @override
+  Widget build(BuildContext context) {
+    if (nodes.isEmpty) return const SizedBox.shrink();
+    final children = Stack(fit: StackFit.expand, children: [
+      for (final (i, node) in nodes.indexed)
+        Positioned.fromRect(
+            rect: node.bounds,
+            child: _ReadingTarget(
+                key: ValueKey((order, node.path, i)),
+                node: node,
+                index: i,
+                focusOrder:
+                    order == null ? null : order! + i / (nodes.length + 1),
+                activate: node.role == 'link' && onActivateLink != null
+                    ? () => onActivateLink!(node.path)
+                    : null))
+    ]);
+    if (order == null) return children;
+    return Semantics(
+        container: true,
+        explicitChildNodes: true,
+        sortKey: OrdinalSortKey(order!.toDouble()),
+        child: children);
+  }
+}
+
+class _ReadingTarget extends StatelessWidget {
+  const _ReadingTarget(
+      {super.key,
+      required this.node,
+      required this.index,
+      required this.focusOrder,
+      required this.activate});
+  final FlReadingNode node;
+  final int index;
+  final double? focusOrder;
+  final VoidCallback? activate;
+
+  Widget _semantics(bool? focused) => Semantics(
+      container: true,
+      sortKey: OrdinalSortKey(index.toDouble()),
+      label: node.label,
+      headingLevel: node.role == 'heading' ? node.level : null,
+      link: node.role == 'link',
+      image: node.role == 'image',
+      onTap: activate,
+      focusable: focused == null ? null : true,
+      focused: focused,
+      child: focused == true
+          ? DecoratedBox(
+              decoration: BoxDecoration(
+                  border: Border.all(color: const Color(0xff008477), width: 2)))
+          : const SizedBox.expand());
+
+  @override
+  Widget build(BuildContext context) {
+    if (focusOrder == null) return _semantics(null);
+    return FocusTraversalOrder(
+        order: NumericFocusOrder(focusOrder!),
+        child: Focus(
+            includeSemantics: false,
+            onKeyEvent: (_, event) {
+              if (activate != null &&
+                  event is KeyDownEvent &&
+                  (event.logicalKey == LogicalKeyboardKey.enter ||
+                      event.logicalKey == LogicalKeyboardKey.space)) {
+                activate!();
+                return KeyEventResult.handled;
+              }
+              return KeyEventResult.ignored;
+            },
+            child: Builder(
+                builder: (context) =>
+                    _semantics(Focus.of(context).hasPrimaryFocus))));
+  }
 }

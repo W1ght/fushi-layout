@@ -381,6 +381,45 @@ impl Endpoint {
         }
     }
 
+    fn visible_band(s: &Snapshot, visible: Option<[f64; 2]>) -> Result<[f64; 2], Error> {
+        let (_, extent, _, _) = axis(s);
+        let [from, to] = visible.unwrap_or([0., extent]);
+        if !(0. ..extent).contains(&from) || !to.is_finite() || to > extent || to <= from {
+            return Err(Error::InvalidRange);
+        }
+        Ok([from, to])
+    }
+
+    pub(super) fn band_rect(s: &Snapshot, visible: [f64; 2]) -> Result<fl_tree::Rect, Error> {
+        let [from, to] = Self::visible_band(s, Some(visible))?;
+        let (x, y, width, height) = match s.view.writing_mode.as_str() {
+            "vertical-rl" => (s.view.width - to, 0., to - from, s.view.height),
+            "vertical-lr" => (from, 0., to - from, s.view.height),
+            _ => (0., from, s.view.width, to - from),
+        };
+        Ok(fl_tree::Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    pub(crate) fn reading_nodes(
+        &self,
+        version: Version,
+        visible: [f64; 2],
+    ) -> Result<Reply, Error> {
+        let doc = self.session.current(version)?;
+        let chapter = doc.chapter.as_ref().ok_or(Error::InvalidRequest)?;
+        let clip = Self::band_rect(&doc.snapshot, visible)?;
+        let entries = doc.snapshot.text.reading_entries(clip, false);
+        Ok(Reply {
+            metadata: json!({"document":version.document,"revision":version.revision,"chapter":chapter.key,"semantics":crate::semantics::metadata(&entries)}),
+            png: vec![],
+        })
+    }
+
     pub(super) fn reading_window(
         &self,
         version: Version,
@@ -390,10 +429,7 @@ impl Endpoint {
         let index = doc.chapter.as_ref().ok_or(Error::InvalidRequest)?;
         let s = &doc.snapshot;
         let (scroll, extent, padding, at_edge) = axis(s);
-        let [from, to] = visible.unwrap_or([0., extent]);
-        if !(0. ..extent).contains(&from) || !to.is_finite() || to > extent || to <= from {
-            return Err(Error::InvalidRange);
-        }
+        let [from, to] = Self::visible_band(s, visible)?;
         let at_end = at_edge && to >= (Self::logical_extent(s) - scroll).min(extent) - 1.;
         let g = index.geometry(s);
         let total = index.units.len();

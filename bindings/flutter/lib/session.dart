@@ -421,6 +421,55 @@ final class FlSession {
         return selection;
       });
 
+  Future<List<FlReadingNode>> readingNodes(
+          FlRaster raster, ({double start, double end}) visible) =>
+      _serial(() async {
+        final c = _chapter;
+        if (c == null || c.document != raster.version.document)
+          throw StateError('连续阅读版本失效');
+        final data = await _send({
+          'op': 'reading_nodes',
+          'version': _version(raster.version),
+          'visible': [visible.start, visible.end]
+        });
+        if (_readVersion(data) != raster.version || data['chapter'] != c.key)
+          throw StateError('语义回复已过期');
+        return _readingNodes(data, raster.size);
+      });
+
+  /// 获取地址后仍须按宿主策略决定是否激活，不能直接打开外部地址。
+  Future<String> pageLink(FlNativePage page, String path) {
+    if (page._owner != _owner ||
+        !page.semantics.any((n) => n.role == 'link' && n.path == path))
+      throw StateError('目标不是当前页链接');
+    return _readingLink(page.version, path, page: page.index);
+  }
+
+  Future<String> sliceLink(
+          FlRaster raster, String path, ({double start, double end}) visible) =>
+      _readingLink(raster.version, path, visible: visible);
+
+  Future<String> _readingLink(FlVersion version, String path,
+          {int? page, ({double start, double end})? visible}) =>
+      _serial(() async {
+        final c = _chapter;
+        if (c == null || c.document != version.document)
+          throw StateError('语义链接已过期');
+        final data = await _send({
+          'op': 'reading_link',
+          'version': _version(version),
+          'path': path,
+          if (page != null) 'page': page,
+          if (visible != null) 'visible': [visible.start, visible.end]
+        });
+        if (_readVersion(data) != version ||
+            data['path'] != path ||
+            data['page'] != page ||
+            data['chapter'] != c.key ||
+            data['href'] is! String) throw StateError('语义链接无法解析');
+        return data['href'] as String;
+      });
+
   /// 章内逻辑块轴长度。短章可能小于视口。
   Future<double> chapterExtent(FlRaster page) => _serial(() async {
         final c = _chapter;
@@ -971,6 +1020,21 @@ typedef FlPagePoint = ({
   ui.Rect rect
 });
 
+List<FlReadingNode> _readingNodes(Map<String, dynamic> data, ui.Size size) {
+  final raw = data['semantics'];
+  if (raw is! List) throw const FormatException('缺少可见阅读节点');
+  final result =
+      List<FlReadingNode>.unmodifiable(raw.map(FlReadingNode.fromJson));
+  if (result.any((n) =>
+      n.bounds.left < 0 ||
+      n.bounds.top < 0 ||
+      n.bounds.right > size.width ||
+      n.bounds.bottom > size.height)) {
+    throw const FormatException('朗读范围越出页面');
+  }
+  return result;
+}
+
 /// 原生单页。image 由调用方释放。无正文的页面仍占用页号。
 final class FlNativePage {
   const FlNativePage._(
@@ -990,7 +1054,9 @@ final class FlNativePage {
       this.first,
       this.last,
       this.selected,
-      this.landing);
+      this.landing,
+      this.semantics);
+  final List<FlReadingNode> semantics;
   final Object _owner;
   final FlVersion version;
   final ui.Image image;
@@ -1138,7 +1204,8 @@ final class FlNativePage {
         first,
         last,
         selected,
-        landing);
+        landing,
+        _readingNodes(data, size));
   }
 }
 
