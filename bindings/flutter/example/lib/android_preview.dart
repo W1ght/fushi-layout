@@ -2,12 +2,24 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:fushi_layout/session.dart';
+import 'package:fushi_layout/device_fonts.dart';
 import 'page_demo.dart';
 
 const _channel = MethodChannel('dev.fushilayout.preview/host');
 
-Future<FlTransport> connectAndroid() async {
-  final id = await _channel.invokeMethod<int>('open');
+Future<FlTransport> connectAndroid() => connectWithFonts(const []);
+
+Future<FlTransport> connectWithFonts(List<FlDeviceFont> fonts) async {
+  const roots = ['/system/fonts', '/product/fonts'];
+  if (fonts.length > FlDeviceFont.maxCount) throw ArgumentError('设备字体过多');
+  final selected = <Map<String, Object>>[];
+  for (final font in fonts) {
+    final root = roots.indexOf(font.file.parent.path);
+    if (root < 0 || font.index < 0 || font.index > 255)
+      throw ArgumentError('无效的系统字体');
+    selected.add({'root': root, 'name': font.name, 'index': font.index});
+  }
+  final id = await _channel.invokeMethod<int>('open', selected);
   if (id == null) throw StateError('未找到随包排版宿主');
   return _AndroidHost(id);
 }
@@ -44,5 +56,8 @@ void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const MaterialApp(
       debugShowCheckedModeBanner: false,
-      home: PageDemo(connect: connectAndroid, initialPaired: false)));
+      home: PageDemo(
+          connect: connectAndroid,
+          connectDevice: connectWithFonts,
+          initialPaired: false)));
 }

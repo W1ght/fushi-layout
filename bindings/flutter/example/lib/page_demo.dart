@@ -1,9 +1,13 @@
 import 'dart:async';
+import 'package:fushi_layout/device_fonts.dart';
+import 'font_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:fushi_layout/spine.dart';
 import 'package:fushi_layout/flow.dart';
 import 'package:fushi_layout/session.dart';
 import 'package:fushi_layout/spread.dart';
+
+typedef FontConnection = Future<FlTransport> Function(List<FlDeviceFont> fonts);
 
 // 试读文字仅含汉字与下列标点。真实 EPUB 的单位数由宿主提供。
 const _titles = ['河岸小站', '旧线笔记', '沿河的钟声'];
@@ -47,7 +51,9 @@ final _spine = FlSpine(const [
   FlSpineItem('station/2', 'clock.xhtml'),
 ]);
 Future<FlChapterSource> _source(FlSpineItem item, FlSettings settings,
-    {bool continuous = false}) async {
+    {bool continuous = false, bool device = false}) async {
+  final sheet = device ? '' : '<link rel="stylesheet" href="fonts.css">';
+  final family = device ? '' : 'font-family:var(--fl-font-han-simplified);';
   final i = _spine.section(item.key);
   final title = _titles[i];
   final paragraphs = _texts[i];
@@ -58,17 +64,22 @@ Future<FlChapterSource> _source(FlSpineItem item, FlSettings settings,
       : title;
   final html =
       '''<!doctype html><html lang="zh-CN" data-fl-flow="neutral"><meta charset="utf-8">
-<link rel="stylesheet" href="fonts.css"><style>
-@page{margin:28px}body{margin:0;${continuous ? 'box-sizing:border-box;padding:18px;' : ''}color:#25302c;background:#fffdf5;font-family:var(--fl-font-han-simplified);line-height:1.8}
+$sheet<style>
+@page{margin:28px}body{margin:0;${continuous ? 'box-sizing:border-box;padding:18px;' : ''}color:#25302c;background:#fffdf5;${family}line-height:1.8}
 h1{font-size:1.4em;color:#276650}a{color:inherit}p{margin:0 0 .75em;text-indent:2em}
 </style><body><h1 id="history">$heading</h1>${paragraphs.map((p) => '<p>$p</p>').join()}</body></html>''';
   return (html: html, units: units, entry: null);
 }
 
 class PageDemo extends StatefulWidget {
-  const PageDemo({super.key, required this.connect, this.initialPaired = true});
+  const PageDemo(
+      {super.key,
+      required this.connect,
+      this.connectDevice,
+      this.initialPaired = true});
   final bool initialPaired;
   final Future<FlTransport> Function() connect;
+  final FontConnection? connectDevice;
   @override
   State<PageDemo> createState() => _PageDemoState();
 }
@@ -77,6 +88,14 @@ typedef _Drag = ({FlPageLocation start, FlPageLocation? end});
 
 class _PageDemoState extends State<PageDemo> {
   late final FlSpineReader reader;
+  List<FlDeviceFont> fonts = const [];
+
+  Future<void> choose() async {
+    final choice = await chooseDeviceFont(context, fonts, japaneseFirst: false);
+    if (!mounted || choice == null || busy) return;
+    await showPage(0, change: choice);
+  }
+
   FlSession? get session => reader.current?.session;
   FlSpread? get spread => reader.current?.spread;
   List<FlPagePick> picks = const [];
@@ -123,6 +142,7 @@ class _PageDemoState extends State<PageDemo> {
       int? section,
       bool? turn,
       String? link,
+      List<FlDeviceFont>? change,
       bool back = false}) async {
     if (busy) return;
     epoch++;
@@ -132,7 +152,15 @@ class _PageDemoState extends State<PageDemo> {
       message = '';
     });
     try {
-      if (back) {
+      if (change != null) {
+        await reader.replaceSource((
+          connect: (_) =>
+              change.isEmpty ? widget.connect() : widget.connectDevice!(change),
+          load: (item, settings) =>
+              _source(item, settings, device: change.isNotEmpty)
+        ), anchor: current);
+        fonts = change;
+      } else if (back) {
         await reader.back();
       } else if (link != null) {
         await reader.follow(link);
@@ -148,6 +176,8 @@ class _PageDemoState extends State<PageDemo> {
       }
       if (!mounted) return;
       setState(() {
+        if (change != null)
+          message = fonts.isEmpty ? '已恢复随包字体' : fonts.first.label;
         vertical = reader.current!.settings.mode == 'vertical-rl';
         paired = spread!.paired;
         picks = const [];
@@ -267,8 +297,10 @@ class _PageDemoState extends State<PageDemo> {
                       ? null
                       : () => Navigator.of(context).push(
                           MaterialPageRoute<void>(
-                              builder: (_) =>
-                                  FlowDemo(connect: widget.connect)))),
+                              builder: (_) => FlowDemo(
+                                  connect: widget.connect,
+                                  connectDevice: widget.connectDevice,
+                                  initialFonts: fonts)))),
               if (reader.canGoBack)
                 TextButton(
                     onPressed: locked ? null : () => showPage(0, back: true),
@@ -286,6 +318,13 @@ class _PageDemoState extends State<PageDemo> {
         body: SafeArea(
             child: Column(children: [
           Wrap(alignment: WrapAlignment.center, children: [
+            if (widget.connectDevice != null)
+              IconButton(
+                  tooltip: '选择排版字体',
+                  icon: Icon(fonts.isEmpty
+                      ? Icons.font_download_outlined
+                      : Icons.font_download),
+                  onPressed: locked ? null : choose),
             TextButton(
                 onPressed: locked
                     ? null
@@ -361,14 +400,27 @@ class _PageDemoState extends State<PageDemo> {
 
 /// 连续阅读试验使用独立会话，关闭后返回未改变的分页视图。
 class FlowDemo extends StatefulWidget {
-  const FlowDemo({super.key, required this.connect});
+  const FlowDemo(
+      {super.key,
+      required this.connect,
+      this.connectDevice,
+      this.initialFonts = const []});
+  final List<FlDeviceFont> initialFonts;
   final Future<FlTransport> Function() connect;
+  final FontConnection? connectDevice;
   @override
   State<FlowDemo> createState() => _FlowDemoState();
 }
 
 class _FlowDemoState extends State<FlowDemo> {
   FlFlowReader? reader;
+  late List<FlDeviceFont> fonts = widget.initialFonts;
+  Future<void> choose() async {
+    final choice = await chooseDeviceFont(context, fonts, japaneseFirst: false);
+    if (!mounted || choice == null || busy || moving || reader == null) return;
+    await open(reader!.vertical, change: choice);
+  }
+
   FlFlowViewport? view;
   FlFlowHit? hit;
   FlFlowSelection? selection;
@@ -433,7 +485,8 @@ class _FlowDemoState extends State<FlowDemo> {
     super.dispose();
   }
 
-  Future<void> open(bool vertical) async {
+  Future<void> open(bool vertical, {List<FlDeviceFont>? change}) async {
+    final chain = change ?? fonts;
     if (busy) return;
     setState(() {
       busy = true;
@@ -449,8 +502,10 @@ class _FlowDemoState extends State<FlowDemo> {
             dpr: 1.5,
             fontSize: 18,
             mode: vertical ? 'vertical-rl' : 'horizontal-tb'),
-        connect: (_) => widget.connect(),
-        load: (item, settings) => _source(item, settings, continuous: true));
+        connect: (_) =>
+            chain.isEmpty ? widget.connect() : widget.connectDevice!(chain),
+        load: (item, settings) => _source(item, settings,
+            continuous: true, device: chain.isNotEmpty));
     try {
       final place = old == null ? null : await old.bookmark(view!);
       final next =
@@ -461,6 +516,9 @@ class _FlowDemoState extends State<FlowDemo> {
       }
       setState(() {
         reader = candidate;
+        fonts = chain;
+        if (change != null)
+          status = fonts.isEmpty ? '已恢复随包字体' : fonts.first.label;
         view = next;
         hit = null;
       });
@@ -472,7 +530,7 @@ class _FlowDemoState extends State<FlowDemo> {
       await candidate.close();
       if (mounted)
         setState(() {
-          status = '打开失败，请重新加载';
+          status = old == null ? '打开失败，请重新加载' : '目标不可用，保留当前位置';
         });
     } finally {
       if (mounted)
@@ -584,6 +642,13 @@ class _FlowDemoState extends State<FlowDemo> {
         body: SafeArea(
             child: Column(children: [
           Wrap(alignment: WrapAlignment.center, children: [
+            if (widget.connectDevice != null)
+              IconButton(
+                  tooltip: '选择排版字体',
+                  icon: Icon(fonts.isEmpty
+                      ? Icons.font_download_outlined
+                      : Icons.font_download),
+                  onPressed: locked ? null : choose),
             TextButton(
                 onPressed: locked ? null : () => open(!r.vertical),
                 child: Text(r?.vertical == true ? '切到横排' : '切到竖排')),

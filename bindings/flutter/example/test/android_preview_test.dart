@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:io';
+import 'package:fushi_layout/device_fonts.dart';
 import 'package:fl_view_example/android_preview.dart' as preview;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,6 +10,31 @@ void main() {
   const channel = MethodChannel('dev.fushilayout.preview/host');
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+  test('Android 只传固定字体目录编号和文件名，拒绝书库路径与越界索引', () async {
+    final opens = <Object?>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'open') opens.add(call.arguments);
+      return call.method == 'open' ? 1 : null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final file = File('/system/fonts/NotoSansCJK-Regular.ttc');
+    final host = await preview.connectWithFonts([FlDeviceFont(file, index: 2)]);
+    await host.close();
+    expect(opens, [
+      [
+        {'root': 0, 'name': 'NotoSansCJK-Regular.ttc', 'index': 2}
+      ]
+    ]);
+    for (final bad in [
+      FlDeviceFont(File('/book/a.ttf')),
+      FlDeviceFont(file, index: -1),
+      FlDeviceFont(file, index: 256)
+    ]) {
+      await expectLater(preview.connectWithFonts([bad]), throwsArgumentError);
+    }
+    expect(opens.length, 1);
+  });
 
   test('分页、连续阅读独立关闭，坏回复释放对应会话', () async {
     final closed = <int>[];

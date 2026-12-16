@@ -21,11 +21,12 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "open" -> {
                         val file = File(applicationInfo.nativeLibraryDir, "libfl_view_host.so")
-                        if (!file.isFile || !file.canExecute() || hosts.size >= 8) {
+                        val fonts = call.arguments as? List<*>
+                        if (fonts == null || fonts.size > 12 || !file.isFile || !file.canExecute() || hosts.size >= 8) {
                             result.error("unavailable", "排版宿主不可用", null)
                         } else {
                             val id = ++next
-                            hosts[id] = PreviewHost(file, assets)
+                            hosts[id] = PreviewHost(file, assets, fonts)
                             result.success(id)
                         }
                     }
@@ -52,7 +53,7 @@ class MainActivity : FlutterActivity() {
 }
 
 // 通过 Android 运行时启动，避免在 ARM 转译的 Dart 进程里 fork 后卡住。
-private class PreviewHost(private val file: File, private val assets: AssetManager) {
+private class PreviewHost(private val file: File, private val assets: AssetManager, private val fonts: List<*>) {
     private val worker = Executors.newSingleThreadExecutor()
     @Volatile private var closed = false
     @Volatile private var process: Process? = null
@@ -72,12 +73,15 @@ private class PreviewHost(private val file: File, private val assets: AssetManag
                 val bytes = line.toByteArray()
                 require(bytes.size < 1048576)
                 if (process == null) {
-                    val child = ProcessBuilder(file.absolutePath, "--package")
+                    val args = mutableListOf(file.absolutePath, "--package")
+                    if (fonts.isNotEmpty()) args.add("--device-fonts")
+                    val child = ProcessBuilder(args)
                         .redirectError(ProcessBuilder.Redirect.INHERIT).start()
                     process = child
                     check(!closed)
                     writer = DataOutputStream(child.outputStream.buffered())
                     reader = child.inputStream.bufferedReader()
+                    if (fonts.isNotEmpty()) initializeFonts()
                 }
                 writer.write(bytes)
                 writer.writeByte(10)
@@ -88,6 +92,35 @@ private class PreviewHost(private val file: File, private val assets: AssetManag
                 result.error("host", "排版宿主通信失败 ${e.javaClass.simpleName}", null)
             }
         }
+    }
+
+    // 不通过 MethodChannel 复制数十 MiB 字体。仅按固定系统目录、文件名、字面编号读取。
+    private fun initializeFonts() {
+        val roots = listOf(File("/system/fonts"), File("/product/fonts"))
+        var remaining = 96L * 1024 * 1024
+        writer.writeInt(Integer.reverseBytes(fonts.size))
+        for (entry in fonts) {
+            val spec = entry as Map<*, *>
+            val root = roots[spec["root"] as Int].canonicalFile
+            val name = spec["name"] as String
+            val index = spec["index"] as Int
+            require(index in 0..255 && name.length in 1..255 &&
+                !name.contains('/') && !name.contains('\\') && !name.contains('\u0000') &&
+                name.substringAfterLast('.', "").lowercase() in setOf("otf", "ttf", "otc", "ttc"))
+            val font = File(root, name)
+            require(font.canonicalFile == font && font.isFile)
+            font.inputStream().use { input ->
+                val size = input.channel.size()
+                require(size in 12L..minOf(remaining, 48L * 1024 * 1024))
+                writer.writeInt(Integer.reverseBytes(index))
+                writer.writeInt(Integer.reverseBytes(size.toInt()))
+                check(input.copyTo(writer, 65536) == size)
+                remaining -= size
+            }
+        }
+        writer.flush()
+        val ack = JSONObject(checkNotNull(reader.readLine()))
+        check(ack.getInt("protocol") == 1 && ack.getInt("fonts") == fonts.size)
     }
 
     private fun receive(): String {

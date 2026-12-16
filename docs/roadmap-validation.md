@@ -343,3 +343,9 @@ Fushi 本地检出 `9cf9cf280b69aa76a0578b0239db6e789557f00f`，导出涉及的�
 - Windows x64 以 Meiryo 集合索引 1、微软雅黑索引 0 和 Arial 运行无字体声明的日文、中文、阿拉伯文与混排四页。依次输出 8、5、7、12 个字形，字形 ID 为零的数量均为零，光栅图均有可见内容。桌面联调用实际字体列表切换到 Meiryo 索引 1，验证所选帧变化、候选加载失败后保留原帧、恢复随包字体后像素一致。
 - Android API 36 x86_64 模拟器原生及 ARM64 转译各运行两次，分别选择系统 NotoSansCJK-Regular.ttc 索引 0 和 2，配合 NotoNaskhArabic-Regular.ttf。每次同样四页均无零号字形且光栅图非空。测的是 Rust 宿主，未验证 APK 字体选择或真机。
 - 复测方法为设置环境变量 `FL_DEVICE_FONTS`，值为宿主授权的本机字体文件和从零开始的索引组成的 JSON 数组，例如 `[["/system/fonts/NotoSansCJK-Regular.ttc",2],["/system/fonts/NotoNaskhArabic-Regular.ttf",0]]`。在对应平台运行 `cargo test --locked -p fl_host --example fl_view_host -- --include-ignored --nocapture`，交叉编译时可将该示例的测试程序部署到测试模拟器执行。系统字体不上传仓库。尚未在 macOS、Linux、iOS 验证。
+
+## 第三十批验证（H8 Android 阅读器选字）
+
+- [Android 调试预览](../bindings/flutter/README.md#android-阅读器调试预览)用同一份 v2 签名 APK 验证三个 ABI。分页替换字体时，`FlSpineReader.replaceSource` 先释放旧预取，候选章节成功后再一并替换资源提供方和画面。Flutter 回归把三页合并为一页再恢复，核对锚点、跨章预取、候选失败和注记返回。另验通道只传目录编号、文件名及字面索引，拒绝书库路径和越界索引。
+- API 36 x86_64 原生模拟器在注记页选 NotoSansCJK-Regular.ttc 的索引 2，返回原章后在第 2 页存书签，第 3 页恢复随包字体，页码不变，回书签后回到第 2 页。连续阅读滚动一屏后存书签，改选 NotoSerifCJK-Regular.ttc 的索引 2，再滚一屏并回书签。截图首个完整段落、语义正文和原来的位置一致。
+- API 36 ARM64 转译与 API 28 ARMv7 转译均选中系统 Noto Sans CJK 索引 2，竖排从第 1/7 页翻至 2/7。API 28 首次启动的系统等待超时，随后实际显示并完成操作。API 36 首次测试遇到系统界面无响应提示，等待后恢复。未验 ARM 真机启动时间、内存上限、其他系统的字体权限或 Fushi 正式阅读器。

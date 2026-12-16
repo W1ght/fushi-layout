@@ -105,22 +105,32 @@ final class FlSpineScreen {
 typedef _Warm = ({int section, bool end, Future<FlSpineScreen> result});
 typedef _Place = ({int section, int page, FlChapterAnchor? anchor});
 
+/// 同一份资源配置同时决定章节内容和宿主连接，不能混用旧字体的预取页。
+typedef FlSpineSource = ({
+  Future<FlTransport> Function(FlSpineItem item) connect,
+  Future<FlChapterSource> Function(FlSpineItem item, FlSettings settings) load,
+});
+
 /// 单一导航所有者。每次跨章或重排先准备独立会话，成功后才替换旧画面。
 /// 宿主须为每次 connect 返回独立的传输。当前画面和至多一个预备画面由本对象释放。
 final class FlSpineReader {
   FlSpineReader(
       {required this.spine,
-      required this.connect,
-      required this.load,
+      required Future<FlTransport> Function(FlSpineItem item) connect,
+      required Future<FlChapterSource> Function(
+              FlSpineItem item, FlSettings settings)
+          load,
       required FlSettings settings,
       bool paired = false,
       this.reverse})
-      : _initial = settings,
+      : _source = (connect: connect, load: load),
+        _initial = settings,
         _paired = paired;
   final FlSpine spine;
-  final Future<FlTransport> Function(FlSpineItem item) connect;
-  final Future<FlChapterSource> Function(FlSpineItem item, FlSettings settings)
-      load;
+  FlSpineSource _source;
+  Future<FlTransport> Function(FlSpineItem) get connect => _source.connect;
+  Future<FlChapterSource> Function(FlSpineItem, FlSettings) get load =>
+      _source.load;
   final bool? reverse;
   final FlSettings _initial;
   bool _paired;
@@ -146,10 +156,13 @@ final class FlSpineReader {
       bool end = false,
       FlChapterAnchor? anchor,
       String? fragment,
+      FlSpineSource? replacement,
       bool reuse = false}) async {
     final item = spine.items[section];
     final old = _current;
-    final share = reuse &&
+    final provider = replacement ?? _source;
+    final share = replacement == null &&
+        reuse &&
         old != null &&
         old.section == section &&
         identical(old.settings, settings);
@@ -160,9 +173,9 @@ final class FlSpineReader {
         session = old.session;
         version = old.version;
       } else {
-        final source = await load(item, settings);
+        final source = await provider.load(item, settings);
         if (_closed) throw StateError('阅读会话已关闭');
-        session = FlSession(await connect(item));
+        session = FlSession(await provider.connect(item));
         if (_closed) throw StateError('阅读会话已关闭');
         final raster = await session.loadChapter(source.html, settings,
             chapter: item.key, units: source.units, entry: source.entry);
@@ -257,6 +270,18 @@ final class FlSpineReader {
           paired: paired,
           anchor: anchor);
 
+  /// 重新打开当前位置，保留导航历史。候选加载失败时仍使用原来的资源与画面。
+  Future<void> replaceSource(FlSpineSource source, {FlChapterAnchor? anchor}) {
+    final c = _current;
+    if (c == null) throw StateError('未打开章节');
+    if (anchor != null && anchor.chapter != spine.items[c.section].key)
+      throw ArgumentError('锚点不属于当前章');
+    return _go(c.section,
+        page: c.spread.first.index,
+        anchor: anchor ?? c.anchor,
+        replacement: source);
+  }
+
   Future<void> turn(bool forward) async {
     final c = _current;
     if (c == null) throw StateError('未打开章节');
@@ -286,6 +311,7 @@ final class FlSpineReader {
       bool? paired,
       FlChapterAnchor? anchor,
       String? fragment,
+      FlSpineSource? replacement,
       bool crossing = false,
       bool remember = false,
       bool back = false}) async {
@@ -301,7 +327,8 @@ final class FlSpineReader {
       final pair = paired ?? _paired;
       final warm = _warm;
       final FlSpineScreen next;
-      if (warm != null &&
+      if (replacement == null &&
+          warm != null &&
           warm.section == section &&
           warm.end == end &&
           page == 0 &&
@@ -312,13 +339,16 @@ final class FlSpineReader {
         _warm = null;
         next = await warm.result;
       } else {
-        if (section != old?.section || settings != null || pair != _paired)
-          await _dropWarm();
+        if (replacement != null ||
+            section != old?.section ||
+            settings != null ||
+            pair != _paired) await _dropWarm();
         next = await _build(section, view, pair,
             page: page,
             end: end,
             anchor: anchor,
             fragment: fragment,
+            replacement: replacement,
             reuse: true);
       }
       if (_closed) {
@@ -333,6 +363,7 @@ final class FlSpineReader {
           anchor: old.anchor
         ));
       if (back) _history.removeLast();
+      if (replacement != null) _source = replacement;
       _current = next;
       _paired = pair;
       // 刚跨章时，原来的边界屏就是回翻目标。复用其进程和图像，

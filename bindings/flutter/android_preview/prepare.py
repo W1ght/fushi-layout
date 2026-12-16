@@ -19,6 +19,7 @@ def prepare(project: Path) -> None:
     if project.resolve().parent != (repo / "target").resolve() or not gradle.is_file():
         raise ValueError("只接受 target 下新生成的 Flutter Android 工程")
     src = repo / "bindings/flutter"
+    shutil.copyfile(src / "example/lib/font_picker.dart", project / "lib/font_picker.dart")
     shutil.copyfile(src / "example/lib/page_demo.dart", project / "lib/page_demo.dart")
     shutil.copyfile(src / "example/lib/android_preview.dart", project / "lib/main.dart")
     activity = app / "src/main/kotlin/dev/fushilayout/fl_view_example/MainActivity.kt"

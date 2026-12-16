@@ -68,6 +68,56 @@ void main() {
         throwsArgumentError);
     expect(() => FlSpine([spine.items[1]]), throwsArgumentError);
   });
+  test('字体切换按原文锚点换页，失败保留书签、预取与返回历史的一致性', () async {
+    final reader = FlSpineReader(
+        spine: spine,
+        settings: layout,
+        connect: connect,
+        load: (item, _) async => source(item));
+    addTearDown(reader.close);
+    await reader.show(page: 2);
+    final anchor = reader.current!.anchor!;
+    await reader.prepareBoundary(true);
+    final requests = <String>[];
+    final FlSpineSource changed = (
+      connect: connect,
+      load: (item, _) async {
+        requests.add(item.key);
+        final original = source(item);
+        return (
+          html: original.html
+              .replaceAll('break-before:page', 'break-before:auto'),
+          units: original.units,
+          entry: original.entry
+        );
+      }
+    );
+    await reader.replaceSource(changed);
+    expect(reader.current!.anchor, anchor);
+    expect(reader.current!.spread.first.index, 0);
+    await reader.turn(true);
+    expect(reader.current!.section, 2);
+    expect(requests, ['book/0', 'book/2']);
+    await reader.show(anchor: anchor);
+    await reader.follow('../Notes/注%20解.xhtml#二');
+    final prior = reader.current!;
+    expect(reader.canGoBack, isTrue);
+    await expectLater(
+        reader.replaceSource((
+          connect: (_) async => throw StateError('拒绝候选字体'),
+          load: changed.load
+        )),
+        throwsStateError);
+    expect(reader.current, same(prior));
+    expect(reader.canGoBack, isTrue);
+    await reader.replaceSource(
+        (connect: connect, load: (item, _) async => source(item)));
+    await reader.back();
+    expect(reader.current!.section, 0);
+    expect(reader.current!.anchor, anchor);
+    expect(reader.current!.spread.first.index, 2);
+    expect(reader.canGoBack, isFalse);
+  });
   test('顺读跳过非线性章，反向落到章尾，书签区分同资源的两次引用', () async {
     final loads = <String>[];
     final reader = FlSpineReader(

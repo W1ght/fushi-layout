@@ -28,13 +28,17 @@ final fonts = FlDeviceFont.fallback(catalog, selected: chosen, japaneseFirst: tr
 final transport = await PreviewTransport.start(read: readPackage, deviceFonts: fonts);
 ```
 
-其中 `chosen` 为宿主选中的字面，`readPackage` 为原有包资源回调。文件和索引不得取自内容输入。每个进程只在启动时接收一次字体字节，最多 12 项、单项 48 MiB、总计 96 MiB。对照与普通预览不启用该通道。预览进程桥适用于桌面，Android APK 仍使用包内字体。
+其中 `chosen` 为宿主选中的字面，`readPackage` 为原有包资源回调。文件和索引不得取自内容输入。每个进程只在启动时接收一次字体字节，最多 12 项、单项 48 MiB、总计 96 MiB。对照与普通预览不启用该通道。Windows 实时排版和 Android 试读共用选字与回退规则。Android 只允许两个系统字体目录内的直接子文件。
 
 在安装 Meiryo 的 Windows 上，构建 `fl_view_host` 的 release 示例后，进入 `bindings/flutter/example` 执行 `flutter test tool/device_fonts_test.dart`，验证字体选择、失败回退及恢复原始像素。自定义 `FL_TEST_EXE` 和 `FL_TEST_FONTS` 可改测打包后的宿主及其随包字体。
 
 ## Android 阅读器调试预览
 
-这是内置原创章节的独立 APK，默认单页，可切对开和连续阅读。Android 后台线程通过 ProcessBuilder 启动安装目录中的 Rust 预览宿主，沿用桌面消息协议。每个会话独立持有一个进程，关闭会话、通信超时或 Flutter 引擎解绑时释放。只读取 APK 内登记的字体与样式，不打开个人书架。未接入生产 C ABI 或移动端正式发布渠道。
+这是内置原创章节的独立 APK，默认单页，可切对开和连续阅读。Android 后台线程通过 ProcessBuilder 启动安装目录中的 Rust 预览宿主，沿用桌面消息协议。每个会话独立持有一个进程，关闭会话、通信超时或 Flutter 引擎解绑时释放。默认读取 APK 内登记的字体与样式，不打开个人书架。未接入生产 C ABI 或移动端正式发布渠道。
+
+点工具栏的字体图标（“选择排版字体”），搜索文件名或字面编号，例如输入 `SansCJK`。选择后以原文锚点重排，保留书签与注记返回记录。连续阅读继承进入时的字体，之后可独立切换，退出后分页设置不变。用“恢复随包字体”切回。此预览只修改内置试读的字体声明，不改用户书籍的 CSS。
+
+Flutter 向 Android 发送系统目录编号、单个文件名和字面索引。后台线程只接受 `/system/fonts` 或 `/product/fonts` 直属的常规字体文件，校验规范路径、扩展名和长度后，按启动协议流式写入独立宿主。页面请求无法改变这个列表。目录内容由系统镜像决定，无需申请外部存储权限。
 
 在 Windows 上使用 PowerShell 7、JDK 21、Python 3、Node、Flutter 3.50 模板、Android SDK 和 NDK 28.2.13676358。从仓库根目录执行以下命令，确保 ANDROID_HOME 指向 SDK。脚本使用当前 Rust 工具链和下列四个 Android 目标，仅在 target 下创建新工程。
 

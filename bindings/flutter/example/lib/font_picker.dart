@@ -3,7 +3,8 @@ import 'package:fushi_layout/device_fonts.dart';
 
 /// 空列表表示恢复随包字体，取消对话框不更改当前设置。
 Future<List<FlDeviceFont>?> chooseDeviceFont(
-    BuildContext context, List<FlDeviceFont> current) {
+    BuildContext context, List<FlDeviceFont> current,
+    {bool japaneseFirst = true}) {
   final catalog = FlDeviceFont.enumerate();
   var query = '';
   return showDialog<List<FlDeviceFont>>(
@@ -60,7 +61,8 @@ Future<List<FlDeviceFont>?> chooseDeviceFont(
                                                     context,
                                                     FlDeviceFont.fallback(all,
                                                         selected: font,
-                                                        japaneseFirst: true)));
+                                                        japaneseFirst:
+                                                            japaneseFirst)));
                                           });
                                     })),
                             const Text('所选字面优先，缺字时按本机字体回退。设置只对当前预览生效。'),
