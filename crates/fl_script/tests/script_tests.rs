@@ -2715,17 +2715,39 @@ fn straight_line_code_is_interrupted_in_engine() {
     ]);
 }
 
+const LARGE_SORT_SETUP: &str = "var t = new Uint8Array(4e7), b = new Uint8Array(65536); \
+             for (var i = 0; i < 65536; i++) b[i] = (i * 2654435761) >>> 24; \
+             for (var o = 0; o + 65536 <= t.length; o += 65536) t.set(b, o);";
+
+/// 固定输入下独立检验 P8 工作量，另保留下方原有的 1 s 墙钟守卫。
+/// 计数每 4096 个元素折算 256 步，每满四块触发一次千步轮询；
+/// 写回的 256 个桶各超过一次轮询量。原生计费块越界不跨块结转。
+#[test]
+fn counting_sort_cost_tracks_elements_independent_of_cpu_speed() {
+    let config = untimed_config();
+    assert_eq!(config.instruction_budget, 200_000_000);
+    let mut sess = ScriptSession::new("<html><body></body></html>", config).unwrap();
+    sess.eval_script(LARGE_SORT_SETUP).unwrap();
+    let charge = (40_000_000 / (4 * 4096) + 256) * 1000;
+    let available = 200_000_000 - sess.steps_used().unwrap();
+    assert_eq!(available / charge, 74);
+    for n in 1..=74 {
+        let (result, steps) = eval_counting_steps(&mut sess, "t.sort(); t[0]+','+t[t.length-1]");
+        assert_eq!(result, "0,255");
+        assert_eq!(steps, charge, "第 {n} 次排序");
+    }
+    let err = sess.eval_script("t.sort()").unwrap_err();
+    assert_eq!(err, "脚本耗尽会话指令预算，会话已作废");
+    assert!(sess.is_dead());
+    assert_worker_exits(sess, Duration::from_secs(1));
+}
+
 /// 类型化数组无比较器排序（`rqsort` 没有轮询点，单次 4000 万元素约 1 s）与 `JSON.stringify`。
 /// 只接受墙钟超时：P7 的计数排序计费偏重，4000 万元素的循环 0.7 s 就耗尽了预算（P8 修正）。
 #[test]
 fn typed_array_sort_and_json_are_interrupted_in_engine() {
     assert_loops_hit_wall_clock(&[
-        (
-            "var t = new Uint8Array(4e7), b = new Uint8Array(65536); \
-             for (var i = 0; i < 65536; i++) b[i] = (i * 2654435761) >>> 24; \
-             for (var o = 0; o + 65536 <= t.length; o += 65536) t.set(b, o);",
-            "t.sort()",
-        ),
+        (LARGE_SORT_SETUP, "t.sort()"),
         ("var a = new Array(1e6).fill(1.5);", "JSON.stringify(a)"),
     ]);
 }
