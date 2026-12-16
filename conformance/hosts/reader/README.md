@@ -4,9 +4,9 @@
 
 ## 运行
 
-依赖 Node 24、Python 3.10+、Chromium 和本仓库两支 release 程序。Fushi 检出应已按自身流程完成依赖、补丁、i18n 和原生库构建。用与该检出匹配的 Flutter SDK 运行，`flutter test --no-pub` 直接引用这里的 Dart 入口。Flutter 可写自身编译缓存，无需把测试文件复制进 Fushi 仓库。
+依赖 Node 24、Python 3.10+、Chromium 和本仓库两支 release 程序。Fushi 检出应已按自身流程完成依赖、补丁、i18n 和原生库构建。用与该检出匹配的 Flutter 和 Dart SDK 运行。检测到 `fushi/tool/heavy.dart` 时通过它的 `--here` 模式执行定向 Flutter 测试。每次 prepare 使用独立批次号，防止命中另一批输入的测试缓存。较早的检出仍可直接执行 `flutter test --no-pub`。Flutter 可写自身编译缓存，无需把测试文件复制进 Fushi 仓库。
 
-下例在本仓库根目录使用 PowerShell。环境变量 `FUSHI_REPO` 指向含 `fushi/` 的 Fushi 检出，`FUSHI_COMPUTE_LIB` 指向同版动态库，`CHROME` 指向 Chrome for Testing 可执行文件。
+下例在本仓库根目录使用 PowerShell。环境变量 `FUSHI_REPO` 指向含 `fushi/` 的 Fushi 检出，默认由 Fushi 调度器检查和准备原生库，需要覆盖时才将 `FUSHI_COMPUTE_LIB` 指向已自行验证的同版动态库，`CHROME` 指向 Chrome for Testing 可执行文件。
 
 ```powershell
 cargo build --release -p fl_engine -p fl_conformance
@@ -28,6 +28,28 @@ node "$reader/host.mjs" verify --out $out
 * `prepare --profiles desktop-horizontal,desktop-vertical` 可只跑部分组合。部分组合用 `summary` 看统计，不能通过 `verify`。单章排查可对 `render` 加 `--only b01/ch0000`；修改引擎后复用同一参考运行 `baseline` 即可。
 * `verify` 和 `summary` 都写脱敏报告。只有六组连续模式全部得到可信参考、全部严格通过，`verify` 才返回 0。缺组合、未判定或引擎差异返回非零。用例必须对应同一批次和同一次渲染。脚本报错、未完成恢复、字体回退、字体加载失败、外网请求在参考端单独记为不可判定。诊断副本只用于归类。
 * 桌面和手机为 Chromium 的两套模拟视口。连续模式按横排、竖排、跟随原书的深色分组，保留 Fushi 样式与净化，采用标准模式和锁定字体。分页参考组保留阅读器引擎与多栏布局，检查静态定格前后 L1 保真。它独立汇总，不参与主对照通过率。这些结果不含移动真机、L2、L3，也不足以批准 WebView 切换。
+
+## 阅读位置回归（C0-6）
+
+`prepare --study-samples N` 按每章原生学习单位数等距抽取至多 N 项（1–64，超过一项时包含首尾）。不指定时跳过这项导出。沿用 Fushi 的 chapterPlainText、chapterCharacterCount 和 studyCharClassOf。首码点可还原内容，含此信息的 manifest.json 和原始转储只留在本机。
+
+在仓库根目录准备上述环境，运行两本原创书的定位回归。
+
+```powershell
+$reader = 'conformance/hosts/reader'
+$out = 'conformance/out/reader-study'
+python "$reader/smoke.py"
+python "$reader/smoke.py" --extended
+node "$reader/host.mjs" prepare --codehibiki $env:FUSHI_REPO --out $out --samples 2 --study-samples 64 conformance/out/reader-source/smoke.epub conformance/out/reader-source/extended.epub
+node "$reader/host.mjs" render --out $out --chrome $env:CHROME --concurrency 2
+node "$reader/host.mjs" baseline --out $out --engine target/release/fl-engine.exe --differ target/release/fl-conformance.exe --hyphen-data (Join-Path (Split-Path $env:CHROME) 'hyphen-data')
+node "$reader/host.mjs" verify --out $out
+node "$reader/host.mjs" anchors --out $out --chrome $env:CHROME
+```
+
+`anchors` 在单独页面中运行导出的真实 ReaderEngineBundle 和启动配置，不改变 render 的静态主对照。它检查当前批次、浏览器版本和用例标识。每个位置经阅读器 textNodeAtCharOffset、unitStartOffset 和节点基址核对，再按元素路径、文本节点序号、UTF-16 字素偏移与首码点在引擎转储中查找有面积的矩形。注音等非正文子树不能提供命中。每章依次恢复抽样首项、中项、末项和首项，等待两帧后检查定位结果仍在视口内。
+
+只有八个组合完整、每章都有可测单位、每个抽样位置和四次跳转都成功且没有页面错误时，anchors 才返回 0。anchors.json 只记录批次与各组计数。该命令独立于 verify，不比较像素、翻页几何或原生宿主的持久化。分页参考组可能通过锚点核验而存在布局差异。真实文件的日志和原始数据不能提交。
 
 ## 原生分页验收草案
 

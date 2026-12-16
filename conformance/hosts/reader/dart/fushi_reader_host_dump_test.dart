@@ -36,6 +36,8 @@ import 'package:fushi/src/webview/webview_event_bridge.dart';
 import 'package:fushi_core/fushi_core.dart';
 import 'package:fushi_engine/epub/epub_book.dart';
 import 'package:fushi_engine/epub/epub_parser.dart';
+import 'package:fushi_engine/stats/study_char_count.dart'
+    show studyCharClassOf, StudyCharClass;
 import 'package:path/path.dart' as p;
 
 /// 与 webview.part.dart `_buildSanitizedChapterHtmlBytes` 的 hideUntilReady 逐字相同。
@@ -189,6 +191,31 @@ Future<void> _rewriteResources(String extractDir) async {
   }
 }
 
+// 原生章节计数与脚本存档位置必须使用同一把尺。只将抽样单位的首码点写到本地批次。
+Map<String, Object> _studyProbe(EpubBook book, int index, int limit) {
+  final int total = book.chapterCharacterCount(index);
+  final int samples = total.clamp(0, limit);
+  final Set<int> wanted = {
+    for (int i = 0; i < samples; i++)
+      samples == 1 ? 0 : i * (total - 1) ~/ (samples - 1),
+  };
+  final List<List<int>> anchors = [];
+  int offset = 0;
+  bool inWord = false;
+  for (final int rune in book.chapterPlainText(index).runes) {
+    final StudyCharClass kind = studyCharClassOf(rune);
+    if (kind == StudyCharClass.transparent) continue;
+    if (kind == StudyCharClass.perCodePoint ||
+        (kind == StudyCharClass.word && !inWord)) {
+      if (wanted.contains(offset)) anchors.add([offset, rune]);
+      offset++;
+    }
+    inWord = kind == StudyCharClass.word;
+  }
+  if (offset != total || anchors.length != samples) fail('学习单位数量与原生章节计数不一致');
+  return {'total': total, 'anchors': anchors};
+}
+
 void main() {
   test('fushi-layout reader host dump', () async {
     final String manifestJson = File(ReaderEngineAssets.manifestPath)
@@ -207,6 +234,7 @@ void main() {
     final Map<String, Object?> job =
         jsonDecode(File(jobPath).readAsStringSync()) as Map<String, Object?>;
     final int samples = (job['samples']! as num).toInt();
+    final int studySamples = (job['studySamples'] as int?) ?? 0;
     final List<_Profile> profiles = (job['profiles']! as List<Object?>)
         .map((Object? e) => _Profile.fromJson(e! as Map<String, Object?>))
         .toList();
@@ -300,6 +328,7 @@ void main() {
         chaptersOut.add(<String, Object?>{
           'index': index,
           'linear': ch.linear,
+          if (studySamples > 0) 'study': _studyProbe(book, index, studySamples),
           'path': chapterPath,
           'served': served,
         });
