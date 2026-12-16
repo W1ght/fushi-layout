@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:fushi_layout/fushi_layout.dart';
 import 'package:fushi_layout/session.dart';
 import 'preview_transport.dart';
+import 'font_picker.dart';
+import 'package:fushi_layout/device_fonts.dart';
 import 'dictionary.dart';
 import 'time_demo.dart';
 import 'page_demo.dart';
@@ -11,20 +13,25 @@ import 'page_demo.dart';
 const String sample =
     '朝の｜東京《とうきょう》は、まだ静かだった。\n窓を開けると、遠くで電車の音がした。\n\n雨停了。河岸的灯光落在水面上。\n\n｜東京《とうきょう》の空に、雲が流れていく。';
 
-String buildDocument(String text) {
+String buildDocument(String text, {bool device = false}) {
+  final sheet = device ? '' : '<link rel="stylesheet" href="fonts.css">';
+  final family = device
+      ? ''
+      : 'font-family:var(--fl-font-japanese),var(--fl-font-han-simplified);';
   const HtmlEscape escape = HtmlEscape(HtmlEscapeMode.element);
   final String body = escape.convert(text).replaceAllMapped(
       RegExp(r'｜([^｜《》\n]+)《([^｜《》\n]+)》'),
       (Match m) => '<ruby>${m[1]}<rt>${m[2]}</rt></ruby>');
   return '<!doctype html><html lang="ja" data-fl-flow="neutral"><meta charset="utf-8">'
-      '<link rel="stylesheet" href="fonts.css"><style>'
-      'body{margin:20px;font-family:var(--fl-font-japanese),var(--fl-font-han-simplified);'
+      '$sheet<style>'
+      'body{margin:20px;$family'
       'line-height:1.85;white-space:pre-wrap;overflow-wrap:anywhere}'
       'rt{font-size:0.55em}</style><body>$body</body></html>';
 }
 
 class LivePage extends StatefulWidget {
-  const LivePage({super.key, required this.connect});
+  const LivePage({super.key, required this.connect, this.connectDevice});
+  final Future<FlTransport> Function(List<FlDeviceFont>)? connectDevice;
   final Future<FlTransport> Function() connect;
   @override
   State<LivePage> createState() => _LivePageState();
@@ -32,6 +39,21 @@ class LivePage extends StatefulWidget {
 
 class _LivePageState extends State<LivePage> {
   FlSession? session;
+  List<FlDeviceFont> _fonts = const [];
+
+  Future<FlSession> _open(List<FlDeviceFont> chain) async {
+    final transport = chain.isEmpty
+        ? await widget.connect()
+        : await widget.connectDevice!(chain);
+    return FlSession(transport);
+  }
+
+  Future<void> _chooseFont() async {
+    final choice = await chooseDeviceFont(context, _fonts);
+    if (!mounted || choice == null || busy) return;
+    await _render(change: choice);
+  }
+
   FlRaster? page;
   FlOverlay? overlay;
   final TextEditingController text = TextEditingController(text: sample);
@@ -120,7 +142,8 @@ class _LivePageState extends State<LivePage> {
     await _render(scroll: target);
   }
 
-  Future<void> _render({Offset? scroll}) async {
+  Future<void> _render({Offset? scroll, List<FlDeviceFont>? change}) async {
+    FlSession? candidate;
     if (busy) return;
     setState(() {
       busy = true;
@@ -129,20 +152,31 @@ class _LivePageState extends State<LivePage> {
     try {
       final String input = text.text;
       final FlSettings view = settings;
-      final FlSession host = session ??= FlSession(await widget.connect());
+      final chain = change ?? _fonts;
+      if (change != null) candidate = await _open(chain);
+      final FlSession host = candidate ?? (session ??= await _open(chain));
       if (!mounted) {
         await _end(host);
         return;
       }
       final FlRaster? previous = page;
-      final FlRaster next = previous == null || loaded != input
-          ? await host.load(buildDocument(input), view)
-          : scroll != null
-              ? await host.scrollTo(previous.version, scroll)
-              : await host.reflow(previous.version, view);
+      final FlRaster next =
+          change != null || previous == null || loaded != input
+              ? await host.load(
+                  buildDocument(input, device: chain.isNotEmpty), view)
+              : scroll != null
+                  ? await host.scrollTo(previous.version, scroll)
+                  : await host.reflow(previous.version, view);
       if (!mounted) {
         next.image.dispose();
+        if (candidate != null) await _end(candidate);
         return;
+      }
+      if (candidate != null) {
+        final old = session;
+        session = candidate;
+        _fonts = chain;
+        if (old != null) unawaited(_end(old));
       }
       setState(() {
         page = next;
@@ -155,6 +189,11 @@ class _LivePageState extends State<LivePage> {
           previous.image.dispose();
         });
     } catch (e) {
+      if (change != null) {
+        if (candidate != null) await _end(candidate);
+        if (mounted) setState(() => status = '所选字体无法加载，已保留原排版');
+        return;
+      }
       final FlSession? old = session;
       session = null;
       loaded = null;
@@ -214,6 +253,12 @@ class _LivePageState extends State<LivePage> {
               labelText: '正文',
               helperText: '注音写法  ｜東京《とうきょう》',
               border: OutlineInputBorder())),
+      if (widget.connectDevice != null)
+        TextButton.icon(
+            onPressed: busy ? null : _chooseFont,
+            icon: const Icon(Icons.font_download_outlined),
+            label: Text(_fonts.isEmpty ? '选择本机字体' : _fonts.first.label,
+                overflow: TextOverflow.ellipsis)),
       const SizedBox(height: 12),
       FilledButton(onPressed: busy ? null : _render, child: const Text('重新排版')),
       Row(children: [
@@ -351,3 +396,7 @@ class _LivePageState extends State<LivePage> {
 }
 
 Future<FlTransport> connectPreview() => PreviewTransport.start();
+
+Future<FlTransport> connectDevicePreview(List<FlDeviceFont> fonts) =>
+    PreviewTransport.start(
+        deviceFonts: fonts, read: (_, __, ___) async => null);

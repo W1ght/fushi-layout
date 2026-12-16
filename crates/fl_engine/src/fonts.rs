@@ -655,6 +655,23 @@ impl FontRegistry {
 }
 
 impl LoadedFont {
+    /// 宿主显式选择的 SFNT 或字体集合字面。每个字面独享派生缓存，避免同一 TTC 的
+    /// 两种语言复用字形覆盖或整形结果。设备文件路径和用户字体名不进入文档。
+    pub fn device_face(data: Arc<Vec<u8>>, face_index: u32) -> Result<Self, String> {
+        if face_index >= ttf_parser::fonts_in_collection(&data).unwrap_or(1)
+            || Face::from_slice(&data, face_index).is_none()
+        {
+            return Err("设备字体或字面索引无效".to_owned());
+        }
+        Ok(Self {
+            family: String::new(),
+            data,
+            face_index,
+            caches: Arc::default(),
+            instance: None,
+        })
+    }
+
     pub(crate) fn frame_digest(&self) -> String {
         use sha2::{Digest, Sha256};
         let digest = || format!("{:x}", Sha256::digest(self.data.as_slice()));
@@ -1153,6 +1170,41 @@ fn can_shape_decomposition(face: ttf_parser::Face<'_>, ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_collection_uses_requested_face_and_isolates_caches() {
+        let sfnt =
+            decode_checked(include_bytes!("../tests/corpus/assets/ahem.woff").to_vec()).unwrap();
+        assert!(LoadedFont::device_face(Arc::new(sfnt.clone()), 1).is_err());
+        // 将两个 SFNT 放进独立的 TTC，表偏移以集合开头为基准。
+        let mut ttc = b"ttcf\x00\x01\x00\x00\x00\x00\x00\x02".to_vec();
+        let start = 20_u32;
+        let second = start + (sfnt.len() as u32).next_multiple_of(4);
+        ttc.extend(start.to_be_bytes());
+        ttc.extend(second.to_be_bytes());
+        for offset in [start, second] {
+            ttc.resize(offset as usize, 0);
+            let mut bytes = sfnt.clone();
+            let count = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+            for table in bytes[12..].chunks_exact_mut(16).take(count) {
+                let old = u32::from_be_bytes(table[8..12].try_into().unwrap());
+                table[8..12].copy_from_slice(&(old + offset).to_be_bytes());
+                if offset == start && &table[..4] == b"cmap" {
+                    table[..4].copy_from_slice(b"hide");
+                }
+            }
+            ttc.extend(bytes);
+        }
+        let bytes = Arc::new(ttc);
+        let a = LoadedFont::device_face(bytes.clone(), 0).unwrap();
+        let b = LoadedFont::device_face(bytes.clone(), 1).unwrap();
+        assert!(!a.has_glyph('A'));
+        assert!(b.has_glyph('A'));
+        assert!(Arc::ptr_eq(&a.data, &b.data));
+        assert!(!Arc::ptr_eq(&a.caches, &b.caches));
+        assert!(LoadedFont::device_face(bytes, 2).is_err());
+        assert!(LoadedFont::device_face(Arc::new(b"ttcf".to_vec()), 0).is_err());
+    }
 
     #[test]
     fn digest_is_bound_to_font_bytes_not_a_shared_family_or_cache() {

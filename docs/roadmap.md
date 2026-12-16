@@ -140,7 +140,7 @@ Fushi (Dart)                        fushi-layout (Rust)
 | H5 | `fl_ffi`：C ABI、句柄生命周期、错误码、`panic` 不跨边界、ABI 版本握手；头文件自动生成 | 新增 `crates/fl_ffi/` | H1a、D5、unsafe 边界 issue 评审 | Windows / Linux / Android 能构建；C 测试程序跑通加载、取帧、释放 | architect |
 | H6 | Flutter 包：FFI 绑定、按 H0 选定方式上屏、滚动、缩放、手势转命中测试。可以先对着仓库里的帧 JSON 开发，不等 H5 | 新增 `bindings/flutter/` | 原型等 H0，完成等 D6、H2、H5 | 示例应用显示仓库冒烟语料；golden 测试入库 | general |
 | H7 | 资源供给：字体、图片、样式表、脚本、音频改由宿主回调提供（EPUB 包内文件、MDD、Anki 媒体库），保留现有 `resource_root` 作为命令行路径 | `crates/fl_engine/src/local_resource.rs`、`images.rs`、`fonts.rs`、`fl_host` | H1a | 同一页面经回调与经文件系统渲染结果逐字节相同 | architect |
-| H8 | 设备字体：系统字体枚举与回退链（Android / iOS / Windows / macOS / Linux）、用户自选字体、缺字回退。对照只用锁定字体，已提供[文档级回退接口](host-api.md)，系统枚举待接入 | `crates/fl_engine/src/font_match.rs`、`fonts.rs`，平台代码在 `bindings/flutter` | H1a | 每个平台：未指定字体的日文、中文、阿拉伯文页面无豆腐块 | architect |
+| H8 | 设备字体：系统字体枚举与回退链（Android / iOS / Windows / macOS / Linux）、用户自选字体、缺字回退。对照只用锁定字体，已提供[文档级回退接口](host-api.md)和 [Windows 预览选择器](../bindings/flutter/README.md#本机字体h8)，全平台验收待完成 | `crates/fl_engine/src/font_match.rs`、`fonts.rs`，平台代码在 `bindings/flutter` | H1a | 每个平台：未指定字体的日文、中文、阿拉伯文页面无豆腐块 | architect |
 | H9 | 增量：视口 / 字号变化只重排不重新解析；脚本改 DOM 后局部重排；分块取帧，长文档不一次出全帧 | `crates/fl_host/`、`fl_engine/src/pipeline.rs` | H1a、P1 | P1 基准上，改字号后的重排时间达到预算 | architect |
 | H10 | 实时时钟：现在脚本定时器和 CSS 动画只取静止终态。宿主模式下按真实时间推进，逐帧输出过渡与动画的中间状态 | `crates/fl_script/src/`、`fl_engine/src/animation/` | H1a、H6 | 示例页的 `transition` 和 `setTimeout` 在示例应用里按时间播放 | architect |
 | H11 | 移动端构建：Android（各 ABI）、iOS 静态库并入 Fushi 的 `fushi_ios_umbrella`；QuickJS 的 C 代码在各目标编译通过；包体积统计 | `crates/fl_ffi/`、CI，Fushi 的 `native/` | H5、H6 | 两个平台示例应用显示冒烟语料，记录库体积 | general |

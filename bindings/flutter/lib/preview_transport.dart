@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'session.dart';
+import 'device_fonts.dart';
 
 /// 回调仅从当前包的条目表读取，按 limit 限制解压大小。缺失时返回 null。
 typedef ReadResource = Future<Uint8List?> Function(
@@ -25,7 +26,8 @@ final class PreviewTransport implements FlTransport {
       String? resourceRoot,
       ReadResource? read,
       bool interactive = false,
-      bool cardDemo = false}) async {
+      bool cardDemo = false,
+      List<FlDeviceFont> deviceFonts = const []}) async {
     final String base = File(Platform.resolvedExecutable).parent.path;
     final String exe = executable ?? '$base/fl_view_host.exe';
     final String fonts = resourceRoot ?? '$base/fonts';
@@ -41,7 +43,51 @@ final class PreviewTransport implements FlTransport {
             : read == null
                 ? fonts
                 : '--package';
-    return PreviewTransport._(await Process.start(exe, [source]), read);
+    if (deviceFonts.length > FlDeviceFont.maxCount ||
+        (deviceFonts.isNotEmpty && read == null)) {
+      throw ArgumentError('设备字体仅可用于包会话，最多 12 个字面');
+    }
+    final chain = List<FlDeviceFont>.of(deviceFonts);
+    final child = await Process.start(
+        exe, [source, if (chain.isNotEmpty) '--device-fonts']);
+    final transport = PreviewTransport._(child, read);
+    if (chain.isNotEmpty) {
+      try {
+        await transport
+            ._initializeFonts(chain)
+            .timeout(const Duration(seconds: 30));
+      } catch (_) {
+        child.kill();
+        await transport._responses.cancel();
+        rethrow;
+      }
+    }
+    return transport;
+  }
+
+  Future<void> _initializeFonts(List<FlDeviceFont> fonts) async {
+    void number(int value) {
+      final header = ByteData(4)..setUint32(0, value, Endian.little);
+      _child.stdin.add(header.buffer.asUint8List());
+    }
+
+    number(fonts.length);
+    var remaining = FlDeviceFont.maxTotal;
+    for (final face in fonts) {
+      final bytes = await face.load(remaining);
+      remaining -= bytes.length;
+      number(face.index);
+      number(bytes.length);
+      _child.stdin.add(bytes);
+      await _child.stdin.flush();
+    }
+    if (!await _responses.moveNext()) throw const FormatException('设备字体加载失败');
+    final result = jsonDecode(_responses.current);
+    if (result is! Map ||
+        result['protocol'] != 1 ||
+        result['fonts'] != fonts.length) {
+      throw const FormatException('设备字体数量不匹配');
+    }
   }
 
   @override

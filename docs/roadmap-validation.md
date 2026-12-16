@@ -336,3 +336,10 @@ Fushi 本地检出 `9cf9cf280b69aa76a0578b0239db6e789557f00f`，导出涉及的�
 - `cargo test --locked -p fl_ffi` 在 Windows x86_64 验证会话容量、序号耗尽、拒绝重入及关闭时的析构异常，以及六项[生命周期集成测试](../crates/fl_ffi/tests/lifecycle.rs)。加载原创 HTML 和 Ahem 字体，分段读取元数据，按文档版本再取一次帧，核对完整 PNG。脚本会话跨调用线程交接后读到实际计算的文本。六项集成测试以六线程并行重复 50 轮，均通过。
 - Android API 28 模拟器运行 i686 和 ARMv7，API 36 模拟器运行 x86_64 和 ARM64。每个架构的 release 版各通过两项单元测试和六项集成测试，ARM 经系统转译。另将 x86_64 测试接入已有 Android 确定性任务。远端运行结果另计。
 - 本批仅覆盖[安全 Rust 调用](host-api.md#h5-句柄与结果所有权评审草案)。Android 运行的是测试程序，现有 APK 仍为进程桥。尚未验证 Linux、C 调用端、跨语言异常边界、Dart FFI 或真机。
+
+## 第二十九批验证（H8 设备字体与集合索引）
+
+- 仅在显式启用的[设备字体模式](../bindings/flutter/README.md#本机字体h8)运行。合成 TTC 的第一个字面移除字符映射，第二个保留。验证按索引选择、缓存隔离、非法索引、截断输入和字节上限。常规命令行继续使用锁定字体。
+- Windows x64 以 Meiryo 集合索引 1、微软雅黑索引 0 和 Arial 运行无字体声明的日文、中文、阿拉伯文与混排四页。依次输出 8、5、7、12 个字形，字形 ID 为零的数量均为零，光栅图均有可见内容。桌面联调用实际字体列表切换到 Meiryo 索引 1，验证所选帧变化、候选加载失败后保留原帧、恢复随包字体后像素一致。
+- Android API 36 x86_64 模拟器原生及 ARM64 转译各运行两次，分别选择系统 NotoSansCJK-Regular.ttc 索引 0 和 2，配合 NotoNaskhArabic-Regular.ttf。每次同样四页均无零号字形且光栅图非空。测的是 Rust 宿主，未验证 APK 字体选择或真机。
+- 复测方法为设置环境变量 `FL_DEVICE_FONTS`，值为宿主授权的本机字体文件和从零开始的索引组成的 JSON 数组，例如 `[["/system/fonts/NotoSansCJK-Regular.ttc",2],["/system/fonts/NotoNaskhArabic-Regular.ttf",0]]`。在对应平台运行 `cargo test --locked -p fl_host --example fl_view_host -- --include-ignored --nocapture`，交叉编译时可将该示例的测试程序部署到测试模拟器执行。系统字体不上传仓库。尚未在 macOS、Linux、iOS 验证。

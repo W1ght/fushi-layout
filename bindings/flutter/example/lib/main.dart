@@ -25,7 +25,8 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const MaterialApp(
       debugShowCheckedModeBanner: false,
-      home: LivePage(connect: connectPreview)));
+      home: LivePage(
+          connect: connectPreview, connectDevice: connectDevicePreview)));
 }
 
 class Demo extends StatefulWidget {

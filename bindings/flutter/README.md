@@ -1,6 +1,6 @@
 # Flutter 宿主原型
 
-`FlView` 接收一张已解码的 CPU 位图、`fl-display/2` 元数据、可选高亮层和阅读节点。示例用 [fl_host](../../docs/host-api.md) 的真实静态会话生成元数据，并用同版本的 fl-engine 绘制原图。支持切换横竖排、平移和缩放、首句高亮开关、点按坐标、长按与语义操作。组件不执行网页脚本，不打开链接。符合平移条件的页面可以在滚动时只绘制新露出的区域。正式 FFI、Fushi 页面、设备字体和连续章节尚未接入。
+`FlView` 接收一张已解码的 CPU 位图、`fl-display/2` 元数据、可选高亮层和阅读节点。示例用 [fl_host](../../docs/host-api.md) 的真实静态会话生成元数据，并用同版本的 fl-engine 绘制原图。支持切换横竖排、平移和缩放、首句高亮开关、点按坐标、长按与语义操作。组件不执行网页脚本，不打开链接。符合平移条件的页面可以在滚动时只绘制新露出的区域。正式 FFI 和 Fushi 生产页面尚未接入。
 
 ## Windows 实时示例
 
@@ -15,6 +15,22 @@
 点击顶部的“词典交互”打开随包的原创 MDX 词条。点 CN 收起和展开中文释义，点 lamp 或 UK audio 查看宿主收到的请求。示例没有实际跳转或音频文件。普通正文编辑器仍按纯文本处理输入。开发包需完整解压，保留 styled-entry.html、字体和进程文件的相对位置。
 
 仅在 `PreviewTransport.start` 指定包回调和 `interactive: true` 才启动可执行脚本的端点。用 `FlSession.loadInteractive` 加载，再用 `activate` 发送当前帧上的真实点击。成功返回新帧和可选动作。宿主验证文档版本和允许的目标后再处理动作。示例只接收两个已知目标，包回调只提供一个样式表和两个字体。完整限制见[脚本沙箱复核](../../docs/script-sandbox.md)。
+
+## 本机字体（H8）
+
+Windows 实时排版窗口默认使用随包字体。点“选择本机字体”，按文件名搜索并选一个字面，编号从 0 开始。若选定的字体无法读取或排版失败，窗口保留上一张成功的帧。点当前字体名称再选“恢复随包字体”即可切回。该选择仅对实时排版窗口的当前会话生效。
+
+Flutter 包中的 [FlDeviceFont](lib/device_fonts.dart) 在独立 isolate 内扫描可读目录，按扩展名和 12 字节文件头列出 TTF、OTF、TTC 和 OTC。默认候选目录覆盖 Windows、Android、macOS 和 Linux 的常见字体目录。扫描不跟随子目录中的链接，不调用平台字体管理器。iOS 目前只能由应用指定已授权的目录或文件。系统字体不会写入发布包或对照基线。
+
+```dart
+final catalog = await FlDeviceFont.enumerate();
+final fonts = FlDeviceFont.fallback(catalog, selected: chosen, japaneseFirst: true);
+final transport = await PreviewTransport.start(read: readPackage, deviceFonts: fonts);
+```
+
+其中 `chosen` 为宿主选中的字面，`readPackage` 为原有包资源回调。文件和索引不得取自内容输入。每个进程只在启动时接收一次字体字节，最多 12 项、单项 48 MiB、总计 96 MiB。对照与普通预览不启用该通道。预览进程桥适用于桌面，Android APK 仍使用包内字体。
+
+在安装 Meiryo 的 Windows 上，构建 `fl_view_host` 的 release 示例后，进入 `bindings/flutter/example` 执行 `flutter test tool/device_fonts_test.dart`，验证字体选择、失败回退及恢复原始像素。自定义 `FL_TEST_EXE` 和 `FL_TEST_FONTS` 可改测打包后的宿主及其随包字体。
 
 ## Android 阅读器调试预览
 
