@@ -69,6 +69,8 @@ final class FlDiagnostics {
 final class FlSession {
   FlSession(this._transport, {this.retainedBytes = 16 * 1024 * 1024});
   final FlTransport _transport;
+  // 不同宿主进程的文档代号可能相同。页和选区还需匹配会话身份。
+  final Object _owner = Object();
   Future<void> _tail = Future<void>.value();
   bool _closed = false;
   Future<T> _serial<T>(Future<T> Function() run) {
@@ -278,6 +280,56 @@ final class FlSession {
         }
       });
 
+  /// 单击返回光标、学习单位和句子。链接与图片地址仅作数据。
+  Future<FlPagePick> pickPage(FlNativePage page, ui.Offset point) {
+    if (!(ui.Offset.zero & page.size).contains(point))
+      throw ArgumentError('点击超出当前页');
+    return _pagePick(page, (page: page.index, point: point), null);
+  }
+
+  /// 以两次命中为端点。允许正反向跨页，矩形始终只投影到 page。
+  Future<FlPagePick> selectPages(
+      FlNativePage page, FlPagePick origin, FlPagePick focus) {
+    if (origin._owner != _owner ||
+        focus._owner != _owner ||
+        origin.version != page.version ||
+        focus.version != page.version ||
+        origin.selection == null ||
+        focus.selection == null ||
+        origin.selection!.ruby != focus.selection!.ruby)
+      throw StateError('选区端点失效或不在同一文本层');
+    return _pagePick(page, origin.origin, focus.origin);
+  }
+
+  /// 把原来的点选句子或跨页范围投影到另一页，不重新解释为拖选。
+  Future<FlPagePick> projectPagePick(FlNativePage page, FlPagePick pick) {
+    if (pick._owner != _owner || pick.version != page.version)
+      throw StateError('分页选区已失效');
+    return _pagePick(page, pick.origin, pick.focus);
+  }
+
+  Future<FlPagePick> _pagePick(
+          FlNativePage page, FlPageLocation origin, FlPageLocation? focus) =>
+      _serial(() async {
+        final c = _chapter;
+        if (page._owner != _owner ||
+            c == null ||
+            c.document != page.version.document) throw StateError('当前章节已失效');
+        Map<String, dynamic> encode(FlPageLocation p) =>
+            {'page': p.page, 'x': p.point.dx, 'y': p.point.dy};
+        final data = await _send({
+          'op': 'page_pick',
+          'version': _version(page.version),
+          'page': page.index,
+          'origin': encode(origin),
+          if (focus != null) 'focus': encode(focus)
+        });
+        if (_readVersion(data) != page.version ||
+            data['chapter'] != c.key ||
+            data['page'] != page.index) throw StateError('分页选区与页面不符');
+        return FlPagePick._read(page, origin, focus, data, c.key, c.units);
+      });
+
   /// 原生页号从 0 开始。查询不滚动连续视图，不改变当前版本。
   Future<FlNativePage> pageAt(FlVersion version, int index) {
     if (index < 0) throw ArgumentError.value(index);
@@ -315,7 +367,7 @@ final class FlSession {
             data['total'] != c.units) throw StateError('分页版本或章节不一致');
         final image = await _decode(data['png'] as String);
         try {
-          return FlNativePage._read(version, image, data, target);
+          return FlNativePage._read(_owner, version, image, data, target);
         } catch (_) {
           image.dispose();
           rethrow;
@@ -695,6 +747,141 @@ final class FlSession {
   }
 }
 
+typedef FlPageLocation = ({int page, ui.Offset point});
+typedef FlDomPosition = ({String path, int nodeIndex, int offset});
+
+/// 范围按本次分页结果的 UTF-16 正文或注音偏移计数，可能因不可选内容而分段。
+final class FlPageSelection {
+  const FlPageSelection._(
+      this.text, this.ruby, this.backward, this.ranges, this.rects);
+  final String text;
+  final bool ruby, backward;
+  final List<({int start, int end})> ranges;
+  final List<ui.Rect> rects;
+}
+
+final class FlPagePick {
+  const FlPagePick._(
+      this._owner,
+      this.version,
+      this.page,
+      this.origin,
+      this.focus,
+      this.path,
+      this.href,
+      this.image,
+      this.position,
+      this.caret,
+      this.anchor,
+      this.selection);
+  final Object _owner;
+  bool matches(FlNativePage p) =>
+      _owner == p._owner && version == p.version && page == p.index;
+  final FlVersion version;
+  final int page;
+  final FlPageLocation origin;
+  final FlPageLocation? focus;
+  final String? path, href, image;
+  final FlDomPosition? position, caret;
+  final FlChapterAnchor? anchor;
+  final FlPageSelection? selection;
+
+  static FlPagePick _read(
+      FlNativePage page,
+      FlPageLocation origin,
+      FlPageLocation? focus,
+      Map<String, dynamic> data,
+      String chapter,
+      int units) {
+    const error = FormatException('分页命中回复无效');
+    FlDomPosition? dom(dynamic p) {
+      if (p == null) return null;
+      if (p
+          case {
+            'path': String path,
+            'node_index': int node,
+            'offset': int offset
+          } when node >= 0 && offset >= 0) {
+        return (path: path, nodeIndex: node, offset: offset);
+      }
+      throw error;
+    }
+
+    final pos = dom(data['position']), caret = dom(data['caret']);
+    if ((pos == null) != (caret == null) ||
+        pos?.path != caret?.path ||
+        pos?.nodeIndex != caret?.nodeIndex) throw error;
+    final anchor = data['anchor'] == null
+        ? null
+        : FlChapterAnchor.fromJson(data['anchor']);
+    if (anchor != null && (anchor.chapter != chapter || anchor.unit >= units))
+      throw error;
+    FlPageSelection? selection;
+    if (!data.containsKey('selection')) throw error;
+    if (data['selection']
+        case {
+          'text': String text,
+          'ruby': bool ruby,
+          'backward': bool backward,
+          'ranges': List parts,
+          'rects': List boxes
+        }) {
+      if (pos == null ||
+          (ruby && anchor != null) ||
+          parts.isEmpty ||
+          parts.length > 4096 ||
+          boxes.length > 8192 ||
+          (backward && focus == null)) throw error;
+      final ranges = <({int start, int end})>[];
+      int length = 0;
+      for (final part in parts) {
+        if (part case [int start, int end]
+            when start >= 0 &&
+                start < end &&
+                (ranges.isEmpty || start >= ranges.last.end)) {
+          ranges.add((start: start, end: end));
+          length += end - start;
+        } else {
+          throw error;
+        }
+      }
+      if (length != text.length) throw error;
+      final rects = <ui.Rect>[];
+      for (final box in boxes) {
+        if (box case {'x': num x, 'y': num y, 'width': num w, 'height': num h}
+            when x >= 0 &&
+                y >= 0 &&
+                w > 0 &&
+                h > 0 &&
+                x + w <= page.size.width &&
+                y + h <= page.size.height) {
+          rects.add(ui.Rect.fromLTWH(
+              x.toDouble(), y.toDouble(), w.toDouble(), h.toDouble()));
+        } else {
+          throw error;
+        }
+      }
+      selection = FlPageSelection._(text, ruby, backward,
+          List.unmodifiable(ranges), List.unmodifiable(rects));
+    } else if (data['selection'] != null || focus != null || anchor != null) {
+      throw error;
+    }
+    return FlPagePick._(
+        page._owner,
+        page.version,
+        page.index,
+        origin,
+        focus,
+        data['path'] as String?,
+        data['href'] as String?,
+        data['image'] as String?,
+        pos,
+        caret,
+        anchor,
+        selection);
+  }
+}
+
 /// 静态分页的页内坐标。切回连续阅读时只携带 anchor。
 typedef FlPagePoint = ({
   FlChapterAnchor anchor,
@@ -707,6 +894,7 @@ typedef FlPagePoint = ({
 /// 原生单页。image 由调用方释放。无正文的页面仍占用页号。
 final class FlNativePage {
   const FlNativePage._(
+      this._owner,
       this.version,
       this.image,
       this.size,
@@ -723,6 +911,7 @@ final class FlNativePage {
       this.last,
       this.selected,
       this.landing);
+  final Object _owner;
   final FlVersion version;
   final ui.Image image;
   final ui.Size size;
@@ -733,7 +922,7 @@ final class FlNativePage {
   final FlPagePoint? first, last, selected;
   final FlBookmarkLanding? landing;
 
-  static FlNativePage _read(FlVersion version, ui.Image image,
+  static FlNativePage _read(Object owner, FlVersion version, ui.Image image,
       Map<String, dynamic> data, Map<String, dynamic> target) {
     const error = FormatException('分页回复无效');
     ui.Rect rect(dynamic raw) {
@@ -850,6 +1039,7 @@ final class FlNativePage {
                 index != 0)) throw error;
     }
     return FlNativePage._(
+        owner,
         version,
         image,
         size,

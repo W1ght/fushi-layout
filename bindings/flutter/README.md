@@ -103,6 +103,14 @@ flutter test --no-pub -r expanded tool/diagnostics_test.dart
 
 Fushi 生成的连续流样式在章末追加了滚动缓冲区。构造独立的原生分页输入时，可在宿主样式末尾追加 `reader.dart` 的 fushiNativePageCss，或对该阅读器已经净化、装配好的连续文档调用 fushiNativePageDocument。普通 HTML、未经净化的书籍和旧多栏页面都不能使用这个适配器。详见[分页回归](../../conformance/hosts/reader/README.md#原生单页回归)。
 
+## 点击、拖选和对开
+
+Windows 示例工具栏的「原生分页」打开独立的原创章节。点按选句，长按拖过中缝选择文字，左右滑动或按上一屏、下一屏翻页。可切换单双页和横竖排。书签只在该示例会话中有效。
+
+- `FlSpread.open` 按页号和 paired 载入单页或相邻两页。调用方决定对开偏好。阅读顺序仍按页号递增，reverse 改变左右位置及手势方向。奇数末页保留空白侧。由宿主在替换或关闭时调用 dispose。
+- `FlSpreadView` 将指针从缩放后的屏幕位置还原为页内 CSS 坐标。中缝和缺页区域不发出命中。使用 `FlSession.pickPage` 取得单击位置，用 `selectPages` 连接同一排版的两个文字端点，用 `projectPagePick` 将同一选区投到另一页。把各页的结果交给 picks 叠加，不需要重绘正文。不同会话和过期版本的结果不能混用。
+- 参考 [page_demo.dart](example/lib/page_demo.dart)。页间长按拖动限于同一对开内，手指移到屏外还不会自动翻页。示例没有访问真实书库或系统剪贴板。
+
 ## 窗口变化与媒体查询
 
 通过 `FlSession.reflow` 提交新视图。交互主文档的窗口和媒体查询监听器在同一帧内响应。实时页面继续使用回复里的 timeline。重排失败时保留上一张图，脚本出错后需重新加载才可继续交互。

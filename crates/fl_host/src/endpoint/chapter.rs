@@ -239,11 +239,11 @@ impl Index {
         }
     }
 
-    pub(super) fn at(&self, s: &Snapshot, pos: &Position) -> Option<Value> {
+    pub(super) fn at(&self, model: &crate::text::Model, pos: &Position) -> Option<Value> {
         let (unit, u) = self.units.iter().enumerate().find(|(_, u)| {
             u.node == pos.node_index
                 && (u.start..u.end).contains(&pos.offset)
-                && s.text.paths.get(&u.parent) == Some(&pos.path)
+                && model.paths.get(&u.parent) == Some(&pos.path)
         })?;
         Some(json!({"chapter":self.key,"unit":unit,"cp":u.cp as u32}))
     }

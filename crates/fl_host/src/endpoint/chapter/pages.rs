@@ -2,12 +2,14 @@
 use super::{Anchor, Index};
 use crate::{
     endpoint::{Endpoint, Reply},
-    text::Model,
+    text::{Hit, Model, Position, Text},
     Document, Error, Version,
 };
 use fl_engine::{
+    dom::DomTree,
     paged::{PageOptions, PageSide},
     pipeline::{render_host_pages, HostPagePaint},
+    transform3d::HitMap,
 };
 use fl_tree::Rect;
 use serde::Deserialize;
@@ -44,6 +46,8 @@ struct Range {
 
 pub(crate) struct Deck {
     book: HostPagePaint,
+    text: Model,
+    hits: HitMap,
     locations: Vec<Option<Location>>,
     ranges: Vec<Range>,
     unplaced: usize,
@@ -69,7 +73,7 @@ impl Deck {
         if pages.is_empty() {
             return Err(Error::InvalidRange);
         }
-        let model = Model::build(&doc.parsed.dom, &book.layout.layout_dump.root, &book.styles);
+        let mut model = Model::build(&doc.parsed.dom, &book.layout.layout_dump.root, &book.styles);
         let mut rects = std::collections::HashMap::new();
         for span in &model.body.spans {
             if let Some(r) = span.rects.iter().find(|r| r.width > 0. && r.height > 0.) {
@@ -117,7 +121,7 @@ impl Deck {
             let b = p.page_box;
             rect.x -= b.x;
             rect.y -= b.y;
-            if x < b.x || x >= b.x + b.width || rect.y >= b.height || rect.y + rect.height <= 0. {
+            if !crate::text::page_owns(b.into(), &original) {
                 unplaced += 1;
                 continue;
             }
@@ -129,7 +133,10 @@ impl Deck {
             r.last = Some(i);
             r.count += 1;
         }
+        model.semantics = Vec::new();
         Ok(Self {
+            text: model,
+            hits: book.layout.hit_map,
             book: book.paint,
             locations,
             ranges,
@@ -189,6 +196,164 @@ impl Deck {
             }
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Point {
+    page: usize,
+    x: f64,
+    y: f64,
+}
+
+fn position(p: &Position) -> Value {
+    json!({"path":p.path,"node_index":p.node_index,"offset":p.offset})
+}
+
+impl Deck {
+    fn hit<'a>(&'a self, dom: &'a DomTree, p: &Point) -> Result<Option<Hit<'a>>, Error> {
+        let b = self
+            .book
+            .pages()
+            .get(p.page)
+            .ok_or(Error::InvalidRange)?
+            .page_box;
+        if !(0. ..b.width).contains(&p.x) || !(0. ..b.height).contains(&p.y) {
+            return Err(Error::InvalidPoint);
+        }
+        Ok(self
+            .text
+            .hit(dom, &self.hits, b.x + p.x, b.y + p.y, Some(b.into())))
+    }
+
+    fn track(&self, p: &Position) -> Option<(&Text, usize, bool)> {
+        let m = &self.text;
+        if let Some(n) = m.body.offset(p) {
+            return Some((&m.body, n, false));
+        }
+        m.ruby.offset(p).map(|n| (&m.ruby, n, true))
+    }
+}
+
+impl Endpoint {
+    pub(crate) fn page_pick(
+        &self,
+        version: Version,
+        page: usize,
+        origin: Point,
+        focus: Option<Point>,
+    ) -> Result<Reply, Error> {
+        let doc = self.session.current(version)?;
+        let deck = doc.pages.as_ref().ok_or(Error::InvalidRequest)?;
+        let index = doc.chapter.as_ref().ok_or(Error::InvalidRequest)?;
+        let b = deck
+            .book
+            .pages()
+            .get(page)
+            .ok_or(Error::InvalidRange)?
+            .page_box;
+        let dom = &doc.parsed.dom;
+        let hit = deck.hit(dom, &origin)?;
+        let tip = focus
+            .as_ref()
+            .map(|p| deck.hit(dom, p))
+            .transpose()?
+            .flatten();
+        let mut metadata = json!({"document":version.document,"revision":version.revision,
+            "chapter":index.key,"page":page,"selection":Value::Null});
+        if let Some(h) = hit {
+            metadata["path"] = json!(h.path);
+            metadata["href"] = json!(h.href);
+            metadata["image"] = json!(h.image);
+            if let Some(pos) = h.position {
+                metadata["position"] = position(pos);
+                metadata["caret"] = json!(h.caret.as_ref().map(position));
+                if let Some((text, a, ruby)) = deck.track(pos) {
+                    let other = if focus.is_some() {
+                        let (_, z, other_ruby) = tip
+                            .and_then(|t| t.position)
+                            .and_then(|p| deck.track(p))
+                            .ok_or(Error::InvalidRange)?;
+                        if ruby != other_ruby {
+                            return Err(Error::InvalidRange);
+                        }
+                        Some(z)
+                    } else {
+                        None
+                    };
+                    let ranges = text.selected_ranges(a, other);
+                    if !ranges.is_empty() {
+                        if !ruby {
+                            metadata["anchor"] = json!(index.at(&deck.text, pos));
+                        }
+                        metadata["selection"] =
+                            selection(text, &ranges, b.into(), ruby, other.is_some_and(|z| z < a))?;
+                    }
+                }
+            }
+        }
+        if focus.is_some() && metadata["selection"].is_null() {
+            return Err(Error::InvalidRange);
+        }
+        Ok(Reply {
+            metadata,
+            png: Vec::new(),
+        })
+    }
+}
+
+// 只投影请求页的可见交集。文本按正文顺序返回一次，不能把未选中间隙复制进来。
+fn selection(
+    text: &Text,
+    ranges: &[std::ops::Range<usize>],
+    b: Rect,
+    ruby: bool,
+    backward: bool,
+) -> Result<Value, Error> {
+    if ranges.len() > 4096 {
+        return Err(Error::Exhausted);
+    }
+    let mut value = String::new();
+    let mut rects = Vec::new();
+    let mut offsets = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let lo = text.spans.partition_point(|s| s.range.end <= range.start);
+        let hi = text.spans.partition_point(|s| s.range.start < range.end);
+        let start = text.spans.get(lo).ok_or(Error::InvalidRange)?.byte_start;
+        let end = text
+            .spans
+            .get(hi)
+            .map_or(text.value.len(), |s| s.byte_start);
+        let part = text.value.get(start..end).ok_or(Error::InvalidRange)?;
+        if value.len() + part.len() > 65536 {
+            return Err(Error::Exhausted);
+        }
+        value.push_str(part);
+        offsets.push([range.start, range.end]);
+        for span in &text.spans[lo..hi] {
+            for r in &span.rects {
+                if !crate::text::page_owns(b, r) {
+                    continue;
+                }
+                let x = (r.x - b.x).max(0.);
+                let y = (r.y - b.y).max(0.);
+                let w = (r.x + r.width - b.x).min(b.width) - x;
+                let h = (r.y + r.height - b.y).min(b.height) - y;
+                if w > 0. && h > 0. {
+                    if rects.len() >= 8192 {
+                        return Err(Error::Exhausted);
+                    }
+                    rects.push(Rect {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    });
+                }
+            }
+        }
+    }
+    Ok(json!({"text":value,"ruby":ruby,"backward":backward,"ranges":offsets,"rects":rects}))
 }
 
 impl Endpoint {

@@ -6,6 +6,7 @@ import 'package:fushi_layout/session.dart';
 import 'preview_transport.dart';
 import 'dictionary.dart';
 import 'time_demo.dart';
+import 'page_demo.dart';
 
 const String sample =
     '朝の｜東京《とうきょう》は、まだ静かだった。\n窓を開けると、遠くで電車の音がした。\n\n雨停了。河岸的灯光落在水面上。\n\n｜東京《とうきょう》の空に、雲が流れていく。';
@@ -301,6 +302,12 @@ class _LivePageState extends State<LivePage> {
                     onTap: (FlVersion v, Offset pos) => _mark(pos))));
     return Scaffold(
         appBar: AppBar(title: const Text('Fushi 实时排版'), actions: [
+          IconButton(
+              tooltip: '原生分页',
+              icon: const Icon(Icons.auto_stories_outlined),
+              onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                      builder: (_) => PageDemo(connect: widget.connect)))),
           IconButton(
               tooltip: '实时时钟',
               icon: const Icon(Icons.timelapse_outlined),

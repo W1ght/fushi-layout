@@ -17,6 +17,7 @@ pub struct Position {
 #[derive(Debug, Clone)]
 pub struct Span {
     pub range: Range<usize>,
+    pub(crate) byte_start: usize,
     pub source: Position,
     pub rects: Vec<Rect>,
     axis: Axis,
@@ -73,6 +74,7 @@ impl Text {
         self.value.push_str(value);
         self.spans.push(Span {
             range: start..self.len,
+            byte_start: self.value.len() - value.len(),
             source,
             rects: rects.to_vec(),
             axis,
@@ -115,12 +117,30 @@ impl Text {
 
     /// 用户点选受选择策略约束。保留全文偏移，搜索、朗读和脚本范围不裁剪。
     pub(crate) fn user_ranges(&self, offset: usize) -> Vec<Range<usize>> {
-        let i = self.spans.partition_point(|s| s.range.end <= offset);
-        let Some(span) = self.spans.get(i) else {
+        self.selected_ranges(offset, None)
+    }
+
+    /// 端点是点中的字素起点。单击按句选择，拖拽包括两端完整字素。
+    pub(crate) fn selected_ranges(&self, offset: usize, focus: Option<usize>) -> Vec<Range<usize>> {
+        let Some(bounds) = self.selection_bounds(offset, focus.is_none()) else {
             return Vec::new();
         };
-        let bounds = match span.selection {
-            Selection::None => return Vec::new(),
+        let bounds = if let Some(other) = focus {
+            let Some(other) = self.selection_bounds(other, false) else {
+                return Vec::new();
+            };
+            bounds.start.min(other.start)..bounds.end.max(other.end)
+        } else {
+            bounds
+        };
+        self.selectable(bounds)
+    }
+
+    fn selection_bounds(&self, offset: usize, sentence: bool) -> Option<Range<usize>> {
+        let i = self.spans.partition_point(|s| s.range.end <= offset);
+        let span = self.spans.get(i)?;
+        Some(match span.selection {
+            Selection::None => return None,
             Selection::All(_) => {
                 let mut first = i;
                 let mut last = i;
@@ -134,13 +154,12 @@ impl Text {
                 }
                 self.spans[first].range.start..self.spans[last].range.end
             }
-            Selection::Text => {
-                let Some(sentence) = self.sentence(offset) else {
-                    return Vec::new();
-                };
-                sentence
-            }
-        };
+            Selection::Text if sentence => self.sentence(offset)?,
+            Selection::Text => span.range.clone(),
+        })
+    }
+
+    fn selectable(&self, bounds: Range<usize>) -> Vec<Range<usize>> {
         let start = self.spans.partition_point(|s| s.range.end <= bounds.start);
         let mut ranges: Vec<Range<usize>> = Vec::new();
         for s in self.spans[start..]
@@ -416,13 +435,31 @@ impl Session {
         if x < 0. || y < 0. || x >= snap.view.width || y >= snap.view.height {
             return Ok(None);
         }
-        let Some(id) = snap.layout.hit_map.hit_test(x, y) else {
-            return Ok(None);
-        };
-        let dom = &doc.parsed.dom;
-        let Some(path) = snap.text.paths.get(&id) else {
-            return Ok(None);
-        };
+        Ok(snap
+            .text
+            .hit(&doc.parsed.dom, &snap.layout.hit_map, x, y, None))
+    }
+}
+
+// 原生页盒沿 x 轴排成一条带。与首字素归页使用同一判据，避免字形边缘
+// 的分数外扩被算到相邻页。连续流无需此过滤。
+pub(crate) fn page_owns(b: Rect, r: &Rect) -> bool {
+    (b.x..b.x + b.width).contains(&(r.x + r.width / 2.))
+        && r.y < b.y + b.height
+        && r.y + r.height > b.y
+}
+
+impl Model {
+    pub(crate) fn hit<'a>(
+        &'a self,
+        dom: &'a DomTree,
+        map: &fl_engine::transform3d::HitMap,
+        x: f64,
+        y: f64,
+        page: Option<Rect>,
+    ) -> Option<Hit<'a>> {
+        let id = map.hit_test(x, y)?;
+        let path = self.paths.get(&id)?;
         let mut hit = Hit {
             path,
             href: None,
@@ -439,12 +476,11 @@ impl Session {
             }
             current = dom.node(i).parent;
         }
-        let span = snap
-            .text
+        let span = self
             .ruby
             .spans
             .iter()
-            .chain(&snap.text.body.spans)
+            .chain(&self.body.spans)
             .find_map(|s| {
                 let p = &s.source.path;
                 if !(path.is_empty()
@@ -455,7 +491,13 @@ impl Session {
                 }
                 s.rects
                     .iter()
-                    .find(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+                    .find(|r| {
+                        x >= r.x
+                            && x < r.x + r.width
+                            && y >= r.y
+                            && y < r.y + r.height
+                            && page.is_none_or(|b| page_owns(b, r))
+                    })
                     .map(|r| (s, r))
             });
         if let Some((s, r)) = span {
@@ -471,6 +513,6 @@ impl Session {
             }
             hit.caret = Some(caret);
         }
-        Ok(Some(hit))
+        Some(hit)
     }
 }

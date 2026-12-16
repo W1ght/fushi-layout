@@ -93,10 +93,12 @@ cargo test --locked -p fl_host --test chapter native_
 cargo build --locked --release -p fl_host --example fl_view_host
 $env:FL_READER_CASES = (Resolve-Path conformance/out/reader-study).Path
 Set-Location bindings/flutter/example
-flutter test --no-pub -r expanded tool/native_page_test.dart
+flutter test --no-pub -r expanded tool/native_page_test.dart tool/page_demo_test.dart
 ```
 
 逐页要求学习单位区间连续、顺序单调、无未归页单位。对照连续文档的 DOM 坐标并检查页首尾字形矩形内有不同颜色的像素。此检查可发现整页被裁掉的情形，不能判定字形外观是否与浏览器逐像素相同。用同一条记录跨窗口和方向恢复，另对每个组合查验五种旧书签。上述 roundtrip 命令还会把重开的真实临时库位置交给原生分页选页，断言命中原位置。
+
+每个页首尾字形的可见中心还要经 page_pick 返回同一正文节点、学习单位和 UTF-16 位置。跨每一对相邻页正向、反向拖选，比较文字、半开区间、方向和目标页矩形。page_demo_test 以随包宿主验证界面缩放、中缝、奇数末页和横竖排的翻页方向。长按拖过一对可见页与逐页调用协议分别验收。
 
 ## 原生分页验收草案
 

@@ -453,3 +453,149 @@ fn native_insets_do_not_map_hidden_units_to_another_page() {
     assert_eq!(estimate.metadata["selected"], last.metadata["selected"]);
     assert_eq!(estimate.png, last.png);
 }
+
+fn center(p: &Reply, which: &str) -> Value {
+    let rect = &p.metadata[which]["rect"];
+    json!({"page":p.metadata["page"],"x":rect["x"].as_f64().unwrap()+rect["width"].as_f64().unwrap()/2.,
+        "y":rect["y"].as_f64().unwrap()+rect["height"].as_f64().unwrap()/2.})
+}
+fn pick(
+    host: &mut Endpoint,
+    p: &Reply,
+    n: usize,
+    origin: &Value,
+    focus: Option<&Value>,
+) -> Result<Reply, Error> {
+    call(
+        host,
+        json!({"op":"page_pick","version":version(p),"page":n,"origin":origin,"focus":focus}),
+    )
+}
+
+#[test]
+fn native_selection_is_bidirectional_and_page_local() {
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let mut req=chapter("<p><a href='#end'>abc</a><span style='user-select:none'>skip</span></p><p id=end style='break-before:page'>def</p>",3);
+        req["view"] = settings(mode, 16);
+        let page = call(&mut host, req).unwrap();
+        let first = native(&mut host, &page, by_page(0)).unwrap();
+        let last = native(&mut host, &page, by_page(1)).unwrap();
+        let a = center(&first, "first");
+        let b = center(&last, "first");
+        let h = pick(&mut host, &page, 0, &a, None).unwrap();
+        assert_eq!(h.metadata["href"], "#end");
+        assert_eq!(h.metadata["selection"]["text"], "abc");
+        assert_eq!(h.metadata["anchor"]["unit"], 0);
+        assert!(h.png.is_empty());
+        let skip = center(&first, "last");
+        let none = pick(&mut host, &page, 0, &skip, None).unwrap();
+        assert!(none.metadata["selection"].is_null());
+        assert!(none.metadata["anchor"].is_null());
+        for (from, to, backward) in [(&a, &b, false), (&b, &a, true)] {
+            for (n, num) in [(0, 3), (1, 1)] {
+                let reply = pick(&mut host, &page, n, from, Some(to)).unwrap();
+                let s = &reply.metadata["selection"];
+                assert_eq!(s["backward"], backward);
+                assert_eq!(s["text"], "abcd");
+                assert_eq!(s["ranges"], json!([[0, 3], [7, 8]]));
+                assert_eq!(s["rects"].as_array().unwrap().len(), num);
+                for r in s["rects"].as_array().unwrap() {
+                    assert!((0. ..240.).contains(&r["x"].as_f64().unwrap()));
+                    assert!((0. ..150.).contains(&r["y"].as_f64().unwrap()));
+                }
+            }
+        }
+        assert!(matches!(
+            pick(&mut host, &page, 1, &a, Some(&skip)),
+            Err(Error::InvalidRange)
+        ));
+        assert!(matches!(
+            pick(&mut host, &page, 0, &json!({"page":0,"x":240,"y":0}), None),
+            Err(Error::InvalidPoint)
+        ));
+        let replaced = call(&mut host, chapter("new", 1)).unwrap();
+        assert!(matches!(
+            pick(&mut host, &page, 0, &a, None),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            pick(&mut host, &replaced, 0, &a, None),
+            Err(Error::InvalidRequest)
+        ));
+    }
+}
+
+#[test]
+fn native_wrapped_word_hit_uses_original_unit_and_clips_on_each_page() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let doc = call(
+        &mut host,
+        chapter(
+            "<style>@page{size:64px 32px}</style><p style='word-break:break-all'>abcdefgh</p>",
+            1,
+        ),
+    )
+    .unwrap();
+    let p = native(&mut host, &doc, by_page(0)).unwrap();
+    assert_eq!(p.metadata["pages"], 2);
+    let next = native(&mut host, &doc, by_page(1)).unwrap();
+    assert_eq!(next.metadata["count"], 0);
+    let a = center(&p, "first");
+    let edge = pick(&mut host, &doc, 1, &json!({"page":1,"x":0,"y":16}), None).unwrap();
+    assert_eq!(edge.metadata["position"]["offset"], 4);
+    let b = json!({"page":1,"x":55,"y":16});
+    let h = pick(&mut host, &doc, 1, &b, None).unwrap();
+    assert_eq!(h.metadata["anchor"]["unit"], 0);
+    assert_eq!(h.metadata["position"]["offset"], 7);
+    assert_eq!(h.metadata["selection"]["text"], "abcdefgh");
+    for n in 0..2 {
+        let drag = pick(&mut host, &doc, n, &a, Some(&b)).unwrap();
+        let selection = &drag.metadata["selection"];
+        assert_eq!(selection["text"], "abcdefgh");
+        assert_eq!(
+            selection["rects"].as_array().unwrap().len(),
+            4,
+            "页 {n} 选区 {selection}"
+        );
+        assert_eq!(selection["ranges"], json!([[0, 8]]));
+    }
+}
+
+#[test]
+fn native_ruby_and_body_keep_distinct_tracks_and_select_all_expands() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let doc = call(
+        &mut host,
+        chapter(
+            "<p><ruby>X<rt>r</rt></ruby></p><p style='user-select:all'>a b</p>",
+            3,
+        ),
+    )
+    .unwrap();
+    let page = native(&mut host, &doc, by_page(0)).unwrap();
+    let x = center(&page, "first");
+    let all = center(&page, "last");
+    let whole = pick(&mut host, &doc, 0, &all, Some(&all)).unwrap();
+    assert_eq!(whole.metadata["selection"]["text"], "a b");
+    let annotation = (0..32)
+        .find_map(|y| {
+            let q = json!({"page":0,"x":x["x"],"y":y});
+            let h = pick(&mut host, &doc, 0, &q, None).unwrap();
+            if h.metadata["selection"]["ruby"] != true {
+                return None;
+            }
+            assert!(h.metadata["anchor"].is_null());
+            assert_eq!(h.metadata["selection"]["text"], "r");
+            Some(q)
+        })
+        .expect("应可单独点中注音");
+    assert!(matches!(
+        pick(&mut host, &doc, 0, &x, Some(&annotation)),
+        Err(Error::InvalidRange)
+    ));
+    assert_eq!(
+        pick(&mut host, &doc, 0, &x, None).unwrap().metadata["selection"]["text"],
+        "X"
+    );
+}

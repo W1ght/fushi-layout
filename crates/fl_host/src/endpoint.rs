@@ -84,6 +84,12 @@ enum Request {
         units: usize,
         entry: Option<String>,
     },
+    PagePick {
+        version: Version,
+        page: usize,
+        origin: chapter::pages::Point,
+        focus: Option<chapter::pages::Point>,
+    },
     NativePage {
         version: Version,
         target: chapter::pages::Target,
@@ -265,6 +271,12 @@ impl Endpoint {
                 units,
                 entry,
             } => self.load_chapter(&html, view.checked()?, chapter, units, entry),
+            Request::PagePick {
+                version,
+                page,
+                origin,
+                focus,
+            } => self.page_pick(version, page, origin, focus),
             Request::NativePage { version, target } => self.native_page(version, target),
             Request::ReadingWindow { version } => self.reading_window(version),
             Request::FirstVisibleUnit { version } => self.first_visible_unit(version),
@@ -364,9 +376,14 @@ impl Endpoint {
                 let mut result = self.highlight(version, track, ranges, [241, 177, 37, 92])?;
                 // 排除不可选片段后可能留下几段矩形，仍是一次点选。
                 result.metadata["matches"] = json!(usize::from(selected));
-                if let Some(point) = position
-                    .and_then(|pos| self.session.document.as_ref()?.chapter.as_ref()?.at(s, pos))
-                {
+                if let Some(point) = position.and_then(|pos| {
+                    self.session
+                        .document
+                        .as_ref()?
+                        .chapter
+                        .as_ref()?
+                        .at(&s.text, pos)
+                }) {
                     result.metadata["anchor"] = point;
                 }
                 if let Some(h) = hit {

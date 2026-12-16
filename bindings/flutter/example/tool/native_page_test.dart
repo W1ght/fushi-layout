@@ -37,6 +37,7 @@ void main() {
               : null;
         }));
     addTearDown(session.close);
+    int picks = 0, drags = 0;
     int combinations = 0,
         pages = 0,
         anchors = 0,
@@ -82,6 +83,7 @@ void main() {
               chapter: key, units: total, entry: entry);
           final version = raster.version;
           raster.image.dispose();
+          FlPagePick? previous;
           int next = 0, limit = 1;
           bool valid = true;
           for (int i = 0; i < limit; i++) {
@@ -139,6 +141,47 @@ void main() {
                   print(
                       '缺墨 $b $section $id $i/$limit ${p.anchor.unit} ${p.rect}');
                   valid = false;
+                }
+                final hit = await session.pickPage(
+                    page, p.rect.intersect(ui.Offset.zero & page.size).center);
+                if (hit.anchor?.unit != p.anchor.unit) {
+                  print(
+                      '分页点击差异 $b $section $id $i ${p.anchor.unit} -> ${hit.anchor?.unit} ${hit.path}');
+                  valid = false;
+                } else {
+                  expect(hit.anchor!.toJson(), p.anchor.toJson());
+                  expect([
+                    hit.position!.path,
+                    hit.position!.nodeIndex,
+                    hit.position!.offset
+                  ], [
+                    p.path,
+                    p.nodeIndex,
+                    p.offset
+                  ]);
+                  expect(
+                      hit.selection!.rects
+                          .any((r) => r.contains(hit.origin.point)),
+                      true);
+                  picks++;
+                  if (previous != null && previous.origin.page != i) {
+                    final forward =
+                        await session.selectPages(page, previous, hit);
+                    final reverse =
+                        await session.selectPages(page, hit, previous);
+                    expect(forward.selection!.backward, isFalse);
+                    expect(reverse.selection!.backward, isTrue);
+                    expect(forward.selection!.text, reverse.selection!.text);
+                    expect(
+                        forward.selection!.ranges, reverse.selection!.ranges);
+                    expect(forward.selection!.rects, reverse.selection!.rects);
+                    expect(
+                        forward.selection!.rects
+                            .any((r) => r.contains(hit.origin.point)),
+                        true);
+                    drags++;
+                  }
+                  previous = hit;
                 }
                 anchors++;
               }
@@ -213,8 +256,10 @@ void main() {
       }
     }
     print(
-        '原生分页 组合 $combinations 页 $pages 无正文 $empty 首尾 $anchors 恢复 $restored 变页 $moved 书签 $bookmarks 异常 $failures');
+        '原生分页 组合 $combinations 页 $pages 无正文 $empty 首尾 $anchors 恢复 $restored 变页 $moved 书签 $bookmarks 点击 $picks 跨页 $drags 异常 $failures');
     expect(failures, 0);
+    expect(picks, anchors);
+    expect(drags, pages - combinations);
     expect(empty, 0);
     expect(combinations, 24);
     expect(bookmarks, 120);
