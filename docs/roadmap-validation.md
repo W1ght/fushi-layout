@@ -13,7 +13,7 @@
 ## 提升和缺口
 
 - 日文、简中、繁中的 `text-autospace` 各 3/6 → 6/6，`text-align-justify` 各 4/6 → 6/6。日文 `orthogonal-max-inline-size` 0/3 → 3/3、`vertical-ruby` 9/12 → 12/12、`vertical` 18/27 → 21/27。同一用例可覆盖多个格子，不累加格子通过数。
-- 和仓库原有 ratchet 相比仍有 8 个格子未达标。MDX 的 block-inline、box-decoration、custom-properties、media-queries、scripts 共同受 `media-queries-match-media.html` 影响。Windows 参考能悬停，现行引擎对齐无输入设备的 Linux 参考。Emoji 的 font-fallback、variation-selectors 和 zwj-sequences 仍有几何差异。旧引擎相同输入下也有这些失败。未下调基线。
+- 和仓库原有 ratchet 相比仍有 8 个格子未达标。MDX 的 media-queries 受 `media-queries-match-media.html` 影响，block-inline、box-decoration、custom-properties、scripts 受 `script-math-tanh.html` 影响（第三十二批更正）。Windows 参考能悬停，现行引擎对齐无输入设备的 Linux 参考。Emoji 的 font-fallback、variation-selectors 和 zwj-sequences 仍有几何差异。旧引擎相同输入下也有这些失败。未下调基线。
 - L3 剩余为 `css-writing-modes/available-size-001` 两个组合和 `css-text-decor/text-emphasis-position-property-001` 一个组合。
 - 在 Chrome 159 的另一次横竖排检查中，跨行内元素的侧转拉丁字母字距与未切分文本不同。CSS Text 3 [§7.3](https://www.w3.org/TR/css-text-3/#boundary-shaping) 规定仅装饰变化不能打断整形。该项保留失败，须按治理流程复核，不应用禁用整段字偶距来消除差异。
 - 128 层嵌套样式回归已通过。Windows Chrome 159 的三份本机查词静态快照，原调试版均在样式级联栈溢出，改用显式栈后 3/3 通过 L1。未核验真实脚本交互、混排与最终画面。
@@ -363,4 +363,18 @@ Fushi 本地检出 `9cf9cf280b69aa76a0578b0239db6e789557f00f`，导出涉及的�
 - 字体实验使用 `features/emoji/bitmap-glyphs.html` 的本地副本。把 X 映射到空格的字形，30 px 字号时，带位图表的字体中 X 与空格都前进 8 px，移除位图表后都前进 7.5 px。把 A 的设计前进改为 722/1000 em，30 px 时 CBDT PNG 使用内嵌前进 30 px，sbix 使用取整后的 22 px。Noto Color Emoji 在同字号下，咖啡杯前进 37.353515625 px，空格前进 37 px。度量与绘制共用 Windows 的字体后端选择。
 - 用锁定拉丁字体在 Chrome 以 40 px 量取 DOM Range。单节点 fi 的两段宽度约为 13.27 和 13.28 px。拆成相邻文本节点或跨颜色 span 后，两个节点的宽度分别为 26.53125 和 0 px。整形仍跨越节点，只有起始文本节点内部的非空字素参与分配。横排、竖排、注音和换行预估共用分配逻辑。宿主回归另查跨节点文本搜索、链接和点击归属。
 - L1 新增通过覆盖 Emoji 冒烟、位图、跨节点序列、变体选择符、ZWJ 序列，以及高棉文、老挝文、缅文和藏文的行内边界。L2 新增通过为 360 宽的 Emoji 变体选择符、360 与 1920 宽的老挝文和缅文行内边界、360 与 390 宽的藏文叠写。失败像素从 12,086,555 降到 12,050,293，没有单帧增加。
-- 仍有 533 项不一致。独立执行 `fl-conformance ratchet check`，Windows 本地未达标格子从 8 个降到 5 个。Emoji 三项恢复，余下五项均包含 MDX 的 `media-queries-match-media.html`。该页仍有 hover 和 pointer 的输入能力差异。这里的结果不覆盖 Linux CI、Flutter 最终画面或真机。
+- 仍有 533 项不一致。独立执行 `fl-conformance ratchet check`，Windows 本地未达标格子从 8 个降到 5 个。Emoji 三项恢复，余下五项中，MDX 的 `media-queries-match-media.html` 影响一项，`script-math-tanh.html` 影响四项（第三十二批更正）。这里的结果不覆盖 Linux CI、Flutter 最终画面或真机。
+
+## 第三十二批验证（重放参考端指针能力）
+
+使用 Windows Chrome for Testing 158、DirectWrite 与 windows-skia。由 `conformance.mjs --extract-only` 重新采集三个核心组合，各 251 个主用例与 297 个引擎回归。全部六份输入记录均为 `fine_hover`。无设备、精细指针、触摸优先与附加鼠标、批命令隔离、嵌套作用域和主框架脚本同步布局分别有回归测试。见[重放方法](../crates/fl_engine/README.md#重放指针与悬停能力)。
+
+| 层级 | 9765c74 | 重放后 | 新增通过 | 新增失败 |
+| --- | ---: | ---: | ---: | ---: |
+| L1 几何 | 1,674 / 1,728 | 1,680 / 1,728 | 6 | 0 |
+| L2 CPU 画面 | 1,252 / 1,728 | 1,258 / 1,728 | 6 | 0 |
+| L3 自绘 | 96 / 99 | 96 / 99 | 0 | 0 |
+
+- 逐项核对 3,555 项，`dict/mdx/media-queries-match-media.html` 和 `media-pointer-hover.html` 在三个视口均恢复 L1 和 L2。固定无设备环境的 11,556 份确定性摘要相对上一提交无变化。仍有 521 项对照差异。
+- 两轮参考的 1,728 份布局 JSON 逐字节一致，PNG 有 5 张变化，涉及 `form-controls-default`、`form-controls-progress-indeterminate` 和 `images-progressive-jpeg`。对这 5 张逐一换回旧参考复核，失败像素数均与改动前相同。固定原参考后，L2 失败像素从 12,050,293 降至 12,009,015，净减少 41,278。新参考下的 11,991,497 含截图波动，不用来估算修复收益。
+- 更正前两处归因。Windows 独立 ratchet 检查恢复了 `dict-mdx/media-queries`，仍有 4 格未达标。按用例的 `fl-features` 核对，block-inline、box-decoration、custom-properties 和 scripts 均关联 `script-math-tanh.html`。例如 0.7 的引擎结果为 0.6043677771171636，Windows Chrome 为 0.6043677771171635，刻度条宽度为 38 与 37 px。保留 Linux 参考数学实现和现有基线。未验证远端 Linux CI。

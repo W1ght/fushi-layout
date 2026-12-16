@@ -19,6 +19,7 @@ import { stepVariantId } from '../../../conformance/reference/steps.mjs';
 import { resolveExecutable } from '../../../conformance/reference/proc.mjs';
 import { loadCases } from '../../../conformance/corpus/wpt/wpt_manifest.mjs';
 import { outputPaths } from './conformance_output.mjs';
+import { referencePointers } from './reference_pointers.mjs';
 import { resolveGlyphMetrics } from './glyph_metrics.mjs';
 import { parseShard, shardVariants } from './shard.mjs';
 
@@ -131,10 +132,11 @@ function checkVariant({v, opt, groups, engine, differ, root, wpt}) {
   const failures = [];
   const vid = v.id;
   const common = matrixArgs(v);
+  common.push('--pointers',opt.pointers[vid] ?? 'none','--matrix-injection',opt.injection,'--glyph-metrics',opt.glyphMetrics);
   const frames = [];
   const checks = [];
   const dicts = groups.filter(g => g.root === corpus).flatMap(g => g.cases.filter(id => id.startsWith('dict/')));
-  const counts = bulk(engine,dicts.map(id => [join(corpus,id),'--scripts','--step-count']),true);
+  const counts = bulk(engine,dicts.map(id => [join(corpus,id),'--scripts','--step-count',...common]),true);
   const steps = new Map(dicts.map((id,i) => {
     if (counts[i].status || !Number.isSafeInteger(counts[i].count) || counts[i].count < 0) {
       fail(id + ' 交互步骤读取失败 ' + (counts[i].error ?? '步数非法'));
@@ -147,8 +149,7 @@ function checkVariant({v, opt, groups, engine, differ, root, wpt}) {
     const stem = join(g.out,id.slice(0,-5),variant);
     mkdirSync(dirname(stem),{recursive:true});
     for (const ext of ['.json','.png','.diff','.pixel.json']) rmSync(stem+ext,{force:true});
-    const args = [join(g.root,id),'--case-id',id,...common,'--matrix-injection',opt.injection,
-      '--glyph-metrics',opt.glyphMetrics,'--out',stem+'.json'];
+    const args = [join(g.root,id),'--case-id',id,...common,'--out',stem+'.json'];
     if (id.startsWith('dict/') && g.root === corpus) args.push('--scripts');
     if (step) args.push('--step',String(step));
     if (!opt.geometryOnly) args.push('--painter',opt.painter,'--png-out',stem+'.png');
@@ -262,7 +263,7 @@ function extractReferences(opt,variants,groups) {
   for (const v of variants) {
     for (const g of groups) {
       const caseRoot = g.root === regressionRoot ? ['--case-root',g.root] : [];
-      const r = run(process.execPath,[opt.extractor,'--chrome',opt.chrome,'--out',g.reference,...caseRoot,
+      const r = run(process.execPath,[opt.extractor,'--chrome',opt.chrome,'--out',g.reference,'--record-pointers',...caseRoot,
         '--concurrency',opt.concurrency,...matrixArgs(v),...g.inputs]);
       if (r.status !== 0) fail('提取失败 ' + v.id + ' ' + g.name);
     }
@@ -299,6 +300,12 @@ async function checkAll(opt,engine,differ) {
   if (!wpt.length) fail('没有 WPT 用例');
   validateVariants(variants);
   if (!opt.skipExtract) extractReferences(opt,variants,groups);
+  opt.pointers = Object.fromEntries(variants.map(v => [v.id,
+    referencePointers(groups.map(g => g.reference),v.id,opt.skipExtract)]));
+  const missing = variants.filter(v => opt.pointers[v.id] === null);
+  if (missing.length && missing.length !== variants.length) fail('参考目录混用了有指针记录和无记录的组合');
+  if (missing.length) console.warn('旧参考没有指针记录，沿用无设备环境。请重新提取以重放实际输入能力。');
+  scope.pointers = opt.pointers;
 
   const summary = {};
   const failures = [];

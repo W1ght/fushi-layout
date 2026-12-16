@@ -724,7 +724,7 @@ impl<'a> FrameEnv<'a> {
             axes,
             raster,
             hyphenation,
-            pointers: Default::default(),
+            pointers: crate::style::Pointers::file_input(),
             frames_left: Cell::new(crate::subframe::MAX_FRAMES),
             root,
         })

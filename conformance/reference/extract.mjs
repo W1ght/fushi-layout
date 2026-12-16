@@ -29,7 +29,8 @@
 // 再把有限动画播完、等真实时间来源落定，取 Chromium 的静止状态；与真实时间无关，同一输入每次取样的状态相同。
 // 时区固定为 UTC（与引擎垫片一致：本地时间按 UTC 解释）。
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { POINTER_EXPRESSION } from './pointers.mjs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -458,6 +459,7 @@ export async function navigateAndWaitLoad(cdp, sid, url) {
  *   vh: number,
  *   dpr: number,
  *   hostRowGroups?: string,
+ *   recordPointers?: (devices: string) => void,
  * }} ExtractContext
  */
 
@@ -756,6 +758,11 @@ export async function extractCase(cdp, file, caseId, ctx) {
     ]);
     // #41：模拟必须先于用例文档的首次布局落地（见 waitEmulatedMetrics）。
     await waitEmulatedMetrics(cdp, sid, ctx);
+    if (ctx.recordPointers) {
+      const devices = await evaluateOrThrow(cdp, sid, POINTER_EXPRESSION, '读取指针能力');
+      if (typeof devices !== 'string') throw new Error('指针能力不是字符串');
+      ctx.recordPointers(devices);
+    }
     // 进程外子框架（OOPIF）守卫：页面会话自动附加到它的子目标，出现 iframe 类型的目标即说明有子框架
     // 不在页面进程里（注入脚本、请求拦截、DPR 模拟都不覆盖它），该用例判失败。
     /** @type {string[]} */
@@ -862,6 +869,8 @@ export async function extractCase(cdp, file, caseId, ctx) {
 
 async function main() {
   const argv = process.argv.slice(2);
+  const pointerFlag = argv.indexOf('--record-pointers');
+  if (pointerFlag >= 0) argv.splice(pointerFlag, 1);
   const groupFlag = argv.indexOf('--host-row-groups');
   const hostRowGroups = groupFlag < 0 ? undefined : argv.splice(groupFlag, 2)[1];
   if (groupFlag >= 0 && !hostRowGroups) usage('--host-row-groups 缺少清单');
@@ -876,6 +885,9 @@ async function main() {
   if (cases.length === 0) usage('没有找到任何 .html 用例');
   if (hostRowGroups !== undefined && cases.length !== 1) usage('行组清单需要唯一的离线宿主快照');
   const { vw, vh, variant } = matrixVariant(opt);
+  const pointerFile = join(opt.out, 'input', variant + '.pointers');
+  let pointers = '';
+  if (pointerFlag >= 0) rmSync(pointerFile, { force: true });
   const injectScript = buildMatrixInjectScript(opt);
   const { proc, transport, profile } = await launch(opt.chrome, opt.timeout);
   /** @type {Array<{ ok: boolean, message: string }>} */
@@ -889,6 +901,12 @@ async function main() {
     /** @type {ExtractContext} */
     const ctx = { engine, variant, injectScript, out: opt.out, vw, vh, dpr: opt.dpr, hostRowGroups };
 
+    if (pointerFlag >= 0) {
+      ctx.recordPointers = (devices) => {
+        if (pointers && pointers !== devices) throw new Error('提取过程中指针能力发生变化');
+        pointers = devices;
+      };
+    }
     let nextIndex = 0;
     const worker = async () => {
       while (true) {
@@ -920,6 +938,11 @@ async function main() {
     }
   }
 
+  if (pointerFlag >= 0 && failures === 0) {
+    if (!pointers) throw new Error('未采集到指针能力');
+    mkdirSync(dirname(pointerFile), { recursive: true });
+    writeFileSync(pointerFile, pointers + '\n');
+  }
   for (const r of results) {
     if (!r) continue;
     if (r.ok) console.log(r.message);

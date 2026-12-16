@@ -4,7 +4,7 @@
 //! ```text
 //! fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--unsupported-out <统计.json>] [--scripts [--step N | --step-count]]
 //!           [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-//!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype]
+//!           [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype] [--pointers none|fine_hover,coarse]
 //! fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
 //! ```
 //!
@@ -38,7 +38,7 @@ use fl_engine::select_painter;
 const USAGE: &str = "用法：
   fl-engine <用例.html> [--case-id <id>] [--out <l1.json>] [--png-out <帧.png> [--painter tiny-skia|windows-skia]] [--frame-out <帧.json>] [--unsupported-out <统计.json>] [--scripts [--step N | --step-count]]
             [--viewport 360x640] [--dpr 2] [--font-size 16] [--line-height normal]
-            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype] [--resource-root <目录>]
+            [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--theme light|dark|sepia] [--ui-scale 1] [--matrix-injection layer|style-element|none] [--restore-nested-anchors <数量>] [--host-row-groups <逗号分隔路径>] [--hyphen-data <目录>] [--glyph-metrics directwrite|freetype] [--pointers none|fine_hover,coarse] [--resource-root <目录>]
   fl-engine --batch-jsonl  (标准输入逐行传入渲染 argv 数组，须带 --out 或 --step-count)
   已废弃：--display-list-out <dl.json> 输出旧版简化显示列表，请改用 --frame-out。
   fl-engine line-breaks [--input <cases.tsv>] [--with-white-space] [--zero-width]
@@ -131,6 +131,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     let mut resource_root: Option<std::path::PathBuf> = None;
     // 环境变量非法时报错退出，而不是在首次排版初始化线程后端时 panic。
     let mut glyph_metrics = fl_engine::glyph_metrics::try_initial_backend()?;
+    let mut pointers = None;
 
     let mut i: usize = 0;
     while i < argv.len() {
@@ -164,6 +165,24 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
                         .map_err(|_| "嵌套链接数量必须是正整数")?
                         .get(),
                 );
+            }
+            "--pointers" => {
+                if pointers.is_some() {
+                    return Err("--pointers 不可重复".into());
+                }
+                let raw = next(&mut i)?;
+                let mut devices = Vec::new();
+                if raw != "none" {
+                    for name in raw.split(',') {
+                        let device = serde_json::from_value::<fl_engine::style::Pointer>(serde_json::Value::String(name.to_owned()))
+                            .map_err(|_| "--pointers 只接受 none 或以逗号分隔的 fine、fine_hover、coarse、coarse_hover")?;
+                        if devices.contains(&device) {
+                            return Err("--pointers 不可重复同一能力".into());
+                        }
+                        devices.push(device);
+                    }
+                }
+                pointers = Some(fl_engine::style::Pointers::new(&devices));
             }
             "--writing-mode" => axes.writing_mode = next(&mut i)?,
             "--theme" => axes.theme = next(&mut i)?,
@@ -250,8 +269,11 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
     }
     let html = fs::read_to_string(path)
         .map_err(|e| format!("读不到 HTML 文件 {}：{e}", path.display()))?;
+    let pointers = pointers.unwrap_or_default();
     if count_steps {
-        return scripted::step_count(&html, path, &opts, &axes).map(Some);
+        return pointers
+            .with_file_input(|| scripted::step_count(&html, path, &opts, &axes))
+            .map(Some);
     }
     let render = || -> Result<fl_engine::layout::LayoutOutput, String> {
         // 带脚本时子框架文档来自脚本协调器（脚本执行后的快照）；否则由流水线按 iframe 属性读取。
@@ -304,6 +326,7 @@ fn render_args(argv: &[&str], batch: bool) -> Result<Option<usize>, String> {
             }
         })
     };
+    let render = || pointers.with_file_input(render);
     let mut output = if let Some(file) = unsupported_path {
         let (result, mut report) = fl_engine::style::unsupported::collect(render);
         report.render_succeeded = Some(result.is_ok());
@@ -559,6 +582,63 @@ mod batch_tests {
             select_painter("windows-skia").is_ok(),
             cfg!(all(windows, feature = "windows-skia"))
         );
+    }
+
+    #[test]
+    fn pointer_profiles_are_scoped_to_one_batch_row() {
+        use std::fs;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let input = root.join("tests/corpus/media-pointer-hover.html");
+        let dir = std::env::temp_dir().join(format!("fl-pointers-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut batch = String::new();
+        for (i, profile) in [
+            Some("fine_hover"),
+            Some("coarse,fine_hover"),
+            None,
+            Some("none"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut args = vec![
+                input.to_str().unwrap().to_owned(),
+                "--out".to_owned(),
+                dir.join(format!("{i}.json")).to_str().unwrap().to_owned(),
+            ];
+            if let Some(p) = profile {
+                args.extend(["--pointers".to_owned(), p.to_owned()]);
+            }
+            batch.push_str(&serde_json::to_string(&args).unwrap());
+            batch.push('\n');
+        }
+        batch_render(batch.as_bytes(), Vec::new()).unwrap();
+        for (i, expected) in [
+            [10, 1, 30, 1, 1, 60],
+            [1, 20, 1, 1, 50, 60],
+            [1, 20, 1, 40, 1, 1],
+            [1, 20, 1, 40, 1, 1],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = dir.join(format!("{i}.json"));
+            let tree: serde_json::Value =
+                serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            let boxes = tree["root"]["children"][1]["children"].as_array().unwrap();
+            let widths: Vec<_> = boxes
+                .iter()
+                .map(|b| b["rect"]["width"].as_f64().unwrap())
+                .collect();
+            assert_eq!(widths, expected.map(f64::from));
+            fs::remove_file(file).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+        for bad in ["none,fine", "fine,fine", "mouse", ""] {
+            assert!(super::render_args(&["--pointers", bad], false)
+                .unwrap_err()
+                .contains("--pointers"));
+        }
     }
 
     #[test]

@@ -392,3 +392,26 @@ fn match_media_uses_the_cascade_media_environment() {
         .unwrap();
     assert_eq!(out, "10110010101");
 }
+
+#[test]
+fn file_pointer_input_is_captured_by_css_and_script_and_restored() {
+    use fl_engine::style::{Pointer, Pointers};
+
+    let html = "<!doctype html><style>div{width:1px}@media (pointer:coarse) and (any-hover:hover){div{width:73px}}</style><body><div id=box></div>";
+    let mut mixed = Pointers::new(&[Pointer::Coarse, Pointer::FineHover]).with_file_input(|| {
+        let mut mouse = Pointers::new(&[Pointer::FineHover]).with_file_input(|| scripted(html));
+        assert_eq!(
+            mouse
+                .eval_script("matchMedia('(hover: hover)').matches")
+                .unwrap(),
+            "true"
+        );
+        scripted(html)
+    });
+    // 退出作用域后，再交替调用脚本同步排版，检查会话值不会被外层或全局默认覆盖。
+    let mut plain = scripted(html);
+    let query = "[matchMedia('(pointer:coarse)').matches,matchMedia('(hover:hover)').matches,matchMedia('(any-hover:hover)').matches,document.getElementById('box').offsetWidth].join(',')";
+    assert_eq!(mixed.eval_script(query).unwrap(), "true,false,true,73");
+    assert_eq!(plain.eval_script(query).unwrap(), "false,false,false,1");
+    assert_eq!(mixed.eval_script(query).unwrap(), "true,false,true,73");
+}

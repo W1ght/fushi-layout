@@ -72,7 +72,7 @@ impl EngineLayout {
             scale: axes.scale,
             glyph_metrics: glyph_metrics::backend(),
             package: None,
-            pointers: Default::default(),
+            pointers: crate::style::Pointers::file_input(),
             memo: Arc::new(Mutex::new(Vec::new())),
         }
     }

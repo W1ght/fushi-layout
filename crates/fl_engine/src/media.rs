@@ -45,7 +45,28 @@ pub struct Pointers {
     hover: bool,
 }
 
+thread_local! {
+    static FILE_POINTERS: std::cell::Cell<Pointers> = const { std::cell::Cell::new(Pointers::NONE) };
+}
+
 impl Pointers {
+    /// 为当前线程的文件渲染提供输入设备。嵌套调用和异常退出后恢复前值，
+    /// 包宿主仍以各自 View 提供的能力为准。脚本布局对象在创建时复制本次设置。
+    pub fn with_file_input<T>(self, render: impl FnOnce() -> T) -> T {
+        struct Restore(Pointers);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FILE_POINTERS.set(self.0);
+            }
+        }
+        let _restore = Restore(FILE_POINTERS.replace(self));
+        render()
+    }
+
+    pub(crate) fn file_input() -> Self {
+        FILE_POINTERS.get()
+    }
+
     pub const NONE: Self = Self {
         primary: None,
         fine: false,

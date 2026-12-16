@@ -19,6 +19,14 @@ node crates/fl_engine/scripts/conformance.mjs --chrome <chrome> --full --jobs 4 
 - 输出目录由 `--results` 的父目录决定。汇总表在 `engine-summary.md`，逐项结果在 `engine-checks.json`，含各层、组别、用例、组合、像素差和引擎错误。L1 按格子的统计沿用 `fl-conformance batch`，不把交互步和引擎回归重复计入格子。`engine-batch-report.json` 可查明细。
 - 退出码 0 表示选定范围通过，1 表示有差异，2 表示工具、输入或引擎出错。只有宿主、全部矩阵和三层检查均满足[切换门槛](../../GOVERNANCE.md)才能替换 WebView。
 
+### 重放指针与悬停能力
+
+`conformance.mjs` 在提取参考时给 Chromium 提取器传入 `--record-pointers`。提取器设置视口与 DPR 后，在导航到用例前读取 `pointer`、`hover`、`any-pointer` 和 `any-hover`。只记录能重现这些媒体查询的能力组合，不保存设备标识。主语料与回归语料各自保存 `input/<组合编号>.pointers`，复用或分片合并参考时要一起保留。组合内不同页面、主语料与回归语料之间的能力必须一致。采集失败、记录矛盾或部分缺失时报错。
+
+`--skip-extract` 复用完全没有记录的旧参考时发出警告，按原来的无设备环境执行。逐组合的记录写入 `engine-checks.json` 的 `scope.pointers`，其中 `null` 表示旧参考缺记录，`none` 表示实测无指针。这些记录不改动 `fl-tree/2` 和矩阵编号。
+
+单页重放可给 `fl-engine` 传 `--pointers fine_hover`（鼠标）、`--pointers coarse,fine_hover`（触摸优先并有可悬停的精细指针）或 `--pointers none`。支持 `fine`、`fine_hover`、`coarse`、`coarse_hover`，以逗号分隔，第一项决定主指针。未指定时默认无设备，每条批处理命令重新设置。页面样式、主框架脚本同步布局和 `matchMedia` 共用本次设置，字体度量后端独立选择。子框架脚本仍没有独立视口的同步布局提供方。
+
 ### 分开保存不同平台的对照产物
 
 在同一提交上复用已生成的参考时，给每轮指定独立目录。比如已经准备好两套参考和同版断字词典时，可依次执行
