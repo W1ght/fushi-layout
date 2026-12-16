@@ -1,0 +1,179 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:ui';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi_layout/flow.dart';
+import 'package:fushi_layout/spine.dart';
+import 'package:fushi_layout/session.dart';
+import 'package:fushi_layout/preview_transport.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final root = Directory.current.parent.parent.parent.path;
+  final exe = Platform.environment['FL_TEST_EXE'] ??
+      '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}';
+  Future<FlTransport> open(FlSpineItem item) => PreviewTransport.start(
+      executable: exe,
+      read: (kind, key, limit) async {
+        if (kind != 'font' || key != 'a.woff') return null;
+        return File('$root/crates/fl_engine/tests/corpus/assets/ahem.woff')
+            .readAsBytes();
+      });
+  FlChapterSource body(int n) {
+    const head =
+        '<!doctype html><html data-fl-flow="neutral"><style>@font-face{font-family:A;src:url(a.woff)}body{font-family:A;margin:0}p{margin:0;line-height:2}</style><body>';
+    return (html: head + '<p>word</p>' * n, units: n, entry: null);
+  }
+
+  test('邻章预取挂起时本章仍可滚动，重复请求只加载一次', () async {
+    final gate = Completer<void>();
+    int requested = 0;
+    final reader = FlFlowReader(
+        spine: FlSpine(const [
+          FlSpineItem('one', 'one.html'),
+          FlSpineItem('two', 'two.html')
+        ]),
+        settings: const FlSettings(size: Size(160, 160), fontSize: 16),
+        connect: open,
+        load: (item, v) async {
+          if (item.key == 'two') {
+            requested++;
+            await gate.future;
+          }
+          return body(10);
+        });
+    addTearDown(reader.close);
+    await reader.open();
+    final pending = reader.prepareNeighbor(true);
+    final also = reader.prepareNeighbor(true);
+    try {
+      final inside =
+          await reader.scrollBy(32).timeout(const Duration(seconds: 5));
+      expect(inside.offset, 32);
+      expect(inside.section, 0);
+      expect(requested, 1);
+    } finally {
+      gate.complete();
+    }
+    await Future.wait([pending, also]);
+    final joined = await reader.scrollBy(160);
+    expect(joined.slices.length, 2);
+    expect(requested, 1);
+  });
+  test('手动进入短非线性末章后仍能重开，普通顺读不含该章', () async {
+    final reader = FlFlowReader(
+        spine: FlSpine(const [
+          FlSpineItem('one', 'one.html'),
+          FlSpineItem('note', 'note.html', linear: false)
+        ]),
+        settings: const FlSettings(size: Size(160, 160), fontSize: 16),
+        connect: open,
+        load: (item, v) async => body(item.linear ? 10 : 2));
+    addTearDown(reader.close);
+    final note = await reader.open(section: 1);
+    expect(note.section, 1);
+    expect(note.slices.map((s) => s.section), [0, 1]);
+    final mark = (await reader.bookmark(note))!;
+    await reader.open(section: 0);
+    expect((await reader.scrollBy(160)).atEnd, true);
+    expect(reader.current!.slices.length, 1);
+    expect((await reader.open(bookmark: mark)).section, 1);
+  });
+
+  for (final mode in ['horizontal-tb', 'vertical-rl', 'vertical-lr']) {
+    test('两章共同可见、24px 迟滞、跨缝点击、卸载与恢复 $mode', () async {
+      final spine = FlSpine(const [
+        FlSpineItem('one', 'one.xhtml'),
+        FlSpineItem('note', 'note.xhtml', linear: false),
+        FlSpineItem('two', 'two.xhtml'),
+        FlSpineItem('three', 'three.xhtml'),
+        FlSpineItem('four', 'four.xhtml')
+      ]);
+      final loads = <String>[];
+      final reader = FlFlowReader(
+          spine: spine,
+          settings:
+              FlSettings(size: const Size(160, 160), fontSize: 16, mode: mode),
+          connect: open,
+          load: (item, v) async {
+            loads.add(item.key);
+            return body(10);
+          });
+      addTearDown(reader.close);
+      final first = await reader.open();
+      expect(first.atStart, true);
+      expect(first.atEnd, false);
+      await reader.prepareNeighbor(true);
+      expect(reader.current, same(first));
+      await reader.scrollBy(160);
+      final near = await reader.scrollBy(103);
+      expect(near.section, 0);
+      expect(near.slices.map((s) => s.section), [0, 2]);
+      expect(near.slices.first.end, 57);
+      expect(near.slices.last.start, 57);
+      expect(near.sequence, 0);
+      expect((await reader.reading(near, section: 2)).end, 3);
+      final crossed = await reader.scrollBy(1);
+      expect(crossed.section, 2);
+      expect(crossed.sequence, 1);
+      expect(crossed.slices.first.end, 56);
+      await expectLater(reader.reading(near), throwsStateError);
+      final mark = (await reader.bookmark(crossed))!;
+      expect(mark.anchor.chapter, 'two');
+      expect(mark.anchor.unit, 0);
+      final back = await reader.scrollBy(-47);
+      expect(back.section, 2);
+      expect(back.sequence, 1);
+      final returned = await reader.scrollBy(-1);
+      expect(returned.section, 0);
+      expect(returned.sequence, 2);
+      expect(loads, ['one', 'two']);
+      final next = returned.slices.last;
+      final local = mode == 'horizontal-tb'
+          ? const Offset(8, 16)
+          : Offset(mode == 'vertical-rl' ? 144 : 16, 8);
+      final hit = await reader.tap(returned, local + next.shift);
+      expect(hit!.mark.anchor?.chapter, 'two');
+      expect(reader.current!.section, 2);
+      expect(reader.current!.sequence, 3);
+      expect(reader.current!.slices, same(returned.slices));
+      await expectLater(reader.tap(returned, local), throwsStateError);
+      for (int i = 0; i < 8; i++) {
+        await reader.scrollBy(160);
+      }
+      expect(reader.current!.atEnd, true);
+      expect(reader.current!.section, 4);
+      final restored = await reader.open(bookmark: mark);
+      expect(restored.section, 2);
+      expect(restored.slices.map((s) => s.section), [0, 2]);
+      expect(restored.active.shift, crossed.active.shift);
+      expect((await reader.bookmark(restored))!.anchor.toJson(),
+          mark.anchor.toJson());
+      expect(loads.where((v) => v == 'two').length, 2);
+      expect(loads.contains('note'), false);
+    });
+  }
+  test('短章不补一屏空白，损坏邻章不修改旧文档或进度', () async {
+    final reader = FlFlowReader(
+        spine:
+            FlSpine([for (int i = 0; i < 6; i++) FlSpineItem('$i', '$i.html')]),
+        settings: const FlSettings(size: Size(160, 160), fontSize: 16),
+        connect: open,
+        load: (item, v) async {
+          if (item.key == '5') throw StateError('章损坏');
+          return body(2);
+        });
+    addTearDown(reader.close);
+    final initial = await reader.open();
+    expect(initial.slices.length, 3);
+    expect(initial.slices.map((s) => s.start), [0, 64, 128]);
+    final before = await reader.scrollBy(160);
+    expect(before.slices.map((s) => s.section), [2, 3, 4]);
+    expect(before.section, 3);
+    await expectLater(reader.scrollBy(1), throwsStateError);
+    expect(reader.current, same(before));
+    expect(
+        (await reader.tap(before, const Offset(8, 16)))!.mark.anchor!.chapter,
+        '2');
+  });
+}

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:fushi_layout/spine.dart';
+import 'package:fushi_layout/flow.dart';
 import 'package:fushi_layout/session.dart';
 import 'package:fushi_layout/spread.dart';
 
@@ -45,17 +46,20 @@ final _spine = FlSpine(const [
   FlSpineItem('station/note', 'notes.xhtml', linear: false),
   FlSpineItem('station/2', 'clock.xhtml'),
 ]);
-Future<FlChapterSource> _source(FlSpineItem item, FlSettings settings) async {
+Future<FlChapterSource> _source(FlSpineItem item, FlSettings settings,
+    {bool continuous = false}) async {
   final i = _spine.section(item.key);
   final title = _titles[i];
   final paragraphs = _texts[i];
   final units =
       title.length + paragraphs.join().replaceAll(RegExp('[，。]'), '').length;
-  final heading = i == 0 ? '<a href="notes.xhtml#history">$title</a>' : title;
+  final heading = i == 0 && !continuous
+      ? '<a href="notes.xhtml#history">$title</a>'
+      : title;
   final html =
       '''<!doctype html><html lang="zh-CN" data-fl-flow="neutral"><meta charset="utf-8">
 <link rel="stylesheet" href="fonts.css"><style>
-@page{margin:28px}body{margin:0;color:#25302c;background:#fffdf5;font-family:var(--fl-font-han-simplified);line-height:1.8}
+@page{margin:28px}body{margin:0;${continuous ? 'box-sizing:border-box;padding:18px;' : ''}color:#25302c;background:#fffdf5;font-family:var(--fl-font-han-simplified);line-height:1.8}
 h1{font-size:1.4em;color:#276650}a{color:inherit}p{margin:0 0 .75em;text-indent:2em}
 </style><body><h1 id="history">$heading</h1>${paragraphs.map((p) => '<p>$p</p>').join()}</body></html>''';
   return (html: html, units: units, entry: null);
@@ -238,6 +242,15 @@ class _PageDemoState extends State<PageDemo> {
         appBar: AppBar(
             title: Text(section == null ? '原生分页' : _titles[section]),
             actions: [
+              IconButton(
+                  tooltip: '连续阅读',
+                  icon: const Icon(Icons.unfold_more),
+                  onPressed: locked
+                      ? null
+                      : () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                              builder: (_) =>
+                                  FlowDemo(connect: widget.connect)))),
               if (reader.canGoBack)
                 TextButton(
                     onPressed: locked ? null : () => showPage(0, back: true),
@@ -321,6 +334,225 @@ class _PageDemoState extends State<PageDemo> {
                 onPressed: busy || !reader.canTurn(true)
                     ? null
                     : () => showPage(0, turn: true),
+                child: const Text('下一屏')),
+          ])
+        ])));
+  }
+}
+
+/// 连续阅读试验使用独立会话，关闭后返回未改变的分页视图。
+class FlowDemo extends StatefulWidget {
+  const FlowDemo({super.key, required this.connect});
+  final Future<FlTransport> Function() connect;
+  @override
+  State<FlowDemo> createState() => _FlowDemoState();
+}
+
+class _FlowDemoState extends State<FlowDemo> {
+  FlFlowReader? reader;
+  FlFlowViewport? view;
+  FlFlowHit? hit;
+  FlFlowBookmark? saved;
+  bool busy = false;
+  double pending = 0;
+  String status = '';
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(open(false));
+  }
+
+  @override
+  void dispose() {
+    pending = 0;
+    unawaited(reader?.close());
+    super.dispose();
+  }
+
+  Future<void> open(bool vertical) async {
+    if (busy) return;
+    setState(() {
+      busy = true;
+      status = '';
+    });
+    final old = reader;
+    final candidate = FlFlowReader(
+        spine: _spine,
+        settings: FlSettings(
+            size: const Size(390, 510),
+            dpr: 1.5,
+            fontSize: 18,
+            mode: vertical ? 'vertical-rl' : 'horizontal-tb'),
+        connect: (_) => widget.connect(),
+        load: (item, settings) => _source(item, settings, continuous: true));
+    try {
+      final place = old == null ? null : await old.bookmark(view!);
+      final next =
+          await candidate.open(section: view?.section, bookmark: place);
+      if (!mounted) {
+        await candidate.close();
+        return;
+      }
+      setState(() {
+        reader = candidate;
+        view = next;
+        hit = null;
+      });
+      unawaited(old?.close());
+      unawaited(candidate.prepareNeighbor(true).catchError((Object e) {
+        if (mounted) debugPrint('连续邻章预取失败');
+      }));
+    } catch (e) {
+      await candidate.close();
+      if (mounted)
+        setState(() {
+          status = '打开失败，请重新加载';
+        });
+    } finally {
+      if (mounted)
+        setState(() {
+          busy = false;
+        });
+    }
+  }
+
+  bool moving = false;
+  void scroll(double delta) {
+    if (busy || delta == 0 || reader == null) return;
+    pending += delta;
+    if (!moving) unawaited(drain());
+  }
+
+  Future<void> drain() async {
+    setState(() {
+      moving = true;
+      status = '';
+    });
+    final r = reader!;
+    try {
+      while (mounted && pending != 0) {
+        final delta = pending.clamp(-r.extent, r.extent).toDouble();
+        pending -= delta;
+        final next = await r.scrollBy(delta);
+        if (!mounted) return;
+        if (identical(next, view)) {
+          pending = 0;
+          break;
+        }
+        setState(() {
+          view = next;
+          hit = null;
+        });
+      }
+    } catch (e) {
+      pending = 0;
+      if (mounted)
+        setState(() {
+          view = r.current;
+          status = '滚动失败，保留原位';
+        });
+    } finally {
+      if (mounted)
+        setState(() {
+          moving = false;
+        });
+    }
+  }
+
+  Future<void> act({Offset? tap, bool restore = false}) async {
+    if (busy || moving || view == null) return;
+    setState(() {
+      busy = true;
+      status = '';
+    });
+    final r = reader!;
+    try {
+      if (tap != null) {
+        final pick = await r.tap(view!, tap);
+        if (mounted)
+          setState(() {
+            view = r.current;
+            hit = pick;
+          });
+      } else if (restore) {
+        final next = await r.open(bookmark: saved!);
+        if (mounted)
+          setState(() {
+            view = next;
+            hit = null;
+          });
+      } else {
+        final mark = await r.bookmark(view!);
+        if (mounted)
+          setState(() {
+            if (mark != null) saved = mark;
+            status = mark == null ? '当前没有文字锚点' : '已保存本次会话书签';
+          });
+      }
+    } catch (e) {
+      if (mounted)
+        setState(() {
+          view = r.current;
+          status = '当前位置不可用';
+        });
+    } finally {
+      if (mounted)
+        setState(() {
+          busy = false;
+        });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final r = reader;
+    final v = view;
+    final locked = busy || moving || r == null || v == null;
+    return Scaffold(
+        backgroundColor: const Color(0xffe2e7e2),
+        appBar: AppBar(title: Text(v == null ? '连续阅读' : _titles[v.section])),
+        body: SafeArea(
+            child: Column(children: [
+          Wrap(alignment: WrapAlignment.center, children: [
+            TextButton(
+                onPressed: locked ? null : () => open(!r.vertical),
+                child: Text(r?.vertical == true ? '切到横排' : '切到竖排')),
+            TextButton(
+                onPressed: locked ? null : () => act(),
+                child: const Text('存书签')),
+            TextButton(
+                onPressed:
+                    locked || saved == null ? null : () => act(restore: true),
+                child: const Text('回书签')),
+          ]),
+          Expanded(
+              child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: r == null || v == null
+                      ? Center(
+                          child: busy
+                              ? const CircularProgressIndicator()
+                              : TextButton(
+                                  onPressed: () => open(false),
+                                  child: const Text('重新加载')))
+                      : FlFlowView(
+                          reader: r,
+                          viewport: v,
+                          onScroll: scroll,
+                          onTap: (p) => act(tap: p),
+                          hit: hit))),
+          Text(status.isEmpty
+              ? (v?.slices.length == 2 ? '两章同屏 · 点按可切换章节' : '拖动或滚轮阅读 · 点按选句')
+              : status),
+          Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+            TextButton(
+                onPressed:
+                    locked || v.atStart ? null : () => scroll(-r.extent * .8),
+                child: const Text('上一屏')),
+            TextButton(
+                onPressed:
+                    locked || v.atEnd ? null : () => scroll(r.extent * .8),
                 child: const Text('下一屏')),
           ])
         ])));

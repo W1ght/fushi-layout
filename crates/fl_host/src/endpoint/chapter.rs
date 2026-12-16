@@ -332,23 +332,81 @@ impl Endpoint {
         Ok(reply)
     }
 
-    pub(super) fn reading_window(&self, version: Version) -> Result<Reply, Error> {
+    /// 连续拼接以逻辑块轴为准。可滚动章使用真实范围，短章取正文盒的末边，
+    /// 避免按整屏补白。无内容的章保留一个视口，不产生零长度的换章循环。
+    pub(super) fn chapter_extent(&self, version: Version) -> Result<Reply, Error> {
         let doc = self.session.current(version)?;
         let index = doc.chapter.as_ref().ok_or(Error::InvalidRequest)?;
         let s = &doc.snapshot;
-        let (scroll, extent, padding, at_end) = axis(s);
+        let extent = Self::logical_extent(s);
+        Ok(Reply {
+            metadata: json!({"document":version.document,"revision":version.revision,"chapter":index.key,"extent":extent}),
+            png: Vec::new(),
+        })
+    }
+
+    fn logical_extent(s: &Snapshot) -> f64 {
+        let (scroll, viewport, _, _) = axis(s);
+        let [[min_x, max_x], [_, max_y]] = s.layout.script_geometry.viewport_scroll_range;
+        let mode = s.view.writing_mode.as_str();
+        let limit = match mode {
+            "vertical-rl" => -min_x,
+            "vertical-lr" => max_x,
+            _ => max_y,
+        };
+        let body = s
+            .layout
+            .layout_dump
+            .root
+            .children
+            .iter()
+            .find(|n| n.tag == "body");
+        let natural = body
+            .map(|b| {
+                let r = b.rect;
+                scroll
+                    + match mode {
+                        "vertical-rl" => s.view.width - r.x,
+                        "vertical-lr" => r.x + r.width,
+                        _ => r.y + r.height,
+                    }
+            })
+            .unwrap_or(viewport);
+        if limit > 0. {
+            viewport + limit
+        } else if natural.is_finite() && natural > 0. {
+            natural.min(viewport)
+        } else {
+            viewport
+        }
+    }
+
+    pub(super) fn reading_window(
+        &self,
+        version: Version,
+        visible: Option<[f64; 2]>,
+    ) -> Result<Reply, Error> {
+        let doc = self.session.current(version)?;
+        let index = doc.chapter.as_ref().ok_or(Error::InvalidRequest)?;
+        let s = &doc.snapshot;
+        let (scroll, extent, padding, at_edge) = axis(s);
+        let [from, to] = visible.unwrap_or([0., extent]);
+        if !(0. ..extent).contains(&from) || !to.is_finite() || to > extent || to <= from {
+            return Err(Error::InvalidRange);
+        }
+        let at_end = at_edge && to >= (Self::logical_extent(s) - scroll).min(extent) - 1.;
         let g = index.geometry(s);
         let total = index.units.len();
         let mut metadata = json!({"document":version.document,"revision":version.revision,"chapter":index.key,"total":total,"at_end":at_end});
         // 纯媒体章不发明文字锚。物理章末可以单独用于完成判定。
-        let read = if at_end { total } else { g.before(scroll) };
-        let end = if at_end {
+        let read = if at_end {
             total
         } else {
-            g.before(scroll + extent)
+            g.before(scroll + from)
         };
+        let end = if at_end { total } else { g.before(scroll + to) };
         // 首边的光标采样包含正文内边距，进度分子则以实际视口边为准。
-        let probe = scroll + padding + 2.;
+        let probe = scroll + from.max(padding) + 2.;
         let pos = g.caret_edges.partition_point(|&far| far <= probe);
         let start = g
             .edges
@@ -361,7 +419,14 @@ impl Endpoint {
             Some(i) => {
                 let span = index.span(s, i)?;
                 if span.rects.iter().any(|r| {
-                    r.width > 0.
+                    let (a, b) = match s.view.writing_mode.as_str() {
+                        "vertical-rl" => (s.view.width - r.x - r.width, s.view.width - r.x),
+                        "vertical-lr" => (r.x, r.x + r.width),
+                        _ => (r.y, r.y + r.height),
+                    };
+                    b > from
+                        && a < to
+                        && r.width > 0.
                         && r.height > 0.
                         && r.x < s.view.width
                         && r.y < s.view.height

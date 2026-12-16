@@ -646,3 +646,51 @@ fn native_split_paragraph_does_not_cover_another_page_fragment() {
         );
     }
 }
+
+#[test]
+fn clipped_reading_window_counts_only_visible_chapter_slice() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(&mut host, chapter(&"<p>word</p>".repeat(10), 10)).unwrap();
+    let extent = call(
+        &mut host,
+        json!({"op":"chapter_extent","version":version(&page)}),
+    )
+    .unwrap();
+    assert_eq!(extent.metadata["extent"], 320.);
+    let read = |host: &mut Endpoint, p: &Reply, a: f64, b: f64| {
+        call(
+            host,
+            json!({"op":"reading_window","version":version(p),"visible":[a,b]}),
+        )
+    };
+    let slice = read(&mut host, &page, 32., 96.).unwrap();
+    assert_eq!(slice.metadata["read"], 1);
+    assert_eq!(slice.metadata["point"]["unit"], 1);
+    assert_eq!(slice.metadata["end"], 3);
+    assert_eq!(slice.metadata["at_end"], false);
+    for (a, b) in [(-1., 10.), (2., 2.), (12., 3.), (0., 151.)] {
+        assert!(matches!(
+            read(&mut host, &page, a, b),
+            Err(Error::InvalidRange)
+        ));
+    }
+    let tail = scroll(&mut host, &page, 170.);
+    let cut = read(&mut host, &tail, 0., 54.).unwrap();
+    assert_eq!(cut.metadata["at_end"], false);
+    assert_eq!(cut.metadata["end"], 7);
+    let short = call(&mut host, chapter("<p>one</p><p>two</p>", 2)).unwrap();
+    let extent = call(
+        &mut host,
+        json!({"op":"chapter_extent","version":version(&short)}),
+    )
+    .unwrap();
+    assert_eq!(extent.metadata["extent"], 64.);
+    assert_eq!(
+        read(&mut host, &short, 0., 64.).unwrap().metadata["at_end"],
+        true
+    );
+    assert_eq!(
+        read(&mut host, &short, 0., 32.).unwrap().metadata["read"],
+        0
+    );
+}

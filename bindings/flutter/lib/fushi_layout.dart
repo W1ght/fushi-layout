@@ -262,43 +262,58 @@ class _FlViewState extends State<FlView> {
             transformationController: _controller,
             minScale: 1,
             maxScale: 5,
-            child: SizedBox.fromSize(
-                size: page.size,
-                child: ClipRect(
-                    child: Stack(fit: StackFit.expand, children: [
-                  RepaintBoundary(
-                      child: RawImage(
-                          image: page.image,
-                          scale: page.dpr,
-                          fit: BoxFit.none,
-                          alignment: Alignment.topLeft,
-                          filterQuality: FilterQuality.low)),
-                  if (overlay != null)
-                    IgnorePointer(
-                        child:
-                            CustomPaint(painter: _HighlightPainter(overlay))),
-                  for (final (int i, FlReadingNode node)
-                      in page.semantics.indexed)
-                    Positioned.fromRect(
-                        rect: node.bounds,
-                        child: Semantics(
-                          container: true,
-                          sortKey: OrdinalSortKey(i.toDouble()),
-                          label: node.label,
-                          headingLevel:
-                              node.role == 'heading' ? node.level : null,
-                          link: node.role == 'link',
-                          image: node.role == 'image',
-                          onTap: node.role == 'link' &&
-                                  widget.onActivateLink != null
-                              ? () => widget.onActivateLink!(
-                                  page.version, node.path)
-                              : null,
-                          child: const SizedBox.expand(),
-                        )),
-                ]))),
+            child: FlRasterSurface(
+                raster: page,
+                overlay: overlay,
+                onActivateLink: widget.onActivateLink),
           )),
     );
+  }
+}
+
+/// 不安装手势或缩放的位图、语义与选区表面，供连续跨章视口和单章视图共用。
+class FlRasterSurface extends StatelessWidget {
+  const FlRasterSurface(
+      {super.key, required this.raster, this.overlay, this.onActivateLink});
+  final FlRaster raster;
+  final FlOverlay? overlay;
+  final void Function(FlVersion version, String path)? onActivateLink;
+  @override
+  Widget build(BuildContext context) {
+    final page = raster;
+    final overlay = this.overlay;
+    if (overlay != null && overlay.version != page.version)
+      throw StateError('高亮与帧的版本不同');
+    return SizedBox.fromSize(
+        size: page.size,
+        child: ClipRect(
+            child: Stack(fit: StackFit.expand, children: [
+          RepaintBoundary(
+              child: RawImage(
+                  image: page.image,
+                  scale: page.dpr,
+                  fit: BoxFit.none,
+                  alignment: Alignment.topLeft,
+                  filterQuality: FilterQuality.low)),
+          if (overlay != null)
+            IgnorePointer(
+                child: CustomPaint(painter: _HighlightPainter(overlay))),
+          for (final (int i, FlReadingNode node) in page.semantics.indexed)
+            Positioned.fromRect(
+                rect: node.bounds,
+                child: Semantics(
+                  container: true,
+                  sortKey: OrdinalSortKey(i.toDouble()),
+                  label: node.label,
+                  headingLevel: node.role == 'heading' ? node.level : null,
+                  link: node.role == 'link',
+                  image: node.role == 'image',
+                  onTap: node.role == 'link' && onActivateLink != null
+                      ? () => onActivateLink!(page.version, node.path)
+                      : null,
+                  child: const SizedBox.expand(),
+                )),
+        ])));
   }
 }
 

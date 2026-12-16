@@ -120,6 +120,12 @@ flutter test --no-pub -r expanded tool/spine_w3c_test.dart
 
 用例只核验书脊导航。默认版式的视觉要求、完整阅读系统规范、移动真机与书库接入仍需独立测试。锁定上游许可和版本见 [epub-tests.json](../../corpus/epub/epub-tests.json)。
 
+## 连续跨章交互
+
+使用与上文相同的两本原创书和 FL_READER_CASES，从 bindings/flutter/example 运行 `flutter test --no-pub -r expanded tool/flow_test.dart tool/flow_epub_test.dart tool/flow_widget_test.dart`。连续拼接在独立输入中调整宿主的短章最小高度和非末章留白，保留原始参考。两边分别核对学习单位、视口裁切、章界点击、活动章序号和恢复后的偏移。另以固定字体覆盖三个书写方向、短章同屏、非线性引用、迟到预取、过期输入和损坏邻章。
+
+Fushi 参考行为可用其检出中的 `tool/reader_pitch_headless/continuous_seamless_chapters_probe.mjs` 和指定的 puppeteer-core 执行。CHROME_PATH 指向本机 Chromium，FUSHI_ENGINE_JS 指向原始导出批次 host 目录的 engine-windows-continuous.js。该探针有独立用书与交互序列，单独报告，不能作为新宿主同一事件轨迹的逐帧对照结果。
+
 ## 原生分页验收草案
 
 本节梳理 [#44](https://github.com/hajisensai/fushi-layout/issues/44) 的行为约束。下表的输出是测试要求，尚未更改公共转储契约。断点规则、引擎实现与对照方式的完整规范见 [docs/pagination.md](../../../docs/pagination.md)。

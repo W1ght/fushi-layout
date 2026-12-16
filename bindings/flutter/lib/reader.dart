@@ -6,7 +6,15 @@ const String fushiNativePageCss = 'body::after { content: none !important; }';
 
 /// 已装配的 Fushi 静态连续章节可用此入口生成独立分页输入。
 /// 仅接受宿主自己生成的净化文档，不对任意书籍 HTML 做替换。
-String fushiNativePageDocument(String continuousHtml) {
+String fushiNativePageDocument(String continuousHtml) =>
+    _appendReaderStyle(continuousHtml, fushiNativePageCss);
+
+/// 章节由独立会话拼接时，仅在书末保留惯性滚动空间。短章按正文实际高度衔接。
+String fushiJoinedDocument(String continuousHtml, {required bool last}) =>
+    _appendReaderStyle(continuousHtml,
+        "body { min-height: 0 !important; }\n${last ? '' : fushiNativePageCss}");
+
+String _appendReaderStyle(String continuousHtml, String css) {
   const marker = '<style id="fushi-reader-style">';
   if (marker.allMatches(continuousHtml).length != 1) {
     throw const FormatException('缺少唯一的阅读器宿主样式');
@@ -17,5 +25,5 @@ String fushiNativePageDocument(String continuousHtml) {
       !continuousHtml.substring(start, end).contains('body::after')) {
     throw const FormatException('非连续阅读器样式');
   }
-  return continuousHtml.replaceRange(end, end, '\n$fushiNativePageCss\n');
+  return continuousHtml.replaceRange(end, end, '\n$css\n');
 }

@@ -94,8 +94,12 @@ enum Request {
         version: Version,
         target: chapter::pages::Target,
     },
+    ChapterExtent {
+        version: Version,
+    },
     ReadingWindow {
         version: Version,
+        visible: Option<[f64; 2]>,
     },
     FirstVisibleUnit {
         version: Version,
@@ -278,7 +282,8 @@ impl Endpoint {
                 focus,
             } => self.page_pick(version, page, origin, focus),
             Request::NativePage { version, target } => self.native_page(version, target),
-            Request::ReadingWindow { version } => self.reading_window(version),
+            Request::ChapterExtent { version } => self.chapter_extent(version),
+            Request::ReadingWindow { version, visible } => self.reading_window(version, visible),
             Request::FirstVisibleUnit { version } => self.first_visible_unit(version),
             Request::ChapterPoints { version, offsets } => self.chapter_points(version, &offsets),
             Request::RestoreProgress {

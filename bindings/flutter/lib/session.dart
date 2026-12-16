@@ -380,13 +380,35 @@ final class FlSession {
         }
       });
 
+  /// 章内逻辑块轴长度。短章可能小于视口。
+  Future<double> chapterExtent(FlRaster page) => _serial(() async {
+        final c = _chapter;
+        if (c == null || c.document != page.version.document)
+          throw StateError('当前帧不属于静态章节');
+        final data = await _send(
+            {'op': 'chapter_extent', 'version': _version(page.version)});
+        final n = data['extent'];
+        if (_readVersion(data) != page.version ||
+            data['chapter'] != c.key ||
+            n is! num ||
+            !n.isFinite ||
+            n <= 0) throw const FormatException('章节长度无效');
+        return n.toDouble();
+      });
+
   /// 精确位置、持久化进度和可见区间终点来自同一帧，彼此不能替代。
-  Future<FlReadingWindow> readingWindow(FlRaster page) => _serial(() async {
+  /// visible 是当前位图沿阅读方向实际显示的半开区间。
+  Future<FlReadingWindow> readingWindow(FlRaster page,
+          {({double start, double end})? visible}) =>
+      _serial(() async {
         final chapter = _chapter;
         if (chapter == null || chapter.document != page.version.document)
           throw StateError('当前帧不属于静态章节');
-        final data = await _send(
-            {'op': 'reading_window', 'version': _version(page.version)});
+        final data = await _send({
+          'op': 'reading_window',
+          'version': _version(page.version),
+          if (visible != null) 'visible': [visible.start, visible.end]
+        });
         if (_readVersion(data) != page.version ||
             data['chapter'] != chapter.key) throw StateError('过期的阅读区间');
         if (data
