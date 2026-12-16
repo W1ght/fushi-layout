@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { needsDeterminism } from './determinism_paths.mjs';
 
 test('引擎相关路径触发确定性矩阵', () => {
-  for (const f of ['crates/fl_engine/src/lib.rs', 'crates/fl_engine/tests/corpus/a.html', 'crates/fl_engine/scripts/determinism_dump.mjs',
+  for (const f of ['bindings/flutter/android_preview/abis.json', 'bindings/flutter/android_preview/verify.py',
+    'bindings/flutter/android_preview/test_verify.py', 'bindings/flutter/android_preview/smoke.py', 'crates/fl_engine/src/lib.rs', 'crates/fl_engine/tests/corpus/a.html', 'crates/fl_engine/scripts/determinism_dump.mjs',
     'third_party/tiny-skia/src/lib.rs', 'Cargo.lock', 'Cargo.toml', 'clippy.toml', '.gitattributes', 'conformance/corpus/smoke/lao/basic.html',
     'conformance/fonts/fonts.json', 'conformance/matrix.toml', '.github/workflows/ci.yml']) {
     assert.ok(needsDeterminism([f]), f);

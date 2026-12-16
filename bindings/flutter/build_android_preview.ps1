@@ -1,4 +1,4 @@
-# Windows 上构建 Android 64 位双架构调试预览，专用于阅读器联调。
+# Windows 上构建 Android 三架构调试预览，专用于阅读器联调。
 [CmdletBinding()]
 param(
     [string] $Flutter = 'flutter',
@@ -15,14 +15,17 @@ function Assert-AndroidPreviewStep([string]$Step) {
 $previous = @{}
 Push-Location $root
 try {
-    foreach ($arch in 'x86_64', 'aarch64') {
-        $target = "$arch-linux-android"
-        $suffix = "${arch}_linux_android"
+    $abis = Get-Content -LiteralPath "$PSScriptRoot/android_preview/abis.json" -Raw -Encoding utf8 | ConvertFrom-Json
+    $platforms = ($abis | Where-Object { $_.flutter } | ForEach-Object { $_.flutter }) -join ','
+    foreach ($abi in $abis) {
+        $target = $abi.rust
+        $prefix = $abi.clang
+        $suffix = $target.Replace('-', '_')
         $variables = @{
-            "CC_$suffix" = "$bin/${target}26-clang.cmd"
-            "CXX_$suffix" = "$bin/${target}26-clang++.cmd"
+            "CC_$suffix" = "$bin/${prefix}26-clang.cmd"
+            "CXX_$suffix" = "$bin/${prefix}26-clang++.cmd"
             "AR_$suffix" = "$bin/llvm-ar.exe"
-            "CARGO_TARGET_$($suffix.ToUpperInvariant())_LINKER" = "$bin/${target}26-clang.cmd"
+            "CARGO_TARGET_$($suffix.ToUpperInvariant())_LINKER" = "$bin/${prefix}26-clang.cmd"
         }
         foreach ($name in $variables.Keys) {
             $previous[$name] = [Environment]::GetEnvironmentVariable($name)
@@ -30,6 +33,8 @@ try {
         }
         cargo build --locked --release -p fl_host --example fl_view_host --target $target --target-dir "$root/target" -j 2
         Assert-AndroidPreviewStep "构建 $target 宿主"
+        node crates/fl_engine/scripts/check_imports.mjs "$root/target/$target/release/examples/fl_view_host"
+        Assert-AndroidPreviewStep "检查 $target 宿主导入"
     }
     node conformance/fonts/fetch_fonts.mjs
     Assert-AndroidPreviewStep '准备锁定字体'
@@ -44,13 +49,15 @@ try {
         Assert-AndroidPreviewStep '准备 Flutter 依赖'
         Set-Location android
         if ($Offline) {
-            & .\gradlew.bat :app:assembleDebug --offline --no-daemon --max-workers=2 '-Ptarget-platform=android-arm64,android-x64'
+            & .\gradlew.bat :app:assembleDebug --offline --no-daemon --max-workers=2 "-Ptarget-platform=$platforms"
         } else {
-            & .\gradlew.bat :app:assembleDebug --no-daemon --max-workers=2 '-Ptarget-platform=android-arm64,android-x64'
+            & .\gradlew.bat :app:assembleDebug --no-daemon --max-workers=2 "-Ptarget-platform=$platforms"
         }
         Assert-AndroidPreviewStep '构建阅读器 APK'
     } finally { Pop-Location }
     $apk = Join-Path $project 'build/app/outputs/flutter-apk/app-debug.apk'
+    python bindings/flutter/android_preview/verify.py --apk $apk --out "$project/size-report.json"
+    Assert-AndroidPreviewStep '校验宿主、Flutter 架构和 APK 体积'
     Get-FileHash -LiteralPath $apk
     Write-Output $apk
 } finally {

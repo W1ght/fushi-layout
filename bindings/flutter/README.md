@@ -18,16 +18,22 @@
 
 ## Android 阅读器调试预览
 
-这是内置原创章节的独立 APK，默认单页，可切对开和连续阅读。它在应用的安装目录中启动随包的 Rust 预览宿主，沿用桌面消息协议。只读取 APK 内登记的字体与样式，不打开个人书架。未接入生产 C ABI 或移动端正式发布渠道。
+这是内置原创章节的独立 APK，默认单页，可切对开和连续阅读。Android 后台线程通过 ProcessBuilder 启动安装目录中的 Rust 预览宿主，沿用桌面消息协议。每个会话独立持有一个进程，关闭会话、通信超时或 Flutter 引擎解绑时释放。只读取 APK 内登记的字体与样式，不打开个人书架。未接入生产 C ABI 或移动端正式发布渠道。
 
-在 Windows 上使用 PowerShell 7、JDK 21、Python 3、Node、Flutter 3.50 模板、Android SDK 和 NDK 28.2.13676358。从仓库根目录执行以下命令，确保 ANDROID_HOME 指向 SDK。脚本使用当前 Rust 工具链、ARM64 和 x86_64 两个 Android 目标，仅在 target 下创建新工程。
+在 Windows 上使用 PowerShell 7、JDK 21、Python 3、Node、Flutter 3.50 模板、Android SDK 和 NDK 28.2.13676358。从仓库根目录执行以下命令，确保 ANDROID_HOME 指向 SDK。脚本使用当前 Rust 工具链和下列四个 Android 目标，仅在 target 下创建新工程。
 
 ```powershell
-rustup target add aarch64-linux-android x86_64-linux-android
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android
 ./bindings/flutter/build_android_preview.ps1 -Flutter <flutter.bat绝对路径>
 ```
 
-可用 -Ndk 指定 NDK 目录。-Offline 只让 pub 和 Gradle 使用本地缓存，首次构建仍需提前准备 Rust 依赖、SDK、锁定字体与许可。产物是调试签名 APK，最低 API 26。不提供 32 位库。该构建不改动 Fushi 主仓库。
+可用 -Ndk 指定 NDK 目录。-Offline 只让 pub 和 Gradle 使用本地缓存，首次构建仍需提前准备 Rust 依赖、SDK、锁定字体与许可。产物是调试签名 APK，最低 API 26。APK 包含 ARMv7、ARM64 和 x86_64。Flutter 3.50 模板不打包 32 位 x86，该目标单独构建和验证 Rust 宿主。该构建不改动 Fushi 主仓库。
+
+架构映射见 [abis.json](android_preview/abis.json)。生成工程内的 `size-report.json` 记录各宿主的字节数、SHA-256、加载段最小对齐和 APK 大小。可用 `python bindings/flutter/android_preview/verify.py --apk <APK路径>` 复核。已有 Android 确定性任务运行时会构建四个宿主，在 x86_64 模拟器执行宿主测试，上传 `android-host-checks`。本地可对支持目标 ABI 的测试模拟器执行以下命令，检查字体回调、分页、点击、链接和脚本滚动。转译运行不能替代 ARM 真机验收。
+
+```powershell
+python bindings/flutter/android_preview/smoke.py --serial <模拟器序列号> target/x86_64-linux-android/release/examples/fl_view_host
+```
 
 ## 阅读器语义和焦点
 

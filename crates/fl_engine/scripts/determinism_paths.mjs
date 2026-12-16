@@ -14,6 +14,7 @@ import { resolve } from 'node:path';
 
 /** 触发全矩阵的路径（POSIX 相对路径的正则）。 */
 export const ENGINE_PATHS = Object.freeze([
+  /^bindings\/flutter\/android_preview\/(abis\.json|verify\.py|test_verify\.py|smoke\.py)$/, // Android 原生宿主 CI
   /^crates\//, // 引擎、脚本运行时、对照工具，含 crates/fl_engine/tests/corpus 与 determinism 脚本
   /^third_party\//, // 内置 crate 与补丁
   /^Cargo\.(toml|lock)$/,

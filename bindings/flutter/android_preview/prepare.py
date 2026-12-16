@@ -1,4 +1,5 @@
 """从 Flutter 原生模板装配静态阅读器预览，只写 target 中的新工程。"""
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -22,10 +23,13 @@ def prepare(project: Path) -> None:
     shutil.copyfile(src / "example/lib/android_preview.dart", project / "lib/main.dart")
     activity = app / "src/main/kotlin/dev/fushilayout/fl_view_example/MainActivity.kt"
     shutil.copyfile(src / "android_preview/MainActivity.kt", activity)
-    for abi, target in [("x86_64", "x86_64"), ("arm64-v8a", "aarch64")]:
-        lib = app / "src/main/jniLibs" / abi
+    abis = json.loads(Path(__file__).with_name("abis.json").read_text(encoding="utf8"))
+    for row in abis:
+        if not row["flutter"]:
+            continue
+        lib = app / "src/main/jniLibs" / row["abi"]
         lib.mkdir(parents=True)
-        host = repo / f"target/{target}-linux-android/release/examples/fl_view_host"
+        host = repo / "target" / row["rust"] / "release/examples/fl_view_host"
         shutil.copyfile(host, lib / "libfl_view_host.so")
     for name in ["THIRD_PARTY_NOTICES", "LICENSE"]:
         shutil.copyfile(repo / name, project / name)
