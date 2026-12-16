@@ -574,3 +574,135 @@ impl Endpoint {
         })
     }
 }
+
+// 只投影请求页或视口的可见交集。文本按正文顺序返回一次，不能把未选中间隙复制进来。
+fn selection(
+    text: &crate::text::Text,
+    ranges: &[std::ops::Range<usize>],
+    b: fl_tree::Rect,
+    paged: bool,
+    ruby: bool,
+    backward: bool,
+) -> Result<Value, Error> {
+    if ranges.len() > 4096 {
+        return Err(Error::Exhausted);
+    }
+    let mut value = String::new();
+    let mut rects = Vec::new();
+    let mut offsets = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let lo = text.spans.partition_point(|s| s.range.end <= range.start);
+        let hi = text.spans.partition_point(|s| s.range.start < range.end);
+        let start = text.spans.get(lo).ok_or(Error::InvalidRange)?.byte_start;
+        let end = text
+            .spans
+            .get(hi)
+            .map_or(text.value.len(), |s| s.byte_start);
+        let part = text.value.get(start..end).ok_or(Error::InvalidRange)?;
+        if value.len() + part.len() > 65536 {
+            return Err(Error::Exhausted);
+        }
+        value.push_str(part);
+        offsets.push([range.start, range.end]);
+        for span in &text.spans[lo..hi] {
+            for r in &span.rects {
+                if paged && !crate::text::page_owns(b, r) {
+                    continue;
+                }
+                let x = (r.x - b.x).max(0.);
+                let y = (r.y - b.y).max(0.);
+                let w = (r.x + r.width - b.x).min(b.width) - x;
+                let h = (r.y + r.height - b.y).min(b.height) - y;
+                if w > 0. && h > 0. {
+                    if rects.len() >= 8192 {
+                        return Err(Error::Exhausted);
+                    }
+                    rects.push(fl_tree::Rect {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    });
+                }
+            }
+        }
+    }
+    Ok(json!({"text":value,"ruby":ruby,"backward":backward,"ranges":offsets,"rects":rects}))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Boundary {
+    Head,
+    Tail,
+    Point { x: f64, y: f64 },
+}
+
+impl Endpoint {
+    pub(super) fn flow_select(
+        &self,
+        version: Version,
+        origin: Boundary,
+        focus: Boundary,
+    ) -> Result<Reply, Error> {
+        let doc = self.session.current(version)?;
+        let index = doc.chapter.as_ref().ok_or(Error::InvalidRequest)?;
+        let snap = &doc.snapshot;
+        let resolve = |b: Boundary, head: bool| -> Result<(Option<usize>, bool), Error> {
+            match b {
+                Boundary::Head if head => Ok((None, false)),
+                Boundary::Tail if !head => Ok((None, false)),
+                Boundary::Point { x, y } => {
+                    let pos = self
+                        .session
+                        .hit(version, x, y)?
+                        .and_then(|h| h.position)
+                        .ok_or(Error::InvalidPoint)?;
+                    if let Some(i) = snap.text.body.offset(pos) {
+                        return Ok((Some(i), false));
+                    }
+                    let i = snap.text.ruby.offset(pos).ok_or(Error::InvalidRange)?;
+                    Ok((Some(i), true))
+                }
+                _ => Err(Error::InvalidRequest),
+            }
+        };
+        let (a, ruby) = resolve(origin, true)?;
+        let (b, last_ruby) = resolve(focus, false)?;
+        if ruby != last_ruby {
+            return Err(Error::InvalidRange);
+        }
+        let text = if ruby {
+            &snap.text.ruby
+        } else {
+            &snap.text.body
+        };
+        let ranges = text.through(a, b).ok_or(Error::InvalidRange)?;
+        if ranges.is_empty() && (a.is_some() || b.is_some()) {
+            return Err(Error::InvalidRange);
+        }
+        let viewport = fl_tree::Rect {
+            x: 0.,
+            y: 0.,
+            width: snap.view.width,
+            height: snap.view.height,
+        };
+        let selected = if ranges.is_empty() {
+            Value::Null
+        } else {
+            selection(
+                text,
+                &ranges,
+                viewport,
+                false,
+                ruby,
+                a.zip(b).is_some_and(|(i, j)| i > j),
+            )?
+        };
+        Ok(Reply {
+            metadata: json!({"document":version.document,"revision":version.revision,
+            "chapter":index.key,"selection":selected}),
+            png: Vec::new(),
+        })
+    }
+}

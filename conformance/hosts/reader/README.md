@@ -122,7 +122,7 @@ flutter test --no-pub -r expanded tool/spine_w3c_test.dart
 
 ## 连续跨章交互
 
-使用与上文相同的两本原创书和 FL_READER_CASES，从 bindings/flutter/example 运行 `flutter test --no-pub -r expanded tool/flow_test.dart tool/flow_epub_test.dart tool/flow_widget_test.dart`。连续拼接在独立输入中调整宿主的短章最小高度和非末章留白，保留原始参考。两边分别核对学习单位、视口裁切、章界点击、活动章序号和恢复后的偏移。另以固定字体覆盖三个书写方向、短章同屏、非线性引用、迟到预取、过期输入和损坏邻章。
+使用与上文相同的两本原创书和 FL_READER_CASES，从 bindings/flutter/example 运行 `flutter test --no-pub -r expanded tool/flow_test.dart tool/flow_epub_test.dart tool/flow_widget_test.dart`。连续拼接在独立输入中调整宿主的短章最小高度和非末章留白，保留原始参考。两边分别核对学习单位、视口裁切、章界点击、活动章序号和恢复后的偏移。以两侧可见字素为端点正反向拖选，逐章比较 UTF-16 区间、文字、裁切矩形和端点覆盖，检查活动章不变。界面用例验证跨章时两个表面都有高亮，重新点击后只保留目标章。另以固定字体覆盖三个书写方向、短章同屏、非线性引用、迟到预取、过期输入和损坏邻章。
 
 Fushi 参考行为可用其检出中的 `tool/reader_pitch_headless/continuous_seamless_chapters_probe.mjs` 和指定的 puppeteer-core 执行。CHROME_PATH 指向本机 Chromium，FUSHI_ENGINE_JS 指向原始导出批次 host 目录的 engine-windows-continuous.js。该探针有独立用书与交互序列，单独报告，不能作为新宿主同一事件轨迹的逐帧对照结果。
 

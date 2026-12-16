@@ -40,6 +40,28 @@ final class FlFlowViewport {
 typedef FlFlowBookmark = ({FlChapterAnchor anchor, double inset});
 typedef FlFlowHit = ({int section, FlMark mark, FlFlowViewport view});
 
+typedef FlFlowPart = ({
+  int section,
+  String chapter,
+  FlTextSelection selection,
+  FlOverlay overlay,
+  List<ui.Rect> rects
+});
+
+final class FlFlowSelection {
+  const FlFlowSelection._(this.view, this.parts, this.backward);
+  final FlFlowViewport view;
+  final List<FlFlowPart> parts;
+  final bool backward;
+  String get text => parts.map((p) => p.selection.text).join('\n');
+  FlOverlay? overlayFor(int section) {
+    for (final p in parts) {
+      if (p.section == section) return p.overlay;
+    }
+    return null;
+  }
+}
+
 final class _Leaf {
   _Leaf(this.session, this.page, this.length);
   final FlSession session;
@@ -372,6 +394,61 @@ final class FlFlowReader {
         : (anchor: p.anchor, inset: _leading(p.rect.shift(view.active.shift)));
   }
 
+  /// 选择当前同屏的可见章节。拖动不切换活动章，也不修改阅读进度。
+  Future<FlFlowSelection> select(
+          FlFlowViewport view, ui.Offset origin, ui.Offset focus) =>
+      _serial(() async {
+        _checkView(view);
+        final from = view.at(origin), to = view.at(focus);
+        if (from == null || to == null) throw ArgumentError('拖选端点不在视口内');
+        final reverse = from.section > to.section;
+        final a = reverse ? to : from, b = reverse ? from : to;
+        final start = reverse ? focus : origin,
+            finish = reverse ? origin : focus;
+        final parts = <FlFlowPart>[];
+        for (final slice in view.slices) {
+          if (slice.section < a.section || slice.section > b.section) continue;
+          final selection = await _cache[slice.section]!.session.selectChapter(
+              slice.raster,
+              origin: slice == a ? start - slice.shift : null,
+              focus: slice == b ? finish - slice.shift : null);
+          if (selection == null) continue;
+          final clip = slice.clip.shift(-slice.shift);
+          final rects = [
+            for (final r in selection.rects)
+              if (clip.overlaps(r)) clip.intersect(r)
+          ];
+          final overlay = FlOverlay.fromCommands(slice.raster.version, [
+            if (rects.isNotEmpty) ...[
+              {'op': 'push', 'opacity': 0.36},
+              for (final r in rects)
+                {
+                  'op': 'box',
+                  'color': [241, 177, 37, 255],
+                  'rect': {
+                    'x': r.left,
+                    'y': r.top,
+                    'width': r.width,
+                    'height': r.height
+                  }
+                },
+              {'op': 'pop'}
+            ]
+          ]);
+          parts.add((
+            section: slice.section,
+            chapter: spine.items[slice.section].key,
+            selection: selection,
+            overlay: overlay,
+            rects: List<ui.Rect>.unmodifiable(
+                rects.map((r) => r.shift(slice.shift)))
+          ));
+        }
+        if (parts.isEmpty) throw StateError('当前没有可选文字');
+        return FlFlowSelection._(view, List.unmodifiable(parts),
+            reverse || parts.first.selection.backward);
+      });
+
   Future<FlFlowHit?> tap(FlFlowViewport view, ui.Offset point) =>
       _serial(() async {
         _checkView(view);
@@ -410,12 +487,16 @@ class FlFlowView extends StatelessWidget {
       required this.onScroll,
       this.onTap,
       this.hit,
+      this.selection,
+      this.onSelect,
       this.onActivateLink});
   final FlFlowReader reader;
   final FlFlowViewport viewport;
   final ValueChanged<double> onScroll;
   final ValueChanged<Offset>? onTap;
   final FlFlowHit? hit;
+  final FlFlowSelection? selection;
+  final void Function(Offset, Offset)? onSelect;
   final void Function(int section, FlVersion version, String path)?
       onActivateLink;
   @override
@@ -440,6 +521,13 @@ class FlFlowView extends StatelessWidget {
               behavior: HitTestBehavior.opaque,
               onPanUpdate: (d) => onScroll(-reader._position(d.delta)),
               onTapUp: onTap == null ? null : (d) => onTap!(d.localPosition),
+              onLongPressStart: onSelect == null
+                  ? null
+                  : (d) => onSelect!(d.localPosition, d.localPosition),
+              onLongPressMoveUpdate: onSelect == null
+                  ? null
+                  : (d) => onSelect!(d.localPosition - d.localOffsetFromOrigin,
+                      d.localPosition),
               child: SizedBox.fromSize(
                   size: size,
                   child: Stack(children: [
@@ -452,10 +540,13 @@ class FlFlowView extends StatelessWidget {
                                 rect: (s.shift - s.clip.topLeft) & size,
                                 child: FlRasterSurface(
                                     raster: s.raster,
-                                    overlay: hit?.section == s.section &&
-                                            identical(hit?.view, viewport)
-                                        ? hit!.mark.overlay
-                                        : null,
+                                    overlay: identical(
+                                            selection?.view, viewport)
+                                        ? selection!.overlayFor(s.section)
+                                        : hit?.section == s.section &&
+                                                identical(hit?.view, viewport)
+                                            ? hit!.mark.overlay
+                                            : null,
                                     onActivateLink: onActivateLink == null
                                         ? null
                                         : (v, path) => onActivateLink!(

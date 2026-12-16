@@ -353,8 +353,14 @@ impl Endpoint {
                         if !ruby {
                             metadata["anchor"] = json!(index.at(&deck.text, pos));
                         }
-                        metadata["selection"] =
-                            selection(text, &ranges, b.into(), ruby, other.is_some_and(|z| z < a))?;
+                        metadata["selection"] = super::selection(
+                            text,
+                            &ranges,
+                            b.into(),
+                            true,
+                            ruby,
+                            other.is_some_and(|z| z < a),
+                        )?;
                     }
                 }
             }
@@ -367,60 +373,6 @@ impl Endpoint {
             png: Vec::new(),
         })
     }
-}
-
-// 只投影请求页的可见交集。文本按正文顺序返回一次，不能把未选中间隙复制进来。
-fn selection(
-    text: &Text,
-    ranges: &[std::ops::Range<usize>],
-    b: Rect,
-    ruby: bool,
-    backward: bool,
-) -> Result<Value, Error> {
-    if ranges.len() > 4096 {
-        return Err(Error::Exhausted);
-    }
-    let mut value = String::new();
-    let mut rects = Vec::new();
-    let mut offsets = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        let lo = text.spans.partition_point(|s| s.range.end <= range.start);
-        let hi = text.spans.partition_point(|s| s.range.start < range.end);
-        let start = text.spans.get(lo).ok_or(Error::InvalidRange)?.byte_start;
-        let end = text
-            .spans
-            .get(hi)
-            .map_or(text.value.len(), |s| s.byte_start);
-        let part = text.value.get(start..end).ok_or(Error::InvalidRange)?;
-        if value.len() + part.len() > 65536 {
-            return Err(Error::Exhausted);
-        }
-        value.push_str(part);
-        offsets.push([range.start, range.end]);
-        for span in &text.spans[lo..hi] {
-            for r in &span.rects {
-                if !crate::text::page_owns(b, r) {
-                    continue;
-                }
-                let x = (r.x - b.x).max(0.);
-                let y = (r.y - b.y).max(0.);
-                let w = (r.x + r.width - b.x).min(b.width) - x;
-                let h = (r.y + r.height - b.y).min(b.height) - y;
-                if w > 0. && h > 0. {
-                    if rects.len() >= 8192 {
-                        return Err(Error::Exhausted);
-                    }
-                    rects.push(Rect {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    });
-                }
-            }
-        }
-    }
-    Ok(json!({"text":value,"ruby":ruby,"backward":backward,"ranges":offsets,"rects":rects}))
 }
 
 impl Endpoint {

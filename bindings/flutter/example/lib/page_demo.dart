@@ -352,6 +352,50 @@ class _FlowDemoState extends State<FlowDemo> {
   FlFlowReader? reader;
   FlFlowViewport? view;
   FlFlowHit? hit;
+  FlFlowSelection? selection;
+  (Offset, Offset)? wanted;
+  bool selecting = false;
+
+  void select(Offset from, Offset to) {
+    if (busy || moving || view == null) return;
+    wanted = (from, to);
+    if (!selecting) unawaited(updateSelection());
+  }
+
+  Future<void> updateSelection() async {
+    selecting = true;
+    try {
+      while (mounted && wanted != null) {
+        final job = wanted!;
+        wanted = null;
+        final shown = view!;
+        try {
+          final result = await reader!.select(shown, job.$1, job.$2);
+          if (mounted && shown == view && wanted == null && !moving && !busy) {
+            setState(() {
+              selection = result;
+              hit = null;
+              status = '已选择 ${result.parts.length} 章';
+            });
+          }
+        } on FlInvalidSelection {
+          // 手指经过空白或不可选的字素时保留最近一次有效选区。
+        } on ArgumentError {
+          // 手指离开视口，不能把屏外位置当作章节边界。
+        } catch (_) {
+          if (mounted && shown == view && wanted == null && !moving && !busy) {
+            setState(() {
+              status = '选区读取失败';
+              selection = null;
+            });
+          }
+        }
+      }
+    } finally {
+      selecting = false;
+    }
+  }
+
   FlFlowBookmark? saved;
   bool busy = false;
   double pending = 0;
@@ -377,6 +421,8 @@ class _FlowDemoState extends State<FlowDemo> {
       status = '';
     });
     final old = reader;
+    selection = null;
+    wanted = null;
     final candidate = FlFlowReader(
         spine: _spine,
         settings: FlSettings(
@@ -427,6 +473,8 @@ class _FlowDemoState extends State<FlowDemo> {
   Future<void> drain() async {
     setState(() {
       moving = true;
+      selection = null;
+      wanted = null;
       status = '';
     });
     final r = reader!;
@@ -469,6 +517,7 @@ class _FlowDemoState extends State<FlowDemo> {
     final r = reader!;
     try {
       if (tap != null) {
+        selection = null;
         final pick = await r.tap(view!, tap);
         if (mounted)
           setState(() {
@@ -476,6 +525,7 @@ class _FlowDemoState extends State<FlowDemo> {
             hit = pick;
           });
       } else if (restore) {
+        selection = null;
         final next = await r.open(bookmark: saved!);
         if (mounted)
           setState(() {
@@ -541,10 +591,25 @@ class _FlowDemoState extends State<FlowDemo> {
                           viewport: v,
                           onScroll: scroll,
                           onTap: (p) => act(tap: p),
+                          selection: selection,
+                          onSelect: select,
                           hit: hit))),
-          Text(status.isEmpty
-              ? (v?.slices.length == 2 ? '两章同屏 · 点按可切换章节' : '拖动或滚轮阅读 · 点按选句')
-              : status),
+          SizedBox(
+              height: 28,
+              child: Center(
+                  child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Text(
+                          status.isEmpty
+                              ? (v?.slices.length == 2
+                                  ? '两章同屏 · 长按跨章拖选'
+                                  : '拖动或滚轮阅读 · 点按选句')
+                              : selection != null &&
+                                      identical(selection!.view, v)
+                                  ? '$status · ${selection!.text.replaceAll("\n", " / ")}'
+                                  : status,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis)))),
           Row(mainAxisAlignment: MainAxisAlignment.center, children: [
             TextButton(
                 onPressed:

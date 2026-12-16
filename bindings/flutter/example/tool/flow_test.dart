@@ -132,12 +132,40 @@ void main() {
       final local = mode == 'horizontal-tb'
           ? const Offset(8, 16)
           : Offset(mode == 'vertical-rl' ? 144 : 16, 8);
+      final origin = returned.slices.first.shift +
+          (mode == 'horizontal-tb'
+              ? const Offset(24, 144)
+              : Offset(mode == 'vertical-rl' ? 16 : 144, 24));
+      final focus = next.shift +
+          (mode == 'horizontal-tb'
+              ? const Offset(40, 16)
+              : Offset(mode == 'vertical-rl' ? 144 : 16, 40));
+      final forward = await reader.select(returned, origin, focus);
+      final reverse = await reader.select(returned, focus, origin);
+      expect(forward.text, 'ord\nwor');
+      expect(reverse.text, forward.text);
+      expect(reverse.backward, true);
+      expect(forward.backward, false);
+      expect(forward.parts.map((v) => v.chapter), ['one', 'two']);
+      expect(forward.parts.first.selection.ranges, [(start: 37, end: 40)]);
+      expect(forward.parts.last.selection.ranges, [(start: 0, end: 3)]);
+      expect(reader.current, same(returned));
+      for (final p in forward.parts) {
+        final bounds =
+            returned.slices.firstWhere((s) => s.section == p.section).clip;
+        expect(p.rects, hasLength(3));
+        for (final rect in p.rects) {
+          expect(bounds.intersect(rect), rect);
+        }
+      }
       final hit = await reader.tap(returned, local + next.shift);
       expect(hit!.mark.anchor?.chapter, 'two');
       expect(reader.current!.section, 2);
       expect(reader.current!.sequence, 3);
       expect(reader.current!.slices, same(returned.slices));
       await expectLater(reader.tap(returned, local), throwsStateError);
+      await expectLater(
+          reader.select(returned, origin, focus), throwsStateError);
       for (int i = 0; i < 8; i++) {
         await reader.scrollBy(160);
       }
@@ -166,6 +194,11 @@ void main() {
     addTearDown(reader.close);
     final initial = await reader.open();
     expect(initial.slices.length, 3);
+    final cross = await reader.select(
+        initial, const Offset(8, 144), const Offset(56, 48));
+    expect(cross.text, 'd\nwordword\nw');
+    expect(cross.parts.map((p) => p.section), [0, 1, 2]);
+    expect(cross.backward, true);
     expect(initial.slices.map((s) => s.start), [0, 64, 128]);
     final before = await reader.scrollBy(160);
     expect(before.slices.map((s) => s.section), [2, 3, 4]);

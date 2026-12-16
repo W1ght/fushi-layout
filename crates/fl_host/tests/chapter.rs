@@ -694,3 +694,76 @@ fn clipped_reading_window_counts_only_visible_chapter_slice() {
         0
     );
 }
+
+fn drag(host: &mut Endpoint, page: &Reply, origin: &Value, focus: &Value) -> Result<Reply, Error> {
+    call(
+        host,
+        json!({"op":"flow_select","version":version(page),"origin":origin,"focus":focus}),
+    )
+}
+
+#[test]
+fn continuous_selection_keeps_dom_boundaries_and_user_select() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page=call(&mut host,chapter("<p><span style='user-select:all'>a b</span><span style='user-select:none'>no</span>cd</p>",4)).unwrap();
+    let point = |x: i32| json!({"kind":"point","x":x,"y":16});
+    let head = json!({"kind":"head"});
+    let tail = json!({"kind":"tail"});
+    let whole = drag(&mut host, &page, &head, &tail).unwrap();
+    assert_eq!(whole.metadata["selection"]["text"], "a bcd");
+    assert_eq!(
+        whole.metadata["selection"]["ranges"],
+        json!([[0, 3], [5, 7]])
+    );
+    assert!(whole.png.is_empty());
+    let end = drag(&mut host, &page, &point(40), &tail).unwrap();
+    assert_eq!(end.metadata["selection"], whole.metadata["selection"]);
+    let first = drag(&mut host, &page, &head, &point(8)).unwrap();
+    assert_eq!(first.metadata["selection"]["text"], "a b");
+    let back = drag(&mut host, &page, &point(104), &point(40)).unwrap();
+    assert_eq!(back.metadata["selection"]["backward"], true);
+    assert_eq!(back.metadata["selection"]["text"], "a bcd");
+    assert!(matches!(
+        drag(&mut host, &page, &point(56), &tail),
+        Err(Error::InvalidRange)
+    ));
+    assert!(matches!(
+        drag(&mut host, &page, &tail, &head),
+        Err(Error::InvalidRequest)
+    ));
+    assert!(matches!(
+        drag(&mut host, &page, &point(-1), &tail),
+        Err(Error::InvalidPoint)
+    ));
+    let empty = call(&mut host, chapter("<p style='user-select:none'>no</p>", 1)).unwrap();
+    assert!(matches!(
+        drag(&mut host, &page, &head, &tail),
+        Err(Error::Stale)
+    ));
+    assert!(drag(&mut host, &empty, &head, &tail).unwrap().metadata["selection"].is_null());
+}
+
+#[test]
+fn continuous_selection_keeps_annotations_separate() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(&mut host, chapter("<p><ruby>X<rt>r</rt></ruby></p>", 1)).unwrap();
+    let head = json!({"kind":"head"});
+    let tail = json!({"kind":"tail"});
+    let value = drag(&mut host, &page, &head, &tail).unwrap();
+    assert_eq!(value.metadata["selection"]["text"], "X");
+    let annotation = (0..32)
+        .find_map(|y| {
+            let p = json!({"kind":"point","x":8,"y":y});
+            let r = drag(&mut host, &page, &p, &p).ok()?;
+            (r.metadata["selection"]["ruby"] == true).then_some(p)
+        })
+        .unwrap();
+    assert!(matches!(
+        drag(&mut host, &page, &annotation, &tail),
+        Err(Error::InvalidRange)
+    ));
+    assert!(matches!(
+        drag(&mut host, &page, &head, &annotation),
+        Err(Error::InvalidRange)
+    ));
+}

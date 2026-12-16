@@ -94,6 +94,11 @@ enum Request {
         version: Version,
         target: chapter::pages::Target,
     },
+    FlowSelect {
+        version: Version,
+        origin: chapter::Boundary,
+        focus: chapter::Boundary,
+    },
     ChapterExtent {
         version: Version,
     },
@@ -282,6 +287,11 @@ impl Endpoint {
                 focus,
             } => self.page_pick(version, page, origin, focus),
             Request::NativePage { version, target } => self.native_page(version, target),
+            Request::FlowSelect {
+                version,
+                origin,
+                focus,
+            } => self.flow_select(version, origin, focus),
             Request::ChapterExtent { version } => self.chapter_extent(version),
             Request::ReadingWindow { version, visible } => self.reading_window(version, visible),
             Request::FirstVisibleUnit { version } => self.first_visible_unit(version),

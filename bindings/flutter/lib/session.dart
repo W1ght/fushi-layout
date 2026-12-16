@@ -66,6 +66,10 @@ final class FlDiagnostics {
   }
 }
 
+final class FlInvalidSelection extends StateError {
+  FlInvalidSelection() : super('当前端点不可选');
+}
+
 final class FlSession {
   FlSession(this._transport, {this.retainedBytes = 16 * 1024 * 1024});
   final FlTransport _transport;
@@ -84,6 +88,9 @@ final class FlSession {
     final Map<String, dynamic> result =
         await _transport.send({'protocol': 1, 'request': request});
     if (result['protocol'] != 1) throw const FormatException('宿主协议不兼容');
+    if (request['op'] == 'flow_select' &&
+        (result['error'] == 'invalid_point' ||
+            result['error'] == 'invalid_range')) throw FlInvalidSelection();
     if (result['error'] != null) throw StateError('宿主未完成请求：${result['error']}');
     return result;
   }
@@ -378,6 +385,40 @@ final class FlSession {
           image.dispose();
           rethrow;
         }
+      });
+
+  /// 从字素到字素选择。跨章拖动时 null 起点或终点分别表示本章开头或结尾。
+  Future<FlTextSelection?> selectChapter(FlRaster page,
+          {required ui.Offset? origin, required ui.Offset? focus}) =>
+      _serial(() async {
+        final chapter = _chapter;
+        if (chapter == null || chapter.document != page.version.document)
+          throw StateError('当前章节已失效');
+        Map<String, dynamic> endpoint(ui.Offset? p, String boundary) {
+          if (p == null) return {'kind': boundary};
+          if (!page.size.contains(p)) throw ArgumentError('端点不在视口内');
+          return {'kind': 'point', 'x': p.dx, 'y': p.dy};
+        }
+
+        final data = await _send({
+          'op': 'flow_select',
+          'version': _version(page.version),
+          'origin': endpoint(origin, 'head'),
+          'focus': endpoint(focus, 'tail')
+        });
+        if (_readVersion(data) != page.version ||
+            data['chapter'] != chapter.key ||
+            !data.containsKey('selection')) throw StateError('选区版本或章节不匹配');
+        if (data['selection'] == null) {
+          if (origin != null || focus != null)
+            throw const FormatException('缺失文字端点');
+          return null;
+        }
+        final selection = FlTextSelection._read(data['selection'], page.size);
+        if ((origin == null || focus == null) &&
+            (selection.ruby || selection.backward))
+          throw const FormatException('跨章正文选区无效');
+        return selection;
       });
 
   /// 章内逻辑块轴长度。短章可能小于视口。
@@ -778,14 +819,64 @@ final class FlSession {
 typedef FlPageLocation = ({int page, ui.Offset point});
 typedef FlDomPosition = ({String path, int nodeIndex, int offset});
 
-/// 范围按本次分页结果的 UTF-16 正文或注音偏移计数，可能因不可选内容而分段。
-final class FlPageSelection {
-  const FlPageSelection._(
+typedef FlPageSelection = FlTextSelection;
+
+/// 范围按本次排版的 UTF-16 正文或注音偏移计数，可能因不可选内容而分段。
+final class FlTextSelection {
+  const FlTextSelection._(
       this.text, this.ruby, this.backward, this.ranges, this.rects);
   final String text;
   final bool ruby, backward;
   final List<({int start, int end})> ranges;
   final List<ui.Rect> rects;
+  static FlTextSelection _read(Object? value, ui.Size size) {
+    const error = FormatException('选区回复无效');
+    if (value
+        case {
+          'text': String text,
+          'ruby': bool ruby,
+          'backward': bool backward,
+          'ranges': List parts,
+          'rects': List boxes
+        }) {
+      if (parts.isEmpty ||
+          parts.length > 4096 ||
+          boxes.length > 8192 ||
+          utf8.encode(text).length > 65536) throw error;
+      final ranges = <({int start, int end})>[];
+      int length = 0;
+      for (final part in parts) {
+        if (part case [int start, int end]
+            when start >= 0 &&
+                start < end &&
+                (ranges.isEmpty || start >= ranges.last.end)) {
+          ranges.add((start: start, end: end));
+          length += end - start;
+        } else {
+          throw error;
+        }
+      }
+      if (length != text.length) throw error;
+      final rects = <ui.Rect>[];
+      for (final box in boxes) {
+        if (box case {'x': num x, 'y': num y, 'width': num w, 'height': num h}
+            when x >= 0 &&
+                y >= 0 &&
+                w > 0 &&
+                h > 0 &&
+                x + w <= size.width &&
+                y + h <= size.height) {
+          rects.add(ui.Rect.fromLTWH(
+              x.toDouble(), y.toDouble(), w.toDouble(), h.toDouble()));
+        } else {
+          throw error;
+        }
+      }
+      return FlTextSelection._(text, ruby, backward, List.unmodifiable(ranges),
+          List.unmodifiable(rects));
+    }
+    throw error;
+  }
 }
 
 final class FlPagePick {
@@ -844,54 +935,15 @@ final class FlPagePick {
         : FlChapterAnchor.fromJson(data['anchor']);
     if (anchor != null && (anchor.chapter != chapter || anchor.unit >= units))
       throw error;
-    FlPageSelection? selection;
     if (!data.containsKey('selection')) throw error;
-    if (data['selection']
-        case {
-          'text': String text,
-          'ruby': bool ruby,
-          'backward': bool backward,
-          'ranges': List parts,
-          'rects': List boxes
-        }) {
-      if (pos == null ||
-          (ruby && anchor != null) ||
-          parts.isEmpty ||
-          parts.length > 4096 ||
-          boxes.length > 8192 ||
-          (backward && focus == null)) throw error;
-      final ranges = <({int start, int end})>[];
-      int length = 0;
-      for (final part in parts) {
-        if (part case [int start, int end]
-            when start >= 0 &&
-                start < end &&
-                (ranges.isEmpty || start >= ranges.last.end)) {
-          ranges.add((start: start, end: end));
-          length += end - start;
-        } else {
-          throw error;
-        }
-      }
-      if (length != text.length) throw error;
-      final rects = <ui.Rect>[];
-      for (final box in boxes) {
-        if (box case {'x': num x, 'y': num y, 'width': num w, 'height': num h}
-            when x >= 0 &&
-                y >= 0 &&
-                w > 0 &&
-                h > 0 &&
-                x + w <= page.size.width &&
-                y + h <= page.size.height) {
-          rects.add(ui.Rect.fromLTWH(
-              x.toDouble(), y.toDouble(), w.toDouble(), h.toDouble()));
-        } else {
-          throw error;
-        }
-      }
-      selection = FlPageSelection._(text, ruby, backward,
-          List.unmodifiable(ranges), List.unmodifiable(rects));
-    } else if (data['selection'] != null || focus != null || anchor != null) {
+    final selection = data['selection'] == null
+        ? null
+        : FlTextSelection._read(data['selection'], page.size);
+    if (selection == null) {
+      if (focus != null || anchor != null) throw error;
+    } else if (pos == null ||
+        (selection.ruby && anchor != null) ||
+        (selection.backward && focus == null)) {
       throw error;
     }
     return FlPagePick._(

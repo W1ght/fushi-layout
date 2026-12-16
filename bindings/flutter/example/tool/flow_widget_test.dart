@@ -80,6 +80,26 @@ void main() {
     final p = box.topLeft +
         Offset(local.dx * box.width / other.raster.size.width,
             local.dy * box.height / other.raster.size.height);
+    final active = shown.active;
+    final current = await awaitHost(view().reader.reading(shown));
+    final rect = tester.getRect(find.byWidgetPredicate(
+        (w) => w is FlRasterSurface && w.raster == active.raster));
+    final pt =
+        current.point!.rect.intersect(active.clip.shift(-active.shift)).center;
+    final q = rect.topLeft +
+        Offset(pt.dx * rect.width / active.raster.size.width,
+            pt.dy * rect.height / active.raster.size.height);
+    final gesture = await tester.startGesture(q);
+    await tester.pump(const Duration(milliseconds: 650));
+    await gesture.moveTo(p);
+    await gesture.up();
+    await until(() => view().selection?.parts.length == 2);
+    expect(view().viewport, same(shown));
+    expect(
+        tester
+            .widgetList<FlRasterSurface>(find.byType(FlRasterSurface))
+            .where((w) => w.overlay != null),
+        hasLength(2));
     await tester.tapAt(p);
     await until(() => view().hit != null);
     expect(view().hit!.mark.anchor?.toJson(), mark.anchor.toJson());

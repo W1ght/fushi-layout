@@ -111,6 +111,7 @@ void main() {
           expect(frame.slices.first.end, frame.slices.last.start);
           expect(
               frame.slices.first.clip.overlaps(frame.slices.last.clip), false);
+          final taps = <Offset>[];
           for (final s in frame.slices) {
             final window =
                 await reader.reading(reader.current!, section: s.section);
@@ -129,7 +130,27 @@ void main() {
             expect(hit!.section, s.section);
             expect(hit.mark.anchor?.toJson(), point.anchor.toJson(),
                 reason: '$id $b ${s.section}');
+            taps.add(visible.center);
             hits++;
+          }
+          final shown = reader.current!;
+          final forward = await reader.select(shown, taps.first, taps.last);
+          final backward = await reader.select(shown, taps.last, taps.first);
+          expect(forward.text, backward.text);
+          expect(forward.backward, false);
+          expect(backward.backward, true);
+          expect(reader.current, same(shown));
+          expect(forward.parts, hasLength(2));
+          for (int i = 0; i < 2; i++) {
+            final part = forward.parts[i];
+            expect(part.section, i);
+            expect(part.chapter, spine.items[i].key);
+            expect(part.selection.ranges, backward.parts[i].selection.ranges);
+            expect(part.rects, backward.parts[i].rects);
+            expect(part.rects.any((r) => r.contains(taps[i])), true);
+            for (final r in part.rects) {
+              expect(r.intersect(shown.slices[i].clip), r);
+            }
           }
           saved = (await reader.bookmark(reader.current!))!;
           expect(saved.anchor.chapter, spine.items[1].key);

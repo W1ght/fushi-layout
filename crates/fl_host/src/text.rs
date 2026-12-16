@@ -136,6 +136,22 @@ impl Text {
         self.selectable(bounds)
     }
 
+    // 跨章时只向实际经过的章节边缘延伸。端点沿用选区策略，内层禁选片段仍要剔除。
+    pub(crate) fn through(
+        &self,
+        origin: Option<usize>,
+        focus: Option<usize>,
+    ) -> Option<Vec<Range<usize>>> {
+        match (origin, focus) {
+            (Some(a), Some(b)) => Some(self.selected_ranges(a, Some(b))),
+            (Some(a), None) => {
+                Some(self.selectable(self.selection_bounds(a, false)?.start..self.len))
+            }
+            (None, Some(b)) => Some(self.selectable(0..self.selection_bounds(b, false)?.end)),
+            (None, None) => Some(self.selectable(0..self.len)),
+        }
+    }
+
     fn selection_bounds(&self, offset: usize, sentence: bool) -> Option<Range<usize>> {
         let i = self.spans.partition_point(|s| s.range.end <= offset);
         let span = self.spans.get(i)?;
