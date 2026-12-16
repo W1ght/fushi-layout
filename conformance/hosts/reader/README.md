@@ -23,7 +23,7 @@ node "$reader/host.mjs" verify --out $out
 
 * 最小回归可运行 `python conformance/hosts/reader/smoke.py` 生成两章原创 EPUB（普通段落、来源自带 ruby）。将上例输入换为 `conformance/out/reader-source/smoke.epub`，指定独立输出目录，跳过两条 W3C 命令。
 * 首次运行 `w3c.py` 时，它按 [corpus/epub](../../corpus/epub/README.md) 的锁定清单 `epub-tests.json`，从 [W3C EPUB 测试仓库](https://github.com/w3c/epub-tests/tree/41a08f90ec71ae3d57bce69f1c69949f884bdca5)的固定提交拉取文件，逐个校验 SHA-256，再把清单里带 `spine` 检查的七个用例打包成 EPUB。许可见 [corpus/epub/LICENSE](../../corpus/epub/LICENSE) 与本地缓存 `cache/LICENSE.md`。本仓库只存路径和摘要，正文只放在被忽略的输出目录。之后再运行可以加 `--offline`。
-* `--check-host` 独立解析 OPF，与本机 Fushi 导出的每一章比较顺序、线性标记和翻页方向元数据，按 `fl-epub-rs/1` 格式输出（见 [docs/pagination.md](../../../docs/pagination.md#对照方式)）。七组用例覆盖：默认排版、乱序清单、重复引用、非线性引用，以及缺省、从左到右、从右到左三种翻页方向。它只核对书脊元数据。链接激活、实际翻页顺序、默认版式渲染等交互仍须另测。
+* `--check-host` 独立解析 OPF，与本机 Fushi 导出的每一章比较顺序、线性标记和翻页方向元数据，按 `fl-epub-rs/1` 格式输出（见 [docs/pagination.md](../../../docs/pagination.md#对照方式)）。七组用例覆盖：默认排版、乱序清单、重复引用、非线性引用，以及缺省、从左到右、从右到左三种翻页方向。它只核对书脊元数据。实际翻页顺序与链接激活另跑下方的原生导航用例。
 * `prepare` 也接受本机受信任的 EPUB 路径或目录。每次生成独立的 `run-*`，不清空先前批次。尽量选择新输出目录。仅在自己的机器保留解包文件、日志、转储、差异和清单。只有 `summary.json` 是脱敏报告，分享前仍应复核。
 * `prepare --profiles desktop-horizontal,desktop-vertical` 可只跑部分组合。部分组合用 `summary` 看统计，不能通过 `verify`。单章排查可对 `render` 加 `--only b01/ch0000`；修改引擎后复用同一参考运行 `baseline` 即可。
 * `verify` 和 `summary` 都写脱敏报告。只有六组连续模式全部得到可信参考、全部严格通过，`verify` 才返回 0。缺组合、未判定或引擎差异返回非零。用例必须对应同一批次和同一次渲染。脚本报错、未完成恢复、字体回退、字体加载失败、外网请求在参考端单独记为不可判定。诊断副本只用于归类。
@@ -99,6 +99,26 @@ flutter test --no-pub -r expanded tool/native_page_test.dart tool/page_demo_test
 逐页要求学习单位区间连续、顺序单调、无未归页单位。对照连续文档的 DOM 坐标并检查页首尾字形矩形内有不同颜色的像素。此检查可发现整页被裁掉的情形，不能判定字形外观是否与浏览器逐像素相同。用同一条记录跨窗口和方向恢复，另对每个组合查验五种旧书签。上述 roundtrip 命令还会把重开的真实临时库位置交给原生分页选页，断言命中原位置。
 
 每个页首尾字形的可见中心还要经 page_pick 返回同一正文节点、学习单位和 UTF-16 位置。跨每一对相邻页正向、反向拖选，比较文字、半开区间、方向和目标页矩形。page_demo_test 以随包宿主验证界面缩放、中缝、奇数末页和横竖排的翻页方向。长按拖过一对可见页与逐页调用协议分别验收。
+
+## 跨章和书脊交互
+
+在原生单页回归的同一目录与 FL_READER_CASES 环境下，运行 `flutter test --no-pub -r expanded tool/spine_test.dart tool/spine_epub_test.dart`。合成章节覆盖损坏章、返回位置、误触、在途关闭、重复路径、非线性条目和链接解码。两本原创书按手机单页、桌面对开，横排、竖排与深色分别验证双向换章。用加载次数及会话、画面对象身份检查立即回翻的复用。
+
+另从仓库根目录运行锁定的 W3C 子集。只取 desktop-horizontal 配置，强制顺读时使用书脊指定的页面推进方向。先独立核验导出与 OPF 的顺序、linear 和方向，再实际加载每一章、翻到末尾并点击非线性目标的书内链接。
+
+```powershell
+$reader = 'conformance/hosts/reader'
+$out = 'conformance/out/reader-w3c-spine'
+python "$reader/w3c.py"
+node "$reader/host.mjs" prepare --codehibiki $env:FUSHI_REPO --out $out --samples 99 --study-samples 64 --profiles desktop-horizontal conformance/out/reader-w3c/books
+python "$reader/w3c.py" --offline --check-host $out
+cargo build --locked --release -p fl_host --example fl_view_host
+$env:FL_W3C_SPINE = (Resolve-Path $out).Path
+Set-Location bindings/flutter/example
+flutter test --no-pub -r expanded tool/spine_w3c_test.dart
+```
+
+用例只核验书脊导航。默认版式的视觉要求、完整阅读系统规范、移动真机与书库接入仍需独立测试。锁定上游许可和版本见 [epub-tests.json](../../corpus/epub/epub-tests.json)。
 
 ## 原生分页验收草案
 

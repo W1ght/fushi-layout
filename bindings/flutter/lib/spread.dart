@@ -63,12 +63,16 @@ class FlSpreadView extends StatefulWidget {
       this.picks = const [],
       this.onPick,
       this.onTurn,
+      this.onBoundary,
       this.highlight = const Color(0x66ffb727)});
   final FlSpread spread;
   final double gap;
   final List<FlPagePick> picks;
   final void Function(FlPageLocation origin, FlPageLocation? focus)? onPick;
   final ValueChanged<int>? onTurn;
+
+  /// 已到章节边界时交由书脊导航决定是否换章，true 表示顺读。
+  final ValueChanged<bool>? onBoundary;
   final Color highlight;
   @override
   State<FlSpreadView> createState() => _FlSpreadViewState();
@@ -162,8 +166,13 @@ class _FlSpreadViewState extends State<FlSpreadView> {
                           : 0;
                   drag = 0;
                   if (delta == 0) return;
-                  final target = (delta > 0) == s.reverse ? s.next : s.previous;
-                  if (target != null) widget.onTurn!(target);
+                  final forward = (delta > 0) == s.reverse;
+                  final target = forward ? s.next : s.previous;
+                  if (target != null) {
+                    widget.onTurn!(target);
+                  } else {
+                    widget.onBoundary?.call(forward);
+                  }
                 },
           child: SizedBox.fromSize(
               size: size,

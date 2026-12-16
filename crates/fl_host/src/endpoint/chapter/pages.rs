@@ -21,6 +21,10 @@ pub(crate) enum Target {
     Page {
         index: usize,
     },
+    Fragment {
+        chapter: String,
+        fragment: String,
+    },
     Anchor {
         anchor: Anchor,
     },
@@ -50,9 +54,21 @@ pub(crate) struct Deck {
     hits: HitMap,
     locations: Vec<Option<Location>>,
     ranges: Vec<Range>,
+    fragments: std::collections::HashMap<String, usize>,
     unplaced: usize,
     ordered: bool,
     reverse: bool,
+}
+
+fn page_at(pages: &[fl_engine::paged::Page], reverse: bool, x: f64) -> usize {
+    pages.partition_point(|p| {
+        let b = p.page_box;
+        if reverse {
+            x < b.x
+        } else {
+            x >= b.x + b.width
+        }
+    })
 }
 
 impl Deck {
@@ -89,6 +105,56 @@ impl Deck {
         let reverse = pages
             .get(1)
             .is_some_and(|p| p.page_box.x < pages[0].page_box.x);
+        // 位置取首个有面积的页内片段。元素路径由文本模型与布局转储共享。
+        // 同名时先取文档顺序中的第一个 id，再考虑旧式 <a name>。
+        let ids: std::collections::HashMap<_, _> = model
+            .paths
+            .iter()
+            .map(|(&id, path)| (path.as_str(), id))
+            .collect();
+        let mut fragments = std::collections::HashMap::new();
+        let mut named = Vec::new();
+        let mut stack = vec![&book.layout.layout_dump.root];
+        while let Some(node) = stack.pop() {
+            stack.extend(node.children.iter().rev());
+            let Some(&id) = ids.get(node.path.as_str()) else {
+                continue;
+            };
+            let dom = &doc.parsed.dom;
+            let key = dom.attr(id, "id").filter(|s| !s.is_empty());
+            let name = if node.tag == "a" {
+                dom.attr(id, "name").filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            if key.is_none() && name.is_none() {
+                continue;
+            }
+            let Some(rect) = node
+                .fragment_rects()
+                .iter()
+                .find(|r| r.width > 0. && r.height > 0.)
+            else {
+                continue;
+            };
+            let x = rect.x + rect.width / 2.;
+            let n = page_at(pages, reverse, x);
+            if !pages
+                .get(n)
+                .is_some_and(|p| crate::text::page_owns(p.page_box.into(), rect))
+            {
+                continue;
+            }
+            if let Some(target) = key {
+                fragments.entry(target.to_owned()).or_insert(n);
+            }
+            if let Some(target) = name {
+                named.push((target, n));
+            }
+        }
+        for (name, n) in named {
+            fragments.entry(name.to_owned()).or_insert(n);
+        }
         let mut ranges = vec![Range::default(); pages.len()];
         let mut locations = vec![None; index.units.len()];
         let mut unplaced = 0;
@@ -106,14 +172,7 @@ impl Deck {
             let mut rect = original;
             let x = rect.x + rect.width / 2.;
             // 页盒按阅读顺序排列。允许 RTL、负坐标和按页变化的宽度。
-            let page = pages.partition_point(|p| {
-                let b = p.page_box;
-                if reverse {
-                    x < b.x
-                } else {
-                    x >= b.x + b.width
-                }
-            });
+            let page = page_at(pages, reverse, x);
             let Some(p) = pages.get(page) else {
                 unplaced += 1;
                 continue;
@@ -139,6 +198,7 @@ impl Deck {
             hits: book.layout.hit_map,
             book: book.paint,
             locations,
+            fragments,
             ranges,
             unplaced,
             ordered,
@@ -160,6 +220,13 @@ impl Deck {
         };
         match target {
             Target::Page { index: i } => Ok((i, None, "page")),
+            Target::Fragment { chapter, fragment } => {
+                if chapter != index.key || fragment.is_empty() {
+                    return Err(Error::InvalidRange);
+                }
+                let n = *self.fragments.get(&fragment).ok_or(Error::InvalidRange)?;
+                Ok((n, None, "fragment"))
+            }
             Target::Anchor { anchor: a } => {
                 if a.chapter != index.key
                     || index.units.get(a.unit).map(|u| u.cp as u32) != Some(a.cp)

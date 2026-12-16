@@ -336,6 +336,12 @@ final class FlSession {
     return _nativePage(version, {'kind': 'page', 'index': index});
   }
 
+  /// 已由宿主解析并解码一次的文档内片段，不接受整条 URL。
+  Future<FlNativePage> pageForFragment(FlVersion version,
+          {required String chapter, required String fragment}) =>
+      _nativePage(version,
+          {'kind': 'fragment', 'chapter': chapter, 'fragment': fragment});
+
   Future<FlNativePage> pageForAnchor(
           FlVersion version, FlChapterAnchor anchor) =>
       _nativePage(version, {'kind': 'anchor', 'anchor': anchor.toJson()});
@@ -987,7 +993,7 @@ final class FlNativePage {
         last = point('last'),
         selected = point('selected');
     final landing = switch (data['landing']) {
-      'page' => null,
+      'page' || 'fragment' => null,
       'exact' => FlBookmarkLanding.exact,
       'approximate' => FlBookmarkLanding.approximate,
       'start' => FlBookmarkLanding.start,
@@ -1010,7 +1016,10 @@ final class FlNativePage {
                 selected.anchor.unit > last.anchor.unit))) throw error;
     switch (target['kind']) {
       case 'page':
-        if (landing != null || index != target['index']) throw error;
+        if (data['landing'] != 'page' || index != target['index']) throw error;
+      case 'fragment':
+        if (data['landing'] != 'fragment' ||
+            target['chapter'] != data['chapter']) throw error;
       case 'anchor':
         final a = target['anchor'];
         if (landing != FlBookmarkLanding.exact ||

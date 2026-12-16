@@ -599,3 +599,50 @@ fn native_ruby_and_body_keep_distinct_tracks_and_select_all_expands() {
         "X"
     );
 }
+
+#[test]
+fn native_fragment_uses_first_fragment_and_id_before_named_anchor() {
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let body="<p><a name='end'>first</a><a name='legacy'>old</a></p><div style='break-before:page' id='end'><p>second</p><p style='break-before:page' id='中文'>third</p></div><p hidden id='hidden'>hidden</p>";
+        let mut req = chapter(body, 5);
+        req["view"] = settings(mode, 16);
+        let page = call(&mut host, req).unwrap();
+        let fragment = |name: &str| json!({"kind":"fragment","chapter":"v1/3","fragment":name});
+        for (id, n) in [("legacy", 0), ("end", 1), ("中文", 2)] {
+            let p = native(&mut host, &page, fragment(id)).unwrap();
+            assert_eq!(p.metadata["page"], n, "{id} {mode}");
+            assert_eq!(p.metadata["landing"], "fragment");
+            assert_eq!(p.png, native(&mut host, &page, by_page(n)).unwrap().png);
+        }
+        for missing in ["", "hidden", "absent"] {
+            assert!(matches!(
+                native(&mut host, &page, fragment(missing)),
+                Err(Error::InvalidRange)
+            ));
+        }
+    }
+}
+
+#[test]
+fn native_split_paragraph_does_not_cover_another_page_fragment() {
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let mut request=chapter("<style>@page{size:96px 96px}p{orphans:1;widows:1}</style><p>aa<br>bb<br>cc<br>dd</p><p>ee<br>ff<br>gg<br>hh</p>",8);
+        request["view"] = settings(mode, 16);
+        let doc = call(&mut host, request).unwrap();
+        let middle = native(&mut host, &doc, by_page(1)).unwrap();
+        assert_eq!(middle.metadata["pages"], 3);
+        assert_eq!(middle.metadata["first"]["unit"], 3);
+        let hit = pick(&mut host, &doc, 1, &center(&middle, "first"), None).unwrap();
+        assert_eq!(
+            hit.metadata["anchor"]["unit"], 3,
+            "{mode} {:?}",
+            hit.metadata["path"]
+        );
+        assert_eq!(
+            hit.metadata["position"]["path"],
+            middle.metadata["first"]["path"]
+        );
+    }
+}

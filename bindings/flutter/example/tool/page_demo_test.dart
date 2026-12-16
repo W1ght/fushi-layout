@@ -11,13 +11,12 @@ void main() {
     await tester.binding.setSurfaceSize(const Size(940, 710));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final root = Directory.current.parent.parent.parent.path;
-    final transport = (await tester.runAsync(() => PreviewTransport.start(
+    Future<FlTransport> connect() => PreviewTransport.start(
         executable: Platform.environment['FL_TEST_EXE'] ??
             '$root/target/release/examples/fl_view_host${Platform.isWindows ? ".exe" : ""}',
-        resourceRoot: Platform.environment['FL_TEST_FONTS'] ??
-            '$root/conformance/fonts')))!;
-    await tester.pumpWidget(
-        MaterialApp(home: PageDemo(connect: () async => transport)));
+        resourceRoot:
+            Platform.environment['FL_TEST_FONTS'] ?? '$root/conformance/fonts');
+    await tester.pumpWidget(MaterialApp(home: PageDemo(connect: connect)));
     final view = find.byType(FlSpreadView);
     FlSpreadView current() => tester.widget<FlSpreadView>(view);
     FlSpread spread() => current().spread;
@@ -56,7 +55,10 @@ void main() {
     expect(b.dx, greaterThan(a.dx));
     await tester.tapAt(b);
     await until(() => current().picks.isNotEmpty);
-    expect(current().picks.first.anchor!.unit, second.first!.anchor.unit);
+    final firstHit = current().picks.first;
+    expect(firstHit.anchor?.unit, second.first!.anchor.unit,
+        reason:
+            '页 ${firstHit.origin} 命中 ${firstHit.path} ${firstHit.position} 预期 ${second.first}');
     await tester.tap(find.text('存书签'));
     await tester.pump();
     final drag = await tester.startGesture(b);
@@ -94,6 +96,27 @@ void main() {
     await tester.drag(view, const Offset(220, 0));
     await until(() => spread().first.index == 2);
     await turn('上一屏');
+    expect(spread().first.index, 0);
+    await tester.tapAt(point(spread().first, spread().first.first!));
+    await until(() => find.text('旧线笔记').evaluate().isNotEmpty);
+    await turn('返回原文');
+    expect(find.text('河岸小站'), findsOneWidget);
+    final firstChapter = spread().first.first!.anchor.chapter;
+    final count = spread().first.pages;
+    for (int i = 2; i < count; i += 2) {
+      await turn('下一屏');
+    }
+    final tail = spread().first.index;
+    await tester.drag(view, const Offset(220, 0));
+    await until(() => find.text('沿河的钟声').evaluate().isNotEmpty);
+    expect(spread().first.index, 0);
+    await turn('上一屏');
+    expect(spread().first.index, tail);
+    expect(spread().first.first!.anchor.chapter, firstChapter);
+    await turn('下一屏');
+    expect(find.text('沿河的钟声'), findsOneWidget);
+    await turn('回书签');
+    expect(spread().first.first!.anchor.chapter, firstChapter);
     expect(spread().first.index, 0);
     await tester.pumpWidget(const SizedBox());
     await tester.runAsync(

@@ -1,27 +1,65 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:fushi_layout/fushi_layout.dart';
+import 'package:fushi_layout/spine.dart';
 import 'package:fushi_layout/session.dart';
 import 'package:fushi_layout/spread.dart';
 
-/// 原创静态章节，每个计数段只含汉字，标点和注音不参与学习单位计数。
-const _paragraphs = [
-  '夜里的小站只亮着一盏灯。候车室的玻璃上映着河岸的树影。风穿过半开的窗子，翻动桌上的旧时刻表。',
-  '木门后传来轻轻的脚步声。值班员捧着一只青色茶杯，把一把忘在长椅上的雨伞收进失物柜。',
-  '隔着两条铁轨，山脚的屋顶浮在雾里。远处有人推着自行车过桥，车灯在水面画了一道短短的弧线。',
-  '雨停了。第一班车还在山的那一边。她低头写完最后一行地址，把信折好，放进外套的口袋。',
+// 试读文字仅含汉字与下列标点。真实 EPUB 的单位数由宿主提供。
+const _titles = ['河岸小站', '旧线笔记', '沿河的钟声'];
+const _texts = [
+  [
+    '夜里的小站只亮着一盏灯。候车室的玻璃上映着河岸的树影。风穿过半开的窗子，翻动桌上的旧时刻表。',
+    '木门后传来轻轻的脚步声。值班员捧着一只青色茶杯，把一把忘在长椅上的雨伞收进失物柜。',
+    '隔着两条铁轨，山脚的屋顶浮在雾里。远处有人推着自行车过桥，车灯在水面画了一道短短的弧线。',
+    '雨停了。第一班车还在山的那一边。她低头写完最后一行地址，把信折好，放进外套的口袋。',
+    '她在这里等了将近一夜。每当沿河的公路上有车开过，车灯就从候车室的一头扫到另一头，照亮墙上一张发黄的线路图。',
+    '那条细细的红线从东边的海港出发，沿着河谷到了这里，又拐过山脚，消失在一排密密的地名中间。',
+    '小时候，她和姐姐常在图前玩猜地名的游戏。姐姐说出一座桥的名字，她就得在姐姐数到五之前找到离桥最近的一站。',
+    '今天她找了很久，才发现图上少了一座桥。有人在两处旧站名之间贴了一条白纸，新画的线路从纸上笔直地穿了过去。',
+    '值班员递来一杯热水。她问起那座桥，他拉开抽屉，拿出一本比墙上的图还要旧的蓝皮册子。',
+    '册子的每一页都写着开车的时间，字迹从浓黑变成淡蓝。最后一页夹了一张照片，两个小女孩站在桥头，手里各举着一面纸做的小旗。',
+    '她一眼认出姐姐那顶歪向一边的草帽。照片背面写着日期，下面还有一行小字。等桥上的灯亮了，我们就一起回去。',
+    '信封里的纸很薄。她把它取出来放在照片旁边，两个回字的最后一笔都向右翘着，像是还要接着写下去。',
+    '窗外的雾渐渐散了。值班员把蓝皮册子合上，指了指河对岸。旧桥早就不能通车了，不过早晨卖菜的人还从那边走。',
+    '她向他借了一支铅笔，在车票背面画下过桥的路。走出站门时，有一滴雨水从屋檐落下来，正好落在那条线的末端。',
+    '河水涨得很高，石阶只剩最上面的两级。沿岸的小路被昨天的雨冲得干干净净，路旁一串脚印一直通到桥下。',
+    '第一班车终于从山里钻了出来。她停在桥头，看着一格一格亮着灯的车窗缓缓经过小站。',
+  ],
+  [
+    '旧线沿河弯行，桥头原有一座小钟楼。站里的蓝皮册子记下了每年涨水时临时改道的日期。',
+    '两座车站都留着旧图。点按返回原文，可以回到刚才的阅读位置。',
+  ],
+  [
+    '太阳从河面升起来的时候，第一声钟响越过了水面。她摸了摸衣袋里的信，沿着木桥往前走。',
+    '桥面上新换了几块木板，颜色比旁边浅得多。每走过一块，脚底就传来一声低低的回响。',
+    '过桥的人都带着篮子。一个穿灰外套的女人在桥中央停下，侧身让她过去。篮子里露出几枝刚剪下来的白花。',
+    '旧钟楼还在。木门敞开着，门前摆了一张窄桌，桌上的玻璃瓶里也插着同样的白花。',
+    '桌边有人正在修钟。她听见细小的金属声，看见一只手从围裙的口袋里取出一枚铜螺丝。',
+    '第二声钟响时，那个人抬起头来。草帽还是歪向一边，帽檐下的笑容和照片上一模一样。',
+    '她把信递了过去。姐姐没有拆开，只把信封翻过来，在空白的一面画了两面小旗。',
+    '两个人在钟楼的台阶上坐到水雾散尽。回程的车从对岸开过，这一次她没有去看表。',
+  ],
 ];
-const _repeats = 5;
-const _title = '河岸小站';
-const _key = 'station/1';
-final _units = _title.length +
-    _repeats * _paragraphs.join().replaceAll(RegExp('[，。]'), '').length;
-final _chapter =
-    '''<!doctype html><html lang="zh-CN" data-fl-flow="neutral"><meta charset="utf-8">
+final _spine = FlSpine(const [
+  FlSpineItem('station/1', 'station.xhtml'),
+  FlSpineItem('station/note', 'notes.xhtml', linear: false),
+  FlSpineItem('station/2', 'clock.xhtml'),
+]);
+Future<FlChapterSource> _source(FlSpineItem item, FlSettings settings) async {
+  final i = _spine.section(item.key);
+  final title = _titles[i];
+  final paragraphs = _texts[i];
+  final units =
+      title.length + paragraphs.join().replaceAll(RegExp('[，。]'), '').length;
+  final heading = i == 0 ? '<a href="notes.xhtml#history">$title</a>' : title;
+  final html =
+      '''<!doctype html><html lang="zh-CN" data-fl-flow="neutral"><meta charset="utf-8">
 <link rel="stylesheet" href="fonts.css"><style>
 @page{margin:28px}body{margin:0;color:#25302c;background:#fffdf5;font-family:var(--fl-font-han-simplified);line-height:1.8}
-h1{font-size:1.4em;color:#276650}p{margin:0 0 .75em;text-indent:2em}
-</style><body><h1>$_title</h1>${_paragraphs.map((p) => '<p>$p</p>').join() * _repeats}</body></html>''';
+h1{font-size:1.4em;color:#276650}a{color:inherit}p{margin:0 0 .75em;text-indent:2em}
+</style><body><h1 id="history">$heading</h1>${paragraphs.map((p) => '<p>$p</p>').join()}</body></html>''';
+  return (html: html, units: units, entry: null);
+}
 
 class PageDemo extends StatefulWidget {
   const PageDemo({super.key, required this.connect});
@@ -33,8 +71,9 @@ class PageDemo extends StatefulWidget {
 typedef _Drag = ({FlPageLocation start, FlPageLocation? end});
 
 class _PageDemoState extends State<PageDemo> {
-  FlSession? session;
-  FlSpread? spread;
+  late final FlSpineReader reader;
+  FlSession? get session => reader.current?.session;
+  FlSpread? get spread => reader.current?.spread;
   List<FlPagePick> picks = const [];
   bool vertical = false, paired = true, busy = false;
   String message = '';
@@ -42,16 +81,24 @@ class _PageDemoState extends State<PageDemo> {
   _Drag? pending;
   bool picking = false;
   FlChapterAnchor? bookmark;
-  FlChapterAnchor? get current {
-    final selected = picks.isEmpty ? null : picks.first.anchor;
-    return selected ??
-        spread?.first.first?.anchor ??
-        spread?.second?.first?.anchor;
-  }
+  FlChapterAnchor? get current =>
+      (picks.isEmpty ? null : picks.first.anchor) ?? reader.current?.anchor;
+
+  FlSettings settings(bool v) => FlSettings(
+      size: const Size(342, 476),
+      fontSize: 18,
+      dpr: 1.5,
+      mode: v ? 'vertical-rl' : 'horizontal-tb');
 
   @override
   void initState() {
     super.initState();
+    reader = FlSpineReader(
+        spine: _spine,
+        connect: (_) => widget.connect(),
+        load: _source,
+        settings: settings(false),
+        paired: true);
     unawaited(showPage(0));
   }
 
@@ -59,75 +106,55 @@ class _PageDemoState extends State<PageDemo> {
   void dispose() {
     epoch++;
     pending = null;
-    spread?.dispose();
-    unawaited(session?.close());
+    unawaited(reader.close());
     super.dispose();
   }
 
   Future<void> showPage(int index,
-      {bool? direction, bool? pair, FlChapterAnchor? anchor}) async {
+      {bool? direction,
+      bool? pair,
+      FlChapterAnchor? anchor,
+      int? section,
+      bool? turn,
+      String? link,
+      bool back = false}) async {
     if (busy) return;
     epoch++;
     pending = null;
     setState(() {
       busy = true;
       message = '';
-      picks = const [];
     });
-    final nextMode = direction ?? vertical;
-    final nextPair = pair ?? paired;
-    final settings = FlSettings(
-        size: const Size(342, 476),
-        fontSize: 18,
-        dpr: 1.5,
-        mode: nextMode ? 'vertical-rl' : 'horizontal-tb');
     try {
-      if (session == null) {
-        final s = FlSession(await widget.connect());
-        if (!mounted) {
-          await s.close();
-          return;
-        }
-        session = s;
-      }
-      final s = session!;
-      final old = spread;
-      FlVersion version;
-      if (old == null || nextMode != vertical) {
-        final source = old == null
-            ? await s.loadChapter(_chapter, settings,
-                chapter: _key, units: _units)
-            : await s.reflow(old.first.version, settings);
-        version = source.version;
-        source.image.dispose();
+      if (back) {
+        await reader.back();
+      } else if (link != null) {
+        await reader.follow(link);
+      } else if (turn != null) {
+        await reader.turn(turn);
       } else {
-        version = old.first.version;
+        await reader.show(
+            section: section,
+            page: index,
+            settings: direction == null ? null : settings(direction),
+            paired: pair,
+            anchor: anchor);
       }
-      if (anchor != null) {
-        final p = await s.pageForAnchor(version, anchor);
-        index = p.index;
-        p.image.dispose();
-      }
-      final next = await FlSpread.open(s, version, index,
-          paired: nextPair, reverse: nextMode);
-      if (!mounted) {
-        next.dispose();
-        return;
-      }
+      if (!mounted) return;
       setState(() {
-        spread = next;
-        vertical = nextMode;
-        paired = nextPair;
+        vertical = reader.current!.settings.mode == 'vertical-rl';
+        paired = spread!.paired;
+        picks = const [];
       });
-      old?.dispose();
+      final forward = turn ?? true;
+      unawaited(reader.prepareBoundary(forward).catchError((Object e) {
+        if (mounted) debugPrint('相邻章准备失败，保留当前画面');
+      }));
     } catch (e) {
-      if (mounted) {
-        spread?.dispose();
+      if (mounted)
         setState(() {
-          spread = null;
-          message = '排版失败，请重新加载';
+          message = spread == null ? '排版失败，请重新加载' : '目标不可用，保留当前页';
         });
-      }
     } finally {
       if (mounted)
         setState(() {
@@ -154,6 +181,14 @@ class _PageDemoState extends State<PageDemo> {
         final results = <FlPagePick>[];
         try {
           final a = await s.pickPage(book.page(from.page), from.point);
+          if (to == null &&
+              a.href != null &&
+              mounted &&
+              token == epoch &&
+              pending == null) {
+            await showPage(0, link: a.href);
+            continue;
+          }
           if (to == null || a.selection == null) {
             results.add(a);
             if (a.selection != null && book.second != null) {
@@ -197,10 +232,26 @@ class _PageDemoState extends State<PageDemo> {
   Widget build(BuildContext context) {
     final book = spread;
     final locked = busy || book == null;
-    final prev = book?.previous, next = book?.next;
+    final section = reader.current?.section;
     return Scaffold(
         backgroundColor: const Color(0xffe2e7e2),
-        appBar: AppBar(title: const Text('原生分页')),
+        appBar: AppBar(
+            title: Text(section == null ? '原生分页' : _titles[section]),
+            actions: [
+              if (reader.canGoBack)
+                TextButton(
+                    onPressed: locked ? null : () => showPage(0, back: true),
+                    child: const Text('返回原文')),
+              if (section != null)
+                PopupMenuButton<int>(
+                    tooltip: '目录',
+                    enabled: !locked,
+                    onSelected: (n) => showPage(0, section: n),
+                    itemBuilder: (_) => [
+                          for (final (i, title) in _titles.indexed)
+                            PopupMenuItem(value: i, child: Text(title))
+                        ]),
+            ]),
         body: SafeArea(
             child: Column(children: [
           Wrap(alignment: WrapAlignment.center, children: [
@@ -245,20 +296,31 @@ class _PageDemoState extends State<PageDemo> {
                               spread: book,
                               picks: picks,
                               onPick: pick,
-                              onTurn: (n) => showPage(n))))),
+                              onTurn: (n) =>
+                                  showPage(0, turn: n > book.first.index),
+                              onBoundary: (forward) {
+                                if (reader.canTurn(forward))
+                                  showPage(0, turn: forward);
+                              })))),
           Padding(
               padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-              child: Text(message.isEmpty ? '点按选句 · 长按拖选 · 左右滑动翻页' : message,
-                  maxLines: 2, overflow: TextOverflow.ellipsis)),
+              child: Text(
+                  message.isEmpty ? '点按选句 · 长按拖选 · 滑动翻页 · 点击首章标题读注记' : message,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis)),
           Row(mainAxisAlignment: MainAxisAlignment.center, children: [
             TextButton(
-                onPressed: busy || prev == null ? null : () => showPage(prev),
+                onPressed: busy || !reader.canTurn(false)
+                    ? null
+                    : () => showPage(0, turn: false),
                 child: const Text('上一屏')),
             if (book != null)
               Text(
                   '${book.first.index + 1}${book.second == null ? "" : "–${book.second!.index + 1}"} / ${book.first.pages}'),
             TextButton(
-                onPressed: busy || next == null ? null : () => showPage(next),
+                onPressed: busy || !reader.canTurn(true)
+                    ? null
+                    : () => showPage(0, turn: true),
                 child: const Text('下一屏')),
           ])
         ])));

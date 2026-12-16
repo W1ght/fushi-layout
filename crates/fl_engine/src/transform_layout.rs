@@ -73,8 +73,13 @@ fn composited(
         || (descendants_3d && (t.has_perspective() || preserves))
 }
 
-/// 每个节点的 L1 矩形、累积矩阵与祖先裁剪链（命中测试用）。
-type GeometryRegions = BTreeMap<NodeId, (Rect, Projective, Vec<(Projective, Rect)>)>;
+/// 在投影前保留实际片段。跨页、分栏与折行的并集框会覆盖片段之间的其它正文。
+enum HitShape {
+    Single(Rect),
+    Fragments(Vec<Rect>),
+}
+
+type GeometryRegions = BTreeMap<NodeId, (HitShape, Projective, Vec<(Projective, Rect)>)>;
 
 impl LayoutContext<'_> {
     /// 最近的非 `display: contents` 祖先元素。容器 `perspective` 由它提供。
@@ -269,13 +274,20 @@ impl LayoutContext<'_> {
             if !style.pointer_events || !style.visibility.paints() {
                 continue;
             }
-            if let Some((rect, m, clips)) = regions.remove(id) {
+            if let Some((shape, m, clips)) = regions.remove(id) {
                 // 表单影子、伪元素和匿名盒只在排版树中。保留局部几何、变换和裁剪，
                 // 将命中目标交给最近的源元素，避免把内部节点编号暴露给宿主。
                 let mut target = Some(*id);
                 while let Some(node) = target {
                     if node < source_len {
-                        map.push(node, rect, &m, &clips);
+                        match shape {
+                            HitShape::Single(rect) => map.push(node, rect, &m, &clips),
+                            HitShape::Fragments(parts) => {
+                                for rect in parts {
+                                    map.push(node, rect, &m, &clips)
+                                }
+                            }
+                        }
                         break;
                     }
                     target = self.dom.node(node).parent;
@@ -318,9 +330,15 @@ impl LayoutContext<'_> {
             let region = match self.rotated.get(&id) {
                 Some(surface) => {
                     let (rect, m) = surface.hit_shape();
-                    (rect, projective_mul(&screen, &m))
+                    (HitShape::Single(rect), projective_mul(&screen, &m))
                 }
-                None => (local, screen),
+                None => {
+                    let shape = match self.tracks.fragments.get(&id) {
+                        Some(parts) if parts.len() > 1 => HitShape::Fragments(parts.clone()),
+                        _ => HitShape::Single(local),
+                    };
+                    (shape, screen)
+                }
             };
             regions.insert(id, (region.0, region.1, clips.clone()));
             if !identity {
