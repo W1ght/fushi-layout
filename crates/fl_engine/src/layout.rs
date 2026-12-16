@@ -97,6 +97,8 @@ mod inline_lines;
 mod line_height_quirk;
 #[path = "marker.rs"]
 mod marker;
+#[path = "page_anon.rs"]
+mod page_anon;
 #[path = "quirky_sizing.rs"]
 mod quirky_sizing;
 #[path = "ruby_overhang.rs"]
@@ -886,6 +888,8 @@ fn layout_scene_pass(
     // 匿名表格对象同样只进排版树（CSS 2.2 §17.2.1）。
     let anonymous = table_anon::expand(dom, styles);
     let (dom, styles) = anonymous.as_ref().map_or((dom, styles), |(d, s)| (d, s));
+    let mixed = page.and_then(|_| page_anon::expand(dom, styles));
+    let (dom, styles) = mixed.as_ref().map_or((dom, styles), |(d, s)| (d, s));
     let env = RunEnv {
         resources,
         dom,

@@ -960,6 +960,13 @@ impl ComputedStyle {
         self.generated.iter_mut().map(|(_, _, style)| style)
     }
 
+    pub(crate) fn anonymous_flow_block(&self) -> Self {
+        let mut s = Self::inherit_from(self);
+        s.display = Display::Block;
+        s.original_display_inline = false;
+        s
+    }
+
     fn inherit_from(parent: &ComputedStyle) -> Self {
         Self {
             display: Display::Inline,
