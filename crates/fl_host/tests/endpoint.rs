@@ -362,3 +362,53 @@ fn dynamic_script_preloads_are_bounded_and_document_scoped() {
     let bad=call(&mut host,json!({"op":"load_resilient","html":"<script src='invalid.js'></script>","scripts":true,"view":view})).unwrap();
     assert_eq!(bad.metadata["diagnostics"]["static_fallback"], true);
 }
+
+#[test]
+fn appended_text_keeps_its_dom_index_when_hit_after_reflow() {
+    let mut host = Endpoint::interactive(std::sync::Arc::new(TestFonts));
+    let html = format!(
+        r#"<!doctype html>{FONT}<body style="margin:0"><div id="term" style="line-height:32px">A</div>
+        <script>const term = document.getElementById("term");
+        term.onclick = () => {{
+          term.appendChild(document.createTextNode(""));
+          term.appendChild(document.createTextNode("B"));
+        }}</script>"#
+    );
+    let initial = call(
+        &mut host,
+        json!({"op":"load_interactive","html":html,"view":settings(16,"horizontal-tb")}),
+    )
+    .unwrap();
+    let mut version = json!({"document":initial.metadata["document"],"revision":0});
+    let changed = call(
+        &mut host,
+        json!({"op":"activate","version":version,"x":4,"y":16}),
+    )
+    .unwrap();
+    version["revision"] = changed.metadata["revision"].clone();
+    for size in [16, 21] {
+        if size != 16 {
+            let frame = call(
+                &mut host,
+                json!({"op":"reflow","version":version,"view":settings(size,"horizontal-tb")}),
+            )
+            .unwrap();
+            version["revision"] = frame.metadata["revision"].clone();
+        }
+        let mark = call(
+            &mut host,
+            json!({"op":"search","version":version,"query":"AB"}),
+        )
+        .unwrap();
+        assert_eq!(mark.metadata["matches"], 1);
+        let hit = call(
+            &mut host,
+            json!({"op":"hit","version":version,"x":size+2,"y":16}),
+        )
+        .unwrap();
+        assert_eq!(
+            hit.metadata["caret"],
+            json!({"path":"1/0","node_index":2,"offset":0})
+        );
+    }
+}

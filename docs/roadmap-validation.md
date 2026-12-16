@@ -378,3 +378,10 @@ Fushi 本地检出 `9cf9cf280b69aa76a0578b0239db6e789557f00f`，导出涉及的�
 - 逐项核对 3,555 项，`dict/mdx/media-queries-match-media.html` 和 `media-pointer-hover.html` 在三个视口均恢复 L1 和 L2。固定无设备环境的 11,556 份确定性摘要相对上一提交无变化。仍有 521 项对照差异。
 - 两轮参考的 1,728 份布局 JSON 逐字节一致，PNG 有 5 张变化，涉及 `form-controls-default`、`form-controls-progress-indeterminate` 和 `images-progressive-jpeg`。对这 5 张逐一换回旧参考复核，失败像素数均与改动前相同。固定原参考后，L2 失败像素从 12,050,293 降至 12,009,015，净减少 41,278。新参考下的 11,991,497 含截图波动，不用来估算修复收益。
 - 更正前两处归因。Windows 独立 ratchet 检查恢复了 `dict-mdx/media-queries`，仍有 4 格未达标。按用例的 `fl-features` 核对，block-inline、box-decoration、custom-properties 和 scripts 均关联 `script-math-tanh.html`。例如 0.7 的引擎结果为 0.6043677771171636，Windows Chrome 为 0.6043677771171635，刻度条宽度为 38 与 37 px。保留 Linux 参考数学实现和现有基线。未验证远端 Linux CI。
+
+## 第三十三批验证（脚本快照中的相邻文本）
+
+- 脚本向列内追加文本时，HTML 重解析曾把两个相邻节点合并。现在通过[内部边界记录](host-api.md#脚本快照中的文本节点边界)恢复节点。验证多字节文本、空节点、注释、页面同名属性和损坏记录。交互端点先点击追加空文本和 B，搜索 AB，字号从 16 改为 21 前后，点击 B 都返回节点 2、偏移 0。
+- 相对 `8b5a86e`，沿用第三十二批 Windows Chrome 158 的同一份参考。3,555 项只改变 `dict/mdx/dom-api-layout-batch.html` 的 step1 三组 L1，均由失败转为通过。L1 为 1,683/1,728，L2 为 1,258/1,728，L3 为 96/99，仍有 518 项差异。该交互步的 L2 之前就已通过。独立 ratchet 检查仍有四个 MDX 数学基线缺口。
+- 11,556 份确定性输出中只有该交互步的 6 个布局树和 6 个绘制帧变化。FreeType、DirectWrite 两种配置分别独立启动 3 次，同配置的三个输出文件逐字节一致，均不含内部文本边界标记。
+- 首帧问题单独验证。在 `dom-api-client-rects.html` 与 `dom-api-layout-batch.html` 的本地实验副本中，在首次 draw 或 balance 后记录字体状态、下划线宽度或页脚，等待 `document.fonts.ready` 后再次读取，再重跑同一个页面函数。字体加载中记录的第一条下划线宽 135.422 px，第三列高 64 px。字体就绪后旧读数不自动更新，重跑才变成 122.125 px 和 84 px，与同步使用锁定字体的引擎一致。保留两份原始语料的首帧失败，不用实验副本作为参考。
