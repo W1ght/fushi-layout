@@ -477,6 +477,17 @@ impl<'a> LayoutContext<'a> {
         if style.display == Display::Inline {
             if let Some(parts) = self.tracks.fragments.get(&id) {
                 let viewport = [self.viewport_width, self.viewport_height];
+                let visible;
+                let parts = if let Some(slots) = self.tracks.block_slots.get(&id) {
+                    visible = parts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, r)| (!slots.contains(&i)).then_some(*r))
+                        .collect::<Vec<_>>();
+                    &visible
+                } else {
+                    parts
+                };
                 Self::paint_inline_surface(style, scene, scale, parts, viewport);
                 return;
             }

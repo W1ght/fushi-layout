@@ -342,22 +342,7 @@ impl LayoutContext<'_> {
             };
             regions.insert(id, (region.0, region.1, clips.clone()));
             if !identity {
-                // 整个平面都在投影中心后方时，与 Blink 一样返回空矩形。
-                let mapped = acc.map_rect_bounds(local).unwrap_or(Rect {
-                    x: 0.,
-                    y: 0.,
-                    width: 0.,
-                    height: 0.,
-                });
-                self.box_rects.insert(id, mapped);
-                // getClientRects 的逐段矩形（跨行行内盒、跨栏块、剔除的行内盒）各自映射，不先合并。
-                if let Some(parts) = self.tracks.fragments.get_mut(&id) {
-                    for part in parts {
-                        if let Some(mapped) = acc.map_rect_bounds(*part) {
-                            *part = mapped;
-                        }
-                    }
-                }
+                self.map_client_box(id, |rect| acc.map_rect_bounds(rect));
             }
             let (cx, cy) = (style.overflow_x.clips(), style.overflow_y.clips());
             if cx || cy {

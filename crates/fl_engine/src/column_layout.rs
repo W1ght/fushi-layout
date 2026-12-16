@@ -51,6 +51,8 @@ pub(super) struct Tracks {
     /// 正常连续排版可消耗上行空白。换栏或换页后要按当前碎片的可用空间重新判断。
     pub annotation_leads: BTreeMap<NodeId, Vec<f64>>,
     pub fragments: BTreeMap<NodeId, Vec<Rect>>,
+    /// 块中断行内盒时，匿名块占位段参与 CSSOM 几何，但不绘制行内装饰。
+    pub block_slots: BTreeMap<NodeId, BTreeSet<usize>>,
     /// 平衡后的栏高（碎片容器的块向尺寸）。排版阶段写入，碎片化阶段按它切栏。
     pub balanced: BTreeMap<NodeId, f64>,
     /// 与 `lines` 一一对应：每个行盒首个行内项在逻辑行缓冲区里的字节位置（不含末尾那一项）。

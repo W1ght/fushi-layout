@@ -2,6 +2,50 @@
 use super::*;
 
 impl<'a> LayoutContext<'a> {
+    /// CSS 2 §9.2.1.1：流内块中断所在的整条行内祖先链，块前后的文本仍须
+    /// 和旁边的兄弟一起断行。只展开无实体边缘的水平行内盒，保留原节点供样式和命中使用。
+    fn collect_interrupted_inline(
+        &self,
+        id: NodeId,
+        flow: &mut Vec<NodeId>,
+        split: &mut Vec<NodeId>,
+    ) -> bool {
+        if !matches!(self.dom.node(id).kind, NodeKind::Element { .. }) {
+            flow.push(id);
+            return false;
+        }
+        let style = self.style(id);
+        if style.display != Display::Inline
+            || style.writing_mode != WritingMode::HorizontalTb
+            || style.float != FloatSide::None
+            || style.position != crate::style::Position::Static
+            || crate::images::is_replaced(self.dom.tag_name(id))
+            || style
+                .margin
+                .iter()
+                .chain(&style.padding)
+                .chain(&style.border_width)
+                .any(|&v| v != 0.)
+        {
+            flow.push(id);
+            return self.is_block_box(id) && self.participates_in_flow(id);
+        }
+        let start = flow.len();
+        let mut interrupted = false;
+        for &child in &self.dom.node(id).children {
+            if !self.is_out_of_flow(child) {
+                interrupted |= self.collect_interrupted_inline(child, flow, split);
+            }
+        }
+        if interrupted {
+            split.push(id);
+        } else {
+            flow.truncate(start);
+            flow.push(id);
+        }
+        interrupted
+    }
+
     /// 布局块级元素，返回其 border-box 高度与向上/下暴露的折叠外边距。
     pub(super) fn layout_block(
         &mut self,
@@ -284,7 +328,29 @@ impl<'a> LayoutContext<'a> {
         let is_button =
             self.dom.tag_name(id) == Some("button") || crate::style::forms::centers_content(&style);
         let raw_children = self.dom.node(id).children.clone();
-        let children = self.flatten_display_contents(&raw_children);
+        let mut children = self.flatten_display_contents(&raw_children);
+        let mut interrupted = Vec::new();
+        if !is_details
+            && !is_fieldset
+            && !is_button
+            && style.display != Display::Inline
+            && style.writing_mode == WritingMode::HorizontalTb
+        {
+            let mut expanded = Vec::new();
+            for &child in &children {
+                if matches!(self.dom.node(child).kind, NodeKind::Element { .. })
+                    && self.style(child).display == Display::Inline
+                    && !self.is_block_level(child)
+                {
+                    self.collect_interrupted_inline(child, &mut expanded, &mut interrupted);
+                } else {
+                    expanded.push(child);
+                }
+            }
+            if !interrupted.is_empty() {
+                children = expanded;
+            }
+        }
 
         let flow = if is_fieldset {
             let frame = fieldset_layout::FieldsetFrame {
@@ -533,7 +599,12 @@ impl<'a> LayoutContext<'a> {
                 self.tracks
                     .fragments
                     .insert(id, vec![empty_line(rect.y), rect, empty_line(end_y)]);
+                self.tracks.block_slots.insert(id, BTreeSet::from([1]));
             }
+        }
+
+        for wrapper in interrupted {
+            self.resolve_interrupted_inline(wrapper, content_x, content_width);
         }
 
         if style.display == Display::ListItem

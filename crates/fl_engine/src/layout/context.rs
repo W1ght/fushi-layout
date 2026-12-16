@@ -257,9 +257,13 @@ impl<'a> LayoutContext<'a> {
             // 块包在行内的行内盒生成盒片段（Blink `AppendBlockInInline` 取消剔除）：
             // 各匿名块的行与块所在的行依流顺序各是一段。此时盒矩形仍是按块排版的整宽矩形。
             if let Some(&own) = self.box_rects.get(&id) {
-                let parts = self.block_in_inline_parts(id, own);
+                let (parts, slots) = self.block_in_inline_parts(id, own);
+                self.tracks.block_slots.insert(id, slots);
                 if parts.len() > 1 {
+                    self.box_rects
+                        .insert(id, client_rects::client_bounds(&parts));
                     self.tracks.fragments.insert(id, parts);
+                    continue;
                 } else {
                     self.tracks.fragments.remove(&id);
                 }

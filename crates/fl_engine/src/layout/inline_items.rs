@@ -247,6 +247,26 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
                 NodeKind::Text(text) => {
+                    // 被流内块中断的文字在外层匿名块里参与断行，字体和语言仍来自原来的行内父盒。
+                    if !vertical {
+                        if let Some(parent) = self.dom.node(child).parent.filter(|&p| {
+                            p != elem_id
+                                && self
+                                    .styles
+                                    .get(&p)
+                                    .is_some_and(|s| s.display == Display::Inline)
+                        }) {
+                            self.collect_inline_children(
+                                parent,
+                                &[child],
+                                false,
+                                items,
+                                buf,
+                                prev_was_space,
+                            );
+                            continue;
+                        }
+                    }
                     let boundaries =
                         (style.text_transform == TextTransform::Capitalize).then(|| {
                             let previous = match items.last().map(|item| &item.payload) {
