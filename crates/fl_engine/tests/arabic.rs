@@ -122,3 +122,34 @@ fn connected_letters_in_different_colors_paint_in_visual_order() {
         [[17, 17, 17, 255], [0, 0, 255, 255], [255, 0, 0, 255]]
     );
 }
+
+/// CSS Text 4 §8.2.1：连写字母之间不加字距，词间空格照加；同一行里的拉丁文段不受影响。
+#[test]
+#[ignore = "需要锁定的 Noto Naskh Arabic 字体"]
+fn letter_spacing_widens_only_spaces_between_cursive_letters() {
+    let face = "../../conformance/fonts/files/NotoNaskhArabic.ttf";
+    let text = "قلم أزرق\u{a0}١٢ ab";
+    let widths = |spacing: &str| -> Vec<(String, f64)> {
+        let styled = format!("<style>body{{letter-spacing:{spacing}}}</style>{text}");
+        clusters(face, &styled, 340)
+            .into_iter()
+            .map(|c| (c.text, c.rects[0].width))
+            .collect()
+    };
+    let plain = widths("0");
+    for spacing in [4.0, -1.0] {
+        let spaced = widths(&format!("{spacing}px"));
+        assert_eq!(plain.len(), spaced.len());
+        for ((ch, before), (_, after)) in plain.iter().zip(&spaced) {
+            let expected = if matches!(ch.as_str(), " " | "\u{a0}" | "a" | "b") {
+                spacing
+            } else {
+                0.0
+            };
+            assert!(
+                (after - before - expected).abs() <= 1. / 32.,
+                "{ch:?}：{before} → {after}，字距 {spacing}"
+            );
+        }
+    }
+}
