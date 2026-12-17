@@ -647,22 +647,26 @@ function probeWslEnv(distro, explicitUser) {
 }
 
 /** 在 WSL ext4 上创建独立 detached worktree，避免 DrvFs 慢 I/O 与 Windows 车道竞争。 */
-async function prepareWslWorktree(wslEnv, hostRepoRoot, sha, runId, logFile) {
+async function prepareWslWorktree(wslEnv, hostCommonDir, sha, runId, logFile) {
   const wslBaseArgs = ['-d', wslEnv.distro, ...(wslEnv.user ? ['-u', wslEnv.user] : []), '--exec', '/bin/bash', '-s'];
   const wslHostPath = execFileSync(
     wslEnv.wslExe,
-    ['-d', wslEnv.distro, ...(wslEnv.user ? ['-u', wslEnv.user] : []), '--exec', 'wslpath', '-a', hostRepoRoot],
+    ['-d', wslEnv.distro, ...(wslEnv.user ? ['-u', wslEnv.user] : []), '--exec', 'wslpath', '-a', hostCommonDir],
     { encoding: 'utf8', windowsHide: true },
   ).trim();
+  const refName = `refs/fl-local-gate/${sha}`;
+  // 在宿主 git 中为该 SHA 挂一条临时 ref，保证 WSL 本地 transport 始终可按 ref 拉取任意提交（含 detached/PR head）
+  const git = resolveExecutable('git');
+  execFileSync(git, ['update-ref', refName, sha], { cwd: REPO_ROOT, stdio: 'pipe' });
   const wslWorktree = `$HOME/.cache/fl-local-gate/worktrees/${sha.slice(0, 10)}-${runId}`;
   const setupScript = `
 set -euo pipefail
 mkdir -p "$HOME/.cache/fl-local-gate/worktrees"
 mirror="$HOME/.cache/fl-local-gate/repo.git"
 if [ ! -d "$mirror" ]; then
-  git -c safe.directory='*' clone --bare --quiet ${JSON.stringify(wslHostPath)} "$mirror"
+  git -c safe.directory='*' init --bare --quiet "$mirror"
 fi
-git -c safe.directory='*' -C "$mirror" fetch --quiet ${JSON.stringify(wslHostPath)} ${JSON.stringify(sha)}
+git -c safe.directory='*' -C "$mirror" fetch --quiet --no-tags ${JSON.stringify(wslHostPath)} ${JSON.stringify(`+${refName}:${refName}`)}
 wt="${wslWorktree}"
 rm -rf -- "$wt"
 git -C "$mirror" worktree prune
@@ -675,6 +679,7 @@ echo "$wt"
     windowsHide: true,
     maxBuffer: 8 * 1024 * 1024,
   });
+  spawnSync(git, ['update-ref', '-d', refName], { cwd: REPO_ROOT, stdio: 'pipe' });
   if (r.status !== 0) {
     throw new Error(`在 WSL ${wslEnv.distro} 准备 worktree 失败：${r.stderr || r.stdout}`);
   }
@@ -959,7 +964,9 @@ async function main() {
       }
       if (wslEnv.mode === 'wsl') {
         const setupLog = join(logRoot, 'wsl-setup.log');
-        wslWorktree = await prepareWslWorktree(wslEnv, REPO_ROOT, sha, lock.runId, setupLog);
+        // 传 commonDir（真实 .git 目录，如 D:\fushilayout\.git），避免在 worktree 中执行时
+        // Linux git 解析不了 .git 文件里的 Windows 路径 `gitdir: D:/...`。
+        wslWorktree = await prepareWslWorktree(wslEnv, commonDir, sha, lock.runId, setupLog);
       } else {
         wslWorktree = winWorktree;
       }
