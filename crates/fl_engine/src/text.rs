@@ -2322,6 +2322,29 @@ fn compute_han_kerning_features(
     features
 }
 
+/// 连写文字的整形段（Blink `shape_result.cc` 的 `IsCursiveScript`）：字母之间不容许间隙。
+/// 按整段的文字系统判断，段内的数字、标点跟随所在段。
+fn is_cursive_shaping_script(sc: Script) -> bool {
+    [
+        script::ARABIC,
+        script::HANIFI_ROHINGYA,
+        script::MANDAIC,
+        script::MONGOLIAN,
+        script::NKO,
+        script::PHAGS_PA,
+        script::SYRIAC,
+    ]
+    .contains(&sc)
+}
+
+/// 连写文字段内仍施加 `letter-spacing` 的字形（`rest` 从该字形的字符开始）。
+///
+/// CSS Text 4 §8.2.1：连写字母之间不加字距，词间空格照加。对齐 Blink
+/// `ShapeResultSpacing::ComputeSpacing` 的 `treat_as_space`，制表符不算。
+fn spaces_cursive_run(rest: &str) -> bool {
+    matches!(rest.chars().next(), Some(' ' | '\n' | '\u{00A0}'))
+}
+
 /// CSS Text 3 §8.1 词分隔符（`word-spacing` 作用对象）：U+0020、U+00A0、U+1361、
 /// U+10100、U+10101、U+1039F、U+1091F。
 pub fn is_word_separator(ch: char) -> bool {
@@ -2952,6 +2975,7 @@ fn shape_script_uncached(
 
     let mut glyphs: Vec<ShapedGlyph> = Vec::with_capacity(infos.len());
     let mut total_advance: f64 = 0.0;
+    let cursive = is_cursive_shaping_script(shaped_script);
 
     let variable_kerning = !opts.vertical
         && !opts.rtl
@@ -3052,6 +3076,11 @@ fn shape_script_uncached(
             }
         }
 
+        let letter_spacing = if cursive && !spaces_cursive_run(&text[cluster_byte..]) {
+            0.0
+        } else {
+            letter_spacing
+        };
         if opts.vertical {
             let mut v_adv = -y_adv;
             if v_adv > 0.0 {

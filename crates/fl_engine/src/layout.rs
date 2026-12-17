@@ -1921,4 +1921,95 @@ mod advance_tests {
             }
         }
     }
+
+    fn glyph_with_adv(cluster_byte: usize, x_advance: f64) -> ShapedGlyph {
+        ShapedGlyph {
+            glyph_id: 1,
+            cluster_byte,
+            x_advance,
+            y_advance: 0.0,
+            x_offset: 0.0,
+            y_offset: 0.0,
+            synthetic_size: None,
+        }
+    }
+
+    /// `parts` 为（文本节点, 字素簇），返回每簇分到的前进宽度。
+    fn advances_for_parts(parts: &[(usize, &str)], glyphs: &[ShapedGlyph], rtl: bool) -> Vec<f64> {
+        let mut end = 0;
+        let ranges: Vec<_> = parts
+            .iter()
+            .map(|(_, text)| {
+                let start = end;
+                end += text.len();
+                (start, end)
+            })
+            .collect();
+        let owners: Vec<_> = parts.iter().map(|&(owner, _)| owner).collect();
+        distribute_glyph_advances(|pos| owners[pos], glyphs, &ranges, rtl, false)
+    }
+
+    #[test]
+    fn ligature_within_a_text_node_is_shared_evenly() {
+        assert_eq!(
+            advances_for_parts(
+                &[(1, "f"), (1, "f"), (1, "i")],
+                &[glyph_with_adv(0, 30.0)],
+                false
+            ),
+            [10.0, 10.0, 10.0]
+        );
+        // 零长的软连字符不占份额。
+        assert_eq!(
+            advances_for_parts(
+                &[(1, "f"), (1, ""), (1, "i")],
+                &[glyph_with_adv(0, 30.0)],
+                false
+            ),
+            [15.0, 0.0, 15.0]
+        );
+        assert_eq!(
+            advances_for_parts(&[(1, "စ"), (1, "ာ")], &[glyph_with_adv(0, 18.0)], false),
+            [9.0, 9.0]
+        );
+    }
+
+    #[test]
+    fn advance_stays_in_the_text_node_where_the_glyph_starts() {
+        // 高棉文 coeng、缅文介音与独立字素簇的元音、藏文叠字、emoji ZWJ 序列与旗帜。
+        for parts in [
+            &[(1, "ស"), (2, "្"), (2, "ត្រី")][..],
+            &[(1, "က"), (2, "ျွ")],
+            &[(1, "စ"), (2, "ာ")],
+            &[(1, "ས"), (2, "ྐྱ"), (3, "ོ")],
+            &[(1, "👩"), (2, "\u{200d}"), (2, "💻")],
+            &[(1, "🇯"), (2, "🇵")],
+        ] {
+            let got = advances_for_parts(parts, &[glyph_with_adv(0, 24.0)], false);
+            assert_eq!(got[0], 24.0, "{parts:?}");
+            assert!(got[1..].iter().all(|&a| a == 0.0), "{parts:?}: {got:?}");
+        }
+        // 起始节点内有两簇时，两簇均分，后一节点仍为 0。
+        assert_eq!(
+            advances_for_parts(
+                &[(1, "f"), (1, "f"), (2, "i")],
+                &[glyph_with_adv(0, 30.0)],
+                false
+            ),
+            [15.0, 15.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn rtl_glyphs_follow_logical_order() {
+        // 视觉顺序的字形：后一个字母在前；另一节点里的组合记号不分走底字的宽度。
+        assert_eq!(
+            advances_for_parts(
+                &[(1, "ب"), (2, "\u{64e}"), (3, "ت")],
+                &[glyph_with_adv(4, 9.0), glyph_with_adv(0, 7.0)],
+                true
+            ),
+            [7.0, 0.0, 9.0]
+        );
+    }
 }
