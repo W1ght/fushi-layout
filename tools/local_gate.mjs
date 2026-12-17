@@ -403,7 +403,7 @@ function runLogged(cmd, args, { cwd, env, stdinText, logFile }) {
       stream.end(() => resolveCode(code ?? 1));
     });
     if (stdinText !== undefined && child.stdin) {
-      child.stdin.end(stdinText);
+      child.stdin.end(stdinText.replace(/\r\n/g, '\n'));
     }
   });
 }
@@ -631,7 +631,7 @@ function probeWslEnv(distro, explicitUser) {
   if (!distro) return { ok: false, mode: 'wsl', reason: '未指定 WSL 发行版' };
   let wslExe;
   try {
-    wslExe = resolveExecutable('wsl.exe');
+    wslExe = resolveExecutable('wsl');
   } catch {
     return { ok: false, mode: 'wsl', reason: '找不到 wsl.exe' };
   }
@@ -660,9 +660,9 @@ set -euo pipefail
 mkdir -p "$HOME/.cache/fl-local-gate/worktrees"
 mirror="$HOME/.cache/fl-local-gate/repo.git"
 if [ ! -d "$mirror" ]; then
-  git clone --bare --quiet ${JSON.stringify(wslHostPath)} "$mirror"
+  git -c safe.directory='*' clone --bare --quiet ${JSON.stringify(wslHostPath)} "$mirror"
 fi
-git -C "$mirror" fetch --quiet ${JSON.stringify(wslHostPath)} ${JSON.stringify(sha)}
+git -c safe.directory='*' -C "$mirror" fetch --quiet ${JSON.stringify(wslHostPath)} ${JSON.stringify(sha)}
 wt="${wslWorktree}"
 rm -rf -- "$wt"
 git -C "$mirror" worktree prune
@@ -670,7 +670,7 @@ git -C "$mirror" worktree add --quiet --detach "$wt" ${JSON.stringify(sha)}
 echo "$wt"
 `;
   const r = spawnSync(wslEnv.wslExe, wslBaseArgs, {
-    input: setupScript,
+    input: setupScript.replace(/\r\n/g, '\n'),
     encoding: 'utf8',
     windowsHide: true,
     maxBuffer: 8 * 1024 * 1024,

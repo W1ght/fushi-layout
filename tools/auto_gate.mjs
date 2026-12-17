@@ -432,7 +432,8 @@ export function loadAutoGateConfig(argv, defaultConfigPath) {
 export function killProcessTree(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return;
   if (process.platform === 'win32') {
-    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    const taskkill = resolveExecutable('taskkill');
+    spawnSync(taskkill, ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
     return;
   }
   try {
