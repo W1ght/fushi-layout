@@ -232,8 +232,8 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::images::Image;
     use base64::{engine::general_purpose::STANDARD, Engine};
-    use fl_engine::images::Image;
     use skia_safe::surfaces;
 
     fn sample(color: &str, width: u8) -> VectorImage {

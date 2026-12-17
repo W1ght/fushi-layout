@@ -182,6 +182,107 @@ pub fn render_frame(
     render_parsed_frame(dom.into(), base_dir, opts, axes)
 }
 
+/// 宿主一次取回绘制结果与同一轮级联的元素样式。样式按源节点索引，
+/// 字体族是绑定后的实例键，不写入 fl-tree 或 fl-display。
+pub struct HostFrame {
+    pub scroll_plan: Option<crate::export::ScrollPlan>,
+    pub layout: LayoutOutput,
+    pub fonts: FontRegistry,
+    pub frame: Frame,
+    pub styles: BTreeMap<NodeId, ComputedStyle>,
+}
+
+pub fn render_host_frame(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+) -> Result<HostFrame, String> {
+    let root =
+        crate::local_resource::ResourceRoot::new(opts.resource_root.as_deref().unwrap_or(base_dir));
+    render_host_frame_in(document, base_dir, opts, axes, root)
+}
+
+/// 显式资源根覆盖 opts.resource_root，包内基准目录相对包根。
+pub fn render_host_frame_in(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    root: crate::local_resource::ResourceRoot,
+) -> Result<HostFrame, String> {
+    render_host_tree(document, base_dir, opts, axes, root, None)
+}
+
+/// 用脚本宿主已结算的各层文档绘制。缺少快照的槽位不再按静态地址读取。
+pub fn render_host_tree(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    root: crate::local_resource::ResourceRoot,
+    children: Option<&[Option<SubframeDoc>]>,
+) -> Result<HostFrame, String> {
+    render_host_tree_with_pointers(
+        document,
+        base_dir,
+        opts,
+        axes,
+        root,
+        children,
+        crate::style::Pointers::NONE,
+    )
+}
+
+/// 宿主提供的输入能力应用于整棵文档树，包含子窗口、容器查询和响应式选图。
+pub fn render_host_tree_with_pointers(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    root: crate::local_resource::ResourceRoot,
+    children: Option<&[Option<SubframeDoc>]>,
+    pointers: crate::style::Pointers,
+) -> Result<HostFrame, String> {
+    check_matrix(opts, axes)?;
+    let root = if children.is_some_and(|list| !list.is_empty()) {
+        root.share_tree_fonts()
+    } else {
+        root
+    };
+    let mut env = FrameEnv::with_root(axes, RasterMode::Portable, opts, root)?;
+    env.pointers = pointers;
+    let frames = match children {
+        Some(list) => Frames::Given(list),
+        None => Frames::Static {
+            ancestors: Vec::new(),
+            sandbox: crate::subframe::Sandbox::NONE,
+        },
+    };
+    let (layout, styled, scene) =
+        env.layout_document(document, base_dir, opts, &frames, FontRegistry::new())?;
+    let canvas_prefix = scene.canvas_prefix;
+    let frame = scene.frame(
+        [opts.viewport_width, opts.viewport_height],
+        opts.device_pixel_ratio,
+        &styled.fonts,
+    )?;
+    let scroll_plan = crate::export::ScrollPlan::build(
+        &styled.dom,
+        &styled.styles,
+        &layout,
+        &frame,
+        canvas_prefix,
+    );
+    Ok(HostFrame {
+        scroll_plan,
+        layout,
+        fonts: styled.fonts,
+        frame,
+        styles: styled.styles,
+    })
+}
+
 /// 生成绘制帧时也走同一套文档模式。
 pub fn render_parsed_frame(
     document: ParsedDocument,
@@ -347,6 +448,7 @@ enum Frames<'a> {
 
 /// 主文档与全部子文档共用的渲染环境。
 struct FrameEnv<'a> {
+    pointers: crate::style::Pointers,
     axes: &'a Axes<'a>,
     raster: RasterMode,
     hyphenation: HyphenationRegistry,
@@ -381,9 +483,15 @@ pub(crate) fn layout_for_script(
     base_dir: &Path,
     opts: &RenderOptions,
     axes: &Axes<'_>,
+    package: Option<&crate::local_resource::ResourceRoot>,
+    pointers: crate::style::Pointers,
 ) -> Result<(LayoutOutput, DomTree, BTreeMap<NodeId, ComputedStyle>), String> {
     check_matrix(opts, axes)?;
-    let env = FrameEnv::new(axes, RasterMode::Portable, opts, base_dir)?;
+    let mut env = match package {
+        Some(root) => FrameEnv::with_root(axes, RasterMode::Portable, opts, root.clone())?,
+        None => FrameEnv::new(axes, RasterMode::Portable, opts, base_dir)?,
+    };
+    env.pointers = pointers;
     let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), None)?;
     let computed = styled.styles.clone();
     let (output, _scene, _) =
@@ -400,6 +508,93 @@ pub(crate) fn script_media_env(opts: &RenderOptions) -> crate::style::MediaEnv {
         opts.viewport_height,
         opts.device_pixel_ratio,
     )
+}
+
+/// 静态宿主的原生分页结果（#144，待评审）。在同一条分页带上选择页盒，
+/// 每次只分配目标页的位图。与连续帧一样，字体必须取自该次排版。
+pub struct HostPages {
+    pub layout: LayoutOutput,
+    pub styles: BTreeMap<NodeId, ComputedStyle>,
+    pub paint: HostPagePaint,
+}
+
+/// 保留页盒、字体和绘制命令。建立定位索引后，宿主可释放分页排版树和计算样式。
+pub struct HostPagePaint {
+    pages: Vec<Page>,
+    fonts: FontRegistry,
+    frame: Frame,
+    origin: usize,
+}
+
+impl HostPagePaint {
+    pub fn pages(&self) -> &[Page] {
+        &self.pages
+    }
+
+    /// 画布底色铺满每个页盒。所有前景命令（包括裁剪与子框架）共用
+    /// 页盒的平移，避免逐条改写原始坐标造成翻页往返漂移。
+    pub fn page_frame(&mut self, index: usize) -> Result<(&Frame, &FontRegistry), String> {
+        use crate::frame::Command;
+        let page = self.pages.get(index).ok_or("页号越界")?.page_box;
+        self.frame.viewport = [page.width, page.height];
+        for item in &mut self.frame.commands[..self.origin] {
+            let Command::Box { rect, .. } = item else {
+                return Err("画布底色命令无效".into());
+            };
+            rect.width = page.width;
+            rect.height = page.height;
+        }
+        self.frame.commands[self.origin] = Command::PushTransform {
+            matrix: [1., 0., -page.x, 0., 1., -page.y, 0., 0., 1.],
+            layer: false,
+        };
+        Ok((&self.frame, &self.fonts))
+    }
+}
+
+/// 对宿主已解析的静态章节执行与 render_paged 相同的原生分页，沿用包资源边界。
+pub fn render_host_pages(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    root: crate::local_resource::ResourceRoot,
+    pointers: crate::style::Pointers,
+    page: &PageOptions,
+) -> Result<HostPages, String> {
+    check_matrix(opts, axes)?;
+    let mut env = FrameEnv::with_root(axes, RasterMode::Portable, opts, root)?;
+    env.pointers = pointers;
+    let frames = Frames::Static {
+        ancestors: Vec::new(),
+        sandbox: crate::subframe::Sandbox::NONE,
+    };
+    let mut styled = env.cascade(document, base_dir, opts, FontRegistry::new(), Some(page))?;
+    let (layout, scene, pages) = env.layout_styled(&mut styled, base_dir, opts, &frames)?;
+    let origin = scene.canvas_prefix;
+    let mut frame = scene.frame(
+        [opts.viewport_width, opts.viewport_height],
+        opts.device_pixel_ratio,
+        &styled.fonts,
+    )?;
+    frame.commands.insert(
+        origin,
+        crate::frame::Command::PushTransform {
+            matrix: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+            layer: false,
+        },
+    );
+    frame.commands.push(crate::frame::Command::Pop);
+    Ok(HostPages {
+        layout,
+        styles: styled.styles,
+        paint: HostPagePaint {
+            pages,
+            fonts: styled.fonts,
+            frame,
+            origin,
+        },
+    })
 }
 
 /// 原生分页（新增 API，见 docs/pagination.md）。`opts` 的视口尺寸是 `@page { size: auto }`
@@ -461,6 +656,27 @@ fn layout(
     frames: Option<&[Option<SubframeDoc>]>,
     document_path: Option<&Path>,
 ) -> Result<(LayoutOutput, FontRegistry, Scene), String> {
+    layout_with_styles(
+        document,
+        base_dir,
+        opts,
+        axes,
+        raster,
+        frames,
+        document_path,
+    )
+    .map(|(layout, styled, scene)| (layout, styled.fonts, scene))
+}
+
+fn layout_with_styles(
+    document: ParsedDocument,
+    base_dir: &Path,
+    opts: &RenderOptions,
+    axes: &Axes<'_>,
+    raster: RasterMode,
+    frames: Option<&[Option<SubframeDoc>]>,
+    document_path: Option<&Path>,
+) -> Result<(LayoutOutput, Styled, Scene), String> {
     check_matrix(opts, axes)?;
     let env = FrameEnv::new(axes, raster, opts, base_dir)?;
     let frames = match frames {
@@ -484,6 +700,22 @@ impl<'a> FrameEnv<'a> {
         opts: &RenderOptions,
         base_dir: &Path,
     ) -> Result<Self, String> {
+        Self::with_root(
+            axes,
+            raster,
+            opts,
+            crate::local_resource::ResourceRoot::new(
+                opts.resource_root.as_deref().unwrap_or(base_dir),
+            ),
+        )
+    }
+
+    fn with_root(
+        axes: &'a Axes<'a>,
+        raster: RasterMode,
+        opts: &RenderOptions,
+        root: crate::local_resource::ResourceRoot,
+    ) -> Result<Self, String> {
         let hyphenation = match &opts.hyphen_data_dir {
             Some(dir) => HyphenationRegistry::builtin_with_dir(dir)?,
             None => HyphenationRegistry::builtin(),
@@ -492,10 +724,9 @@ impl<'a> FrameEnv<'a> {
             axes,
             raster,
             hyphenation,
+            pointers: crate::style::Pointers::file_input(),
             frames_left: Cell::new(crate::subframe::MAX_FRAMES),
-            root: crate::local_resource::ResourceRoot::new(
-                opts.resource_root.as_deref().unwrap_or(base_dir),
-            ),
+            root,
         })
     }
 
@@ -507,10 +738,10 @@ impl<'a> FrameEnv<'a> {
         opts: &RenderOptions,
         frames: &Frames<'_>,
         font_registry: FontRegistry,
-    ) -> Result<(LayoutOutput, FontRegistry, Scene), String> {
+    ) -> Result<(LayoutOutput, Styled, Scene), String> {
         let mut styled = self.cascade(document, base_dir, opts, font_registry, None)?;
         let (output, scene, _) = self.layout_styled(&mut styled, base_dir, opts, frames)?;
-        Ok((output, styled.fonts, scene))
+        Ok((output, styled, scene))
     }
 
     /// 按注入方式准备 DOM 与采纳样式表，再加载样式表并层叠（字体匹配之前）。给出 `page` 时
@@ -541,6 +772,7 @@ impl<'a> FrameEnv<'a> {
             css: axes.css(opts.font_size_px, &opts.line_height),
             predeclared_layer: Some(MatrixInjection::LAYER_NAME),
         });
+        font_registry.add_fallback_fonts(self.root.fallback_fonts());
         let mut style_engine = load_document_styles_in(
             &dom,
             base_dir,
@@ -552,6 +784,7 @@ impl<'a> FrameEnv<'a> {
         style_engine.scripting = scripting;
         // 媒体查询的 `resolution` 取参考端的 DPR（见 MediaEnv::reference）。
         style_engine.device_pixel_ratio = opts.device_pixel_ratio;
+        style_engine.pointers = self.pointers;
         // 分页时视口是首页的页面区域（css-page-3 §3.2；Blink 的初始包含块按首页求）。各页的页盒与
         // 页边距由页面选择器决定，先用调用方视口求一次样式，得到根元素样式、用到的页名与首页页名。
         let mut styles = style_engine.compute_tree_with_viewport(
@@ -594,7 +827,8 @@ impl<'a> FrameEnv<'a> {
             viewport,
             page_model,
         };
-        self.settle_containers(&style_engine, &mut styled, opts)?;
+        self.settle_containers(base_dir, &style_engine, &mut styled, opts)?;
+        style_engine.resolve_host_images(&mut styled.styles, base_dir);
         Ok(styled)
     }
 
@@ -607,6 +841,7 @@ impl<'a> FrameEnv<'a> {
     /// 也就不必消耗子框架预算（`subframe::MAX_FRAMES`）。最终排版由 [`Self::layout_styled`] 完成。
     fn settle_containers(
         &self,
+        base_dir: &Path,
         engine: &StyleEngine,
         styled: &mut Styled,
         opts: &RenderOptions,
@@ -629,6 +864,11 @@ impl<'a> FrameEnv<'a> {
                 self.raster,
                 &mut |_| Ok(None),
                 styled.page_model.as_ref(),
+                Some(crate::layout::ImageResources {
+                    root: &self.root,
+                    dir: base_dir,
+                    pointers: self.pointers,
+                }),
             )?;
             let measured =
                 measure_containers(&styled.dom, &styled.styles, &output.layout_dump.root);
@@ -694,6 +934,11 @@ impl<'a> FrameEnv<'a> {
                 self.raster,
                 &mut embed,
                 page_model.as_ref(),
+                Some(crate::layout::ImageResources {
+                    root: &self.root,
+                    dir: base_dir,
+                    pointers: self.pointers,
+                }),
             )?
         };
         for (key, font) in std::mem::take(&mut scene.foreign_fonts) {
@@ -768,15 +1013,21 @@ impl<'a> FrameEnv<'a> {
                         },
                     ),
                     FrameSource::File(path) => {
-                        let normalized = crate::subframe::normalized(&path);
+                        let Some(normalized) = self
+                            .root
+                            .key(&path, crate::local_resource::MAX_DOCUMENT_BYTES)
+                        else {
+                            return Ok(None);
+                        };
                         if !crate::subframe::recursion_allowed(&normalized, ancestors) {
                             return Ok(None);
                         }
                         // 子框架文档同样限定在资源根之下（UNC、设备路径、根外与超限的文件不加载）。
-                        let Some((bytes, _)) = self
-                            .root
-                            .read(&path, crate::local_resource::MAX_DOCUMENT_BYTES)
-                        else {
+                        let Some(bytes) = self.root.bytes(
+                            crate::local_resource::ResourceKind::Frame,
+                            &normalized,
+                            crate::local_resource::MAX_DOCUMENT_BYTES,
+                        ) else {
                             return Ok(None);
                         };
                         let html = String::from_utf8_lossy(
@@ -813,13 +1064,14 @@ impl<'a> FrameEnv<'a> {
             viewport_height: height,
             ..opts.clone()
         };
-        let (out, fonts, scene) = self.layout_document(
+        let (out, styled, scene) = self.layout_document(
             document,
             &child_base,
             &child_opts,
             &child_frames,
             registry.sharing_files(),
         )?;
+        let fonts = styled.fonts;
         let frame = scene.frame(request.viewport, opts.device_pixel_ratio, &fonts)?;
         let faces = frame
             .fonts

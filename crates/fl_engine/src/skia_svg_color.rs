@@ -69,8 +69,8 @@ pub(super) fn paint(group: &usvg::Group) -> Option<Paint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::images::Image;
     use base64::{engine::general_purpose::STANDARD, Engine};
-    use fl_engine::images::Image;
 
     fn accepts(color_space: &str, alpha: &str) -> bool {
         let text = format!(

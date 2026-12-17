@@ -1388,6 +1388,45 @@ impl ScriptDom {
         out
     }
 
+    /// HTML 重解析会拼接相邻文本并丢弃空节点。仅在确实需要时记录各直接子节点的
+    /// UTF-8 长度，非文本用分号占位。普通 innerHTML / outerHTML 不经过此处。
+    fn snapshot_text_runs(&self, id: NodeId) -> Option<String> {
+        use std::fmt::Write;
+        let children = self.serialization_children_of(id)?;
+        let mut previous = false;
+        let mut poll = Poller::new();
+        let needed = children.iter().any(|&child| {
+            if poll.tick() {
+                return true;
+            }
+            let NodeKind::Text(text) = &self.nodes[child].kind else {
+                previous = false;
+                return false;
+            };
+            let split = previous || text.is_empty();
+            previous = true;
+            split
+        });
+        if !needed {
+            return None;
+        }
+        let mut value = String::new();
+        for &child in children {
+            if poll.tick() {
+                return None;
+            }
+            if let NodeKind::Text(text) = &self.nodes[child].kind {
+                if !value.is_empty() && !value.ends_with(';') {
+                    value.push(',');
+                }
+                write!(value, "{}", text.len()).ok()?;
+            } else {
+                value.push(';');
+            }
+        }
+        Some(value)
+    }
+
     fn serialize_node(&self, root: NodeId, out: &mut String) {
         self.serialize_node_with(root, out, None);
     }
@@ -1463,6 +1502,7 @@ impl ScriptDom {
                             crate::node_state::reserved_name(
                                 crate::node_state::VIEWPORT_SCROLL_ATTR,
                             ),
+                            crate::node_state::reserved_name(crate::node_state::TEXT_RUNS_ATTR),
                         ]
                     });
                     for (k, v) in attrs.iter() {
@@ -1480,6 +1520,7 @@ impl ScriptDom {
                         let reserved = [
                             (names[0], self.scroll_offset_attr(id)),
                             (names[1], self.viewport_scroll_attr(id)),
+                            (names[2], self.snapshot_text_runs(id)),
                         ];
                         for (name, value) in reserved {
                             if let Some(value) = value {
@@ -1889,12 +1930,14 @@ fn parse_declarations(raw: &str) -> Vec<Declaration> {
             continue;
         };
         let key = k.trim().to_ascii_lowercase();
-        let mut val = v.trim();
-        let mut important = false;
-        if val.len() >= 10 && val[val.len() - 10..].eq_ignore_ascii_case("!important") {
-            val = val[..val.len() - 10].trim_end();
-            important = true;
-        }
+        let value = v.trim();
+        // 按 ASCII 分隔符定位，不能假设末尾十个字节从 UTF-8 字符边界开始。
+        let (val, important) = match value.rsplit_once('!') {
+            Some((prefix, suffix)) if suffix.eq_ignore_ascii_case("important") => {
+                (prefix.trim_end(), true)
+            }
+            _ => (value, false),
+        };
         if key.is_empty() || val.is_empty() {
             continue;
         }
@@ -2531,6 +2574,23 @@ impl TreeSink for ArenaSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declaration_priority_respects_multibyte_values() {
+        for value in ["日本語です", "汉字字体", "🍎🍐🍊", "日本!語です", "ééééééa"]
+        {
+            let css = format!("font-family:{value}; color: red !ImPoRtAnT; color: blue; --x:{value}!IMPORTANT; --x: fallback");
+            let decls = parse_declarations(&css);
+            assert_eq!(
+                decls,
+                vec![
+                    ("font-family".into(), value.into(), false),
+                    ("color".into(), "red".into(), true),
+                    ("--x".into(), value.into(), true),
+                ]
+            );
+        }
+    }
 
     /// 人为构造父子环（公开 API 会拒绝成环，这里直接改 Arena）并装上「立即中断」的检查函数：
     /// 序列化、克隆与各树遍历都必须在轮询点停下，而不是无限循环、输出无限增长。

@@ -364,6 +364,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "fl_ffi"
+version = "0.1.0"
+dependencies = [
+ "fl_host",
+ "serde_json",
+]
+
+[[package]]
+name = "fl_host"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "fl_engine",
+ "fl_script",
+ "fl_tree",
+ "icu_properties",
+ "serde",
+ "serde_json",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "fl_script"
 version = "0.1.0"
 dependencies = [

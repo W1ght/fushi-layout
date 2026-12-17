@@ -1,0 +1,698 @@
+//! 静态文档会话原型，公共契约评审见 #144。所有操作由所属窗口串行调用。
+pub mod endpoint;
+pub mod overlay;
+pub mod semantics;
+pub mod text;
+use fl_engine::{
+    dom::{DomTree, ParsedDocument},
+    fonts::FontRegistry,
+    frame::Frame,
+    layout::LayoutOutput,
+    local_resource::{ResourceRoot, ScriptReads},
+    pipeline::{render_host_tree_with_pointers, Axes, HostFrame},
+    style::MatrixInjection,
+    RenderOptions,
+};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+pub use fl_engine::local_resource::{ResourceKind, ResourceProvider};
+pub use fl_engine::style::{Pointer, Pointers};
+
+static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(1);
+const MAX_EVENTS: usize = 256;
+
+/// 文档代号只用于判等，不能在耗尽后回绕。失败时用竞争者写入的最新值重新计算。
+fn allocate_document(counter: &AtomicU64) -> Result<u64, Error> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1).ok_or(Error::Exhausted)?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(id) => return Ok(id),
+            Err(value) => current = value,
+        }
+    }
+}
+
+/// 同一文档重排后保留 document，递增 revision。不可跨会话复用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Version {
+    pub document: u64,
+    pub revision: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Closed,
+    Empty,
+    Stale,
+    Exhausted,
+    InvalidRoot,
+    InvalidPoint,
+    InvalidRange,
+    QueueFull,
+    InvalidView,
+    InvalidRequest,
+    UnsupportedVersion,
+    Render(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    pub width: f64,
+    pub height: f64,
+    pub dpr: f64,
+    pub font_size: f64,
+    pub scale: f64,
+    pub line_height: String,
+    pub writing_mode: String,
+    pub theme: String,
+    pub pointers: Pointers,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            width: 360.,
+            height: 640.,
+            dpr: 1.,
+            font_size: 16.,
+            scale: 1.,
+            line_height: "normal".into(),
+            writing_mode: "horizontal-tb".into(),
+            theme: "light".into(),
+            pointers: Default::default(),
+        }
+    }
+}
+
+/// 帧、布局和字体总是同一轮渲染的结果。
+pub struct Snapshot {
+    pub version: Version,
+    pub view: View,
+    pub layout: LayoutOutput,
+    pub fonts: FontRegistry,
+    pub frame: Frame,
+    pub text: text::Model,
+    scroll_plan: Option<fl_engine::ScrollPlan>,
+    layout_revision: u64,
+    rasters: fl_engine::RasterCache,
+}
+
+impl Snapshot {
+    fn project(&self, version: Version, scroll: [f64; 2]) -> Option<Self> {
+        let (layout, frame) =
+            self.scroll_plan
+                .as_ref()?
+                .project(&self.layout, &self.frame, scroll)?;
+        let [x, y] = self.layout.script_geometry.viewport_scroll;
+        Some(Self {
+            layout,
+            frame,
+            version,
+            text: self.text.translated(x - scroll[0], y - scroll[1]),
+            view: self.view.clone(),
+            fonts: self.fonts.clone(),
+            scroll_plan: self.scroll_plan.clone(),
+            layout_revision: self.layout_revision,
+            rasters: self.rasters.clone(),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Resources {
+    dir: PathBuf,
+    source: ResourceRoot,
+    frames: Option<Vec<Option<fl_engine::subframe::SubframeDoc>>>,
+}
+
+impl Resources {
+    fn directory(root: &Path) -> Result<Self, Error> {
+        let (dir, source) = ResourceRoot::directory(root).ok_or(Error::InvalidRoot)?;
+        Ok(Self {
+            dir,
+            source,
+            frames: None,
+        })
+    }
+
+    fn package(provider: std::sync::Arc<dyn ResourceProvider>) -> Self {
+        Self {
+            dir: PathBuf::new(),
+            source: ResourceRoot::package(provider),
+            frames: None,
+        }
+    }
+}
+
+struct Document {
+    pages: Option<Box<endpoint::chapter::pages::Deck>>,
+    chapter: Option<std::sync::Arc<endpoint::chapter::Index>>,
+    parsed: ParsedDocument,
+    root: Resources,
+    snapshot: Snapshot,
+}
+
+impl View {
+    fn layout_options(&self, document: u64) -> (RenderOptions, Axes<'_>) {
+        let opts = RenderOptions {
+            case_id: format!("host/{document}"),
+            viewport_width: self.width,
+            viewport_height: self.height,
+            device_pixel_ratio: self.dpr,
+            font_size_px: self.font_size,
+            line_height: self.line_height.clone(),
+            matrix_injection: MatrixInjection::Layer,
+            hyphen_data_dir: None,
+            resource_root: None,
+        };
+        let axes = Axes {
+            writing_mode: &self.writing_mode,
+            theme: &self.theme,
+            scale: self.scale,
+        };
+
+        (opts, axes)
+    }
+}
+
+fn render(
+    parsed: &ParsedDocument,
+    root: &Resources,
+    view: View,
+    version: Version,
+    scroll: [f64; 2],
+    rasters: fl_engine::RasterCache,
+    reads: Option<&ScriptReads>,
+) -> Result<Snapshot, Error> {
+    let (opts, axes) = view.layout_options(version.document);
+    let mut document = parsed.clone();
+    if scroll != [0., 0.] {
+        document
+            .set_viewport_scroll(scroll)
+            .map_err(Error::Render)?;
+    }
+    let HostFrame {
+        scroll_plan,
+        layout,
+        fonts,
+        frame,
+        styles,
+    } = render_host_tree_with_pointers(
+        document,
+        &root.dir,
+        &opts,
+        &axes,
+        reads.map_or(&root.source, ScriptReads::root).clone(),
+        root.frames.as_deref(),
+        view.pointers,
+    )
+    .map_err(Error::Render)?;
+    Ok(Snapshot {
+        layout_revision: version.revision,
+        rasters,
+        scroll_plan,
+        text: text::Model::build(&parsed.dom, &layout.layout_dump.root, &styles),
+        version,
+        view,
+        layout,
+        fonts,
+        frame,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Input {
+    Tap { x: f64, y: f64 },
+    Scroll { dx: f64, dy: f64 },
+}
+
+#[derive(Default)]
+pub struct Session {
+    document: Option<Document>,
+    inputs: VecDeque<Input>,
+    closed: bool,
+}
+
+impl Session {
+    /// 仅接受宿主为当前内容指定的资源目录。脚本关闭，加载失败不改变已发布状态。
+    pub fn load(&mut self, html: &str, root: &Path, view: View) -> Result<Version, Error> {
+        self.load_with(html, root, view, |s| Ok(s.version))
+    }
+
+    // 帧的序列化和绘制也可能失败。在产出回复之前始终保留上一版。
+    fn load_with<T>(
+        &mut self,
+        html: &str,
+        root: &Path,
+        view: View,
+        prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        self.load_in(html, Resources::directory(root)?, view, prepare)
+    }
+
+    /// 以宿主包根为文档基准目录。切换文档时连同资源提供方一起替换。
+    pub fn load_package(
+        &mut self,
+        html: &str,
+        provider: std::sync::Arc<dyn ResourceProvider>,
+        view: View,
+    ) -> Result<Version, Error> {
+        self.load_in(html, Resources::package(provider), view, |s| Ok(s.version))
+    }
+
+    /// 仅接受当前版本的宿主媒体请求。不会执行脚本或启动音频。
+    pub fn media(
+        &self,
+        version: Version,
+        kind: ResourceKind,
+        href: &str,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let doc = self.current(version)?;
+        Ok(doc.root.source.media(kind, &doc.root.dir, href))
+    }
+
+    fn load_in<T>(
+        &mut self,
+        html: &str,
+        root: Resources,
+        view: View,
+        prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        self.load_parsed(
+            DomTree::parse_document_scripting(html, false),
+            root,
+            None,
+            None,
+            view,
+            prepare,
+        )
+    }
+
+    fn load_parsed<T>(
+        &mut self,
+        parsed: ParsedDocument,
+        root: Resources,
+        chapter: Option<endpoint::chapter::Index>,
+        reads: Option<&ScriptReads>,
+        view: View,
+        prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        let document = allocate_document(&NEXT_DOCUMENT)?;
+        let version = Version {
+            document,
+            revision: 0,
+        };
+        let snapshot = render(
+            &parsed,
+            &root,
+            view,
+            version,
+            [0., 0.],
+            Default::default(),
+            reads,
+        )?;
+        let reply = prepare(&snapshot)?;
+        self.document = Some(Document {
+            pages: None,
+            chapter: chapter.map(std::sync::Arc::new),
+            parsed,
+            root,
+            snapshot,
+        });
+        self.inputs.clear();
+        Ok(reply)
+    }
+
+    fn current(&self, version: Version) -> Result<&Document, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        let doc = self.document.as_ref().ok_or(Error::Empty)?;
+        if version != doc.snapshot.version {
+            return Err(Error::Stale);
+        }
+        Ok(doc)
+    }
+
+    pub fn snapshot(&self, version: Version) -> Result<&Snapshot, Error> {
+        Ok(&self.current(version)?.snapshot)
+    }
+
+    /// 复用解析后的文档。新快照成功后才废弃旧坐标系的事件。
+    pub fn reflow(&mut self, version: Version, view: View) -> Result<Version, Error> {
+        self.reflow_with(version, view, |s| Ok(s.version))
+    }
+
+    fn reflow_with<T>(
+        &mut self,
+        version: Version,
+        view: View,
+        prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let doc = self.current(version)?;
+        if view == doc.snapshot.view {
+            return prepare(&doc.snapshot);
+        }
+        let scroll = if view.writing_mode == doc.snapshot.view.writing_mode {
+            doc.snapshot.layout.script_geometry.viewport_scroll
+        } else {
+            [0., 0.]
+        };
+        self.update(version, view, scroll, prepare)
+    }
+
+    /// 视口绝对坐标，竖排从右向左的 x 范围为负数。沿用排版端的滚动原点。
+    pub fn scroll_to(&mut self, version: Version, offset: [f64; 2]) -> Result<Version, Error> {
+        self.scroll_with(version, offset, |s| Ok(s.version))
+    }
+
+    fn scroll_with<T>(
+        &mut self,
+        version: Version,
+        mut offset: [f64; 2],
+        prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let snap = self.snapshot(version)?;
+        let geometry = &snap.layout.script_geometry;
+        for (value, [min, max]) in offset.iter_mut().zip(geometry.viewport_scroll_range) {
+            if !value.is_finite() {
+                return Err(Error::InvalidPoint);
+            }
+            *value = value.clamp(min, max);
+        }
+        if offset == geometry.viewport_scroll {
+            return prepare(snap);
+        }
+        self.update(version, snap.view.clone(), offset, prepare)
+    }
+
+    fn update<T>(
+        &mut self,
+        version: Version,
+        view: View,
+        scroll: [f64; 2],
+        prepare: impl FnOnce(&Snapshot) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let doc = self.current(version)?;
+        let next = Version {
+            revision: version.revision.checked_add(1).ok_or(Error::Exhausted)?,
+            ..version
+        };
+        let projected = if doc.snapshot.view == view {
+            doc.snapshot.project(next, scroll)
+        } else {
+            None
+        };
+        let snapshot = match projected {
+            Some(snapshot) => snapshot,
+            None => render(
+                &doc.parsed,
+                &doc.root,
+                view,
+                next,
+                scroll,
+                doc.snapshot.rasters.clone(),
+                None,
+            )?,
+        };
+        let reply = prepare(&snapshot)?;
+        let active = self.document.as_mut().ok_or(Error::Empty)?;
+        if active.snapshot.view != snapshot.view {
+            active.pages = None;
+        }
+        active.snapshot = snapshot;
+        self.inputs.clear();
+        Ok(reply)
+    }
+
+    pub fn enqueue(&mut self, version: Version, input: Input) -> Result<(), Error> {
+        self.current(version)?;
+        let (a, b) = match input {
+            Input::Tap { x, y } => (x, y),
+            Input::Scroll { dx, dy } => (dx, dy),
+        };
+        if !a.is_finite() || !b.is_finite() {
+            return Err(Error::InvalidPoint);
+        }
+        if self.inputs.len() >= MAX_EVENTS {
+            return Err(Error::QueueFull);
+        }
+        self.inputs.push_back(input);
+        Ok(())
+    }
+
+    pub fn next_input(&mut self, version: Version) -> Result<Option<Input>, Error> {
+        self.current(version)?;
+        Ok(self.inputs.pop_front())
+    }
+
+    pub fn close(&mut self) {
+        self.document = None;
+        self.inputs.clear();
+        self.closed = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const HTML: &str = "<!doctype html><style>body{margin:0}div{height:2em}</style><div></div>";
+    const TAP: Input = Input::Tap { x: 2., y: 3. };
+    fn load(s: &mut Session) -> Version {
+        s.load(HTML, Path::new("."), View::default()).unwrap()
+    }
+
+    #[test]
+    fn document_ids_are_unique_and_never_wrap() {
+        let counter = AtomicU64::new(u64::MAX - 128);
+        let mut ids = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..16)
+                            .map(|_| allocate_document(&counter).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        ids.sort_unstable();
+        assert_eq!(ids, (u64::MAX - 128..u64::MAX).collect::<Vec<_>>());
+        assert_eq!(allocate_document(&counter), Err(Error::Exhausted));
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn reflow_changes_geometry_and_invalidates_events() {
+        let mut s = Session::default();
+        let v = load(&mut s);
+        s.enqueue(v, TAP).unwrap();
+        assert_eq!(s.reflow(v, View::default()), Ok(v));
+        let height = |s: &Session, v: Version| {
+            s.snapshot(v).unwrap().layout.layout_dump.root.children[1].children[0]
+                .rect
+                .height
+        };
+        assert_eq!(height(&s, v), 32.);
+        let next = s
+            .reflow(
+                v,
+                View {
+                    width: 480.,
+                    font_size: 22.,
+                    ..View::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(height(&s, next), 44.);
+        assert_eq!(s.snapshot(next).unwrap().frame.viewport, [480., 640.]);
+        assert_eq!(v.document, next.document);
+        assert_eq!(s.next_input(next), Ok(None));
+        assert_eq!(s.enqueue(v, TAP), Err(Error::Stale));
+    }
+
+    #[test]
+    fn failed_frame_encoding_does_not_publish_a_revision() {
+        let mut session = Session::default();
+        let old = load(&mut session);
+        session.enqueue(old, TAP).unwrap();
+        fn fail(_: &Snapshot) -> Result<(), Error> {
+            Err(Error::Render("模拟编码失败".into()))
+        }
+        assert!(session
+            .reflow_with(
+                old,
+                View {
+                    font_size: 26.,
+                    ..View::default()
+                },
+                fail
+            )
+            .is_err());
+        assert!(session
+            .load_with("replace", Path::new("."), View::default(), fail)
+            .is_err());
+        assert_eq!(session.snapshot(old).unwrap().view, View::default());
+        assert_eq!(session.next_input(old), Ok(Some(TAP)));
+    }
+
+    #[test]
+    fn failure_preserves_snapshot_and_queue() {
+        let mut s = Session::default();
+        let v = load(&mut s);
+        s.enqueue(v, TAP).unwrap();
+        let invalid = View {
+            width: f64::NAN,
+            ..View::default()
+        };
+        assert!(matches!(
+            s.reflow(v, invalid.clone()),
+            Err(Error::Render(_))
+        ));
+        assert!(matches!(
+            s.load("new", Path::new("."), invalid),
+            Err(Error::Render(_))
+        ));
+        assert_eq!(s.next_input(v), Ok(Some(TAP)));
+        assert_eq!(s.snapshot(v).unwrap().view, View::default());
+    }
+
+    #[test]
+    fn windows_and_replacements_are_isolated() {
+        let mut a = Session::default();
+        let mut b = Session::default();
+        let old = load(&mut a);
+        let other = load(&mut b);
+        assert_eq!(a.enqueue(other, TAP), Err(Error::Stale));
+        for _ in 0..MAX_EVENTS {
+            a.enqueue(old, TAP).unwrap();
+        }
+        assert_eq!(a.enqueue(old, TAP), Err(Error::QueueFull));
+        let new = load(&mut a);
+        assert_eq!(a.next_input(new), Ok(None));
+        assert_eq!(a.next_input(old), Err(Error::Stale));
+        a.close();
+        a.close();
+        assert_eq!(a.next_input(new), Err(Error::Closed));
+        assert_eq!(
+            a.load(HTML, Path::new("."), View::default()),
+            Err(Error::Closed)
+        );
+        assert_eq!(b.enqueue(other, TAP), Ok(()));
+    }
+    fn assert_projected_matches_layout(html: &str, mode: &str, delta: [f64; 2]) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+        let mut s = Session::default();
+        let view = View {
+            width: 240.,
+            height: 220.,
+            dpr: 2.,
+            font_size: 18.,
+            writing_mode: mode.into(),
+            ..View::default()
+        };
+        let mut v = s.load(html, &root, view.clone()).unwrap();
+        assert!(
+            s.snapshot(v).unwrap().scroll_plan.is_some(),
+            "该用例应复用已有排版"
+        );
+        for offset in [delta, [delta[0] * 2., delta[1] * 2.], [0., 0.]] {
+            let previous = v;
+            v = s.scroll_to(v, offset).unwrap();
+            assert_ne!(v, previous);
+            let doc = s.current(v).unwrap();
+            let full = render(
+                &doc.parsed,
+                &doc.root,
+                view.clone(),
+                v,
+                offset,
+                Default::default(),
+                None,
+            )
+            .unwrap();
+            let fast = s.snapshot(v).unwrap();
+            assert_eq!(fast.layout.script_geometry.viewport_scroll, offset);
+            assert_eq!(fast.layout.layout_dump, full.layout.layout_dump);
+            assert_eq!(
+                fast.layout.script_geometry.layout_rects,
+                full.layout.script_geometry.layout_rects
+            );
+            assert_eq!(
+                fast.layout.script_geometry.fragments,
+                full.layout.script_geometry.fragments
+            );
+            assert_eq!(fast.frame, full.frame);
+            assert_eq!(fast.layout.display_list, full.layout.display_list);
+            assert_eq!(fast.text.body.value, full.text.body.value);
+            for (a, b) in fast.text.body.spans.iter().zip(&full.text.body.spans) {
+                assert_eq!(a.rects, b.rects);
+            }
+            assert_eq!(fast.text.semantics.len(), full.text.semantics.len());
+            for (a, b) in fast.text.semantics.iter().zip(&full.text.semantics) {
+                assert_eq!(a.bounds, b.bounds);
+            }
+            for x in (0..240).step_by(11) {
+                for y in (0..220).step_by(13) {
+                    assert_eq!(
+                        fast.layout.hit_map.hit_test(x as f64, y as f64),
+                        full.layout.hit_map.hit_test(x as f64, y as f64)
+                    );
+                }
+            }
+            assert_eq!(fast.png().unwrap(), full.png().unwrap());
+        }
+    }
+
+    #[test]
+    fn scroll_reuses_layout_across_axes_and_preserves_frame() {
+        let html=format!(r#"<!doctype html><html lang="ja" data-fl-flow="neutral"><link rel="stylesheet" href="fonts.css"><style>body{{font-family:var(--fl-font-japanese);margin:20px;line-height:1.85}}p{{background:#eef}}rt{{font-size:0.55em}}</style><body>{}"#,
+        "<p>朝の<ruby>東京<rt>とうきょう</rt></ruby>は、<a href='entry://word'>静か</a>だった。</p>".repeat(12));
+        assert_projected_matches_layout(&html, "horizontal-tb", [0., 113.]);
+        assert_projected_matches_layout(&html, "vertical-rl", [-103., 0.]);
+        assert_projected_matches_layout(&html, "vertical-lr", [103., 0.]);
+    }
+
+    #[test]
+    fn viewport_dependent_styles_use_full_layout() {
+        for css in [
+            "position:fixed;top:0",
+            "position:sticky;top:0",
+            "content-visibility:auto",
+            "transform:translateX(12px)",
+        ] {
+            let html=format!("<!doctype html><div style='{css};height:24px;background:red'></div><div style='height:1800px'></div>");
+            let mut s = Session::default();
+            let v = s.load(&html, Path::new("."), View::default()).unwrap();
+            assert!(s.snapshot(v).unwrap().scroll_plan.is_none(), "{css}");
+            let next = s.scroll_to(v, [0., 80.]).unwrap();
+            assert_eq!(
+                s.snapshot(next)
+                    .unwrap()
+                    .layout
+                    .script_geometry
+                    .viewport_scroll,
+                [0., 80.]
+            );
+        }
+    }
+}

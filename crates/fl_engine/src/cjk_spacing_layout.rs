@@ -123,6 +123,40 @@ impl LayoutContext<'_> {
         ideographic.unwrap_or(style.font_size) / 8.0
     }
 
+    /// Blink 的 SpacingApplier 在有间距机会时才推进当前文本项。
+    /// 如果上个机会仍停在更早的文本项，这次跨过整个左项才找到边界，
+    /// 空隙属于右项的开头。禁用间距的文本项也会推进游标，但其内部会跳过。
+    fn space_at_start(&self, items: &[InlineItem], at: usize, chinese: bool) -> bool {
+        if at == 0 || at >= items.len() {
+            return false;
+        }
+        let left = &items[at - 1];
+        let right = &items[at];
+        if !left.is_plain_text()
+            || !right.is_plain_text()
+            || left.paint_owner() == right.paint_owner()
+            || self.style(left.owner_elem).text_autospace != TextAutospace::Normal
+            || self.style(right.owner_elem).text_autospace != TextAutospace::Normal
+            || !cjk_spacing::autospace_boundary(&left.shaped_text, &right.shaped_text, chinese)
+        {
+            return false;
+        }
+        for pair in items[..at].windows(2).rev() {
+            let (a, b) = (&pair[0], &pair[1]);
+            if !a.is_plain_text() || !b.is_plain_text() {
+                break;
+            }
+            if !cjk_spacing::autospace_boundary(&a.shaped_text, &b.shaped_text, chinese) {
+                continue;
+            }
+            if self.style(a.owner_elem).text_autospace != TextAutospace::Normal {
+                continue;
+            }
+            return b.paint_owner() != left.paint_owner();
+        }
+        false
+    }
+
     /// 对一个样式 / 字体子段的整形结果加上 `text-autospace` 间距。
     ///
     /// `end` 是子段之后的第一项在 `items` 里的下标：只有该项是同样启用 `text-autospace` 的文本时，
@@ -150,11 +184,31 @@ impl LayoutContext<'_> {
             .and_then(|it| it.shaped_text.chars().next());
         let lang = self.autospace_lang(sub.owner_elem);
         let is_chinese = cjk_spacing::is_macrolanguage_chinese(lang.as_deref());
-        let offsets = cjk_spacing::autospace_offsets(&sub.text, next, is_chinese);
-        if offsets.is_empty() {
+        let mut offsets = cjk_spacing::autospace_offsets(&sub.text, next, is_chinese);
+        let mut leading = Vec::new();
+        if !rtl {
+            if self.space_at_start(items, sub.item_indices[0], is_chinese) {
+                leading.push(0);
+            }
+            offsets.retain(|&offset| {
+                let index = sub.local_ranges.partition_point(|&(_, hi)| hi <= offset);
+                let at = sub.item_indices.get(index).copied().unwrap_or(end);
+                if !self.space_at_start(items, at, is_chinese) {
+                    return true;
+                }
+                if offset < sub.text.len() {
+                    leading.push(offset);
+                }
+                false
+            });
+        }
+        if offsets.is_empty() && leading.is_empty() {
             return;
         }
         let spacing = self.autospace_inline_size(style);
+        for offset in leading {
+            cjk_spacing::leading_autospace(shaped, offset, spacing, axis_vertical);
+        }
         cjk_spacing::apply_autospace(shaped, &offsets, spacing, axis_vertical, rtl);
     }
 

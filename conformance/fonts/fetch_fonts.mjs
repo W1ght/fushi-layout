@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 下载 fonts.json 里锁定的字体到 files/，逐个校验 sha256；已存在且哈希对的跳过。
-// 支持并发下载、超时重试与原子落盘，避免中断留下损坏文件。
+// 支持并发下载、停滞超时重试、跨检出缓存（FL_FONT_CACHE）与原子落盘，避免中断留下损坏文件。
 // 用法：node conformance/fonts/fetch_fonts.mjs
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -14,8 +14,10 @@ mkdirSync(outDir, { recursive: true });
 
 const CONCURRENCY = 4;
 const MAX_RETRIES = 3;
-// 慢链路首次下载大字体时，后续尝试给更多时间，仍保留总时限。
-const TIMEOUT_MS = 60_000;
+// 按「停滞」而非整次请求计时：CJK 字体 10–20 MB，慢链路（实测约 3 MB/分钟）整次下载会超过任何固定总时限，
+// 但只要字节在持续到达就不该中止。连续 STALL_MS 没有新字节才中止；单次请求另设 MAX_MS 兜底。
+const STALL_MS = 60_000;
+const MAX_MS = 20 * 60_000;
 const cacheDir = process.env.FL_FONT_CACHE;
 
 /** @param {Uint8Array} bytes @returns {string} */
@@ -24,8 +26,68 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 /** @param {number} ms @returns {Promise<void>} */
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
+/** 本次请求的中止控制：总时限 MAX_MS，另由 `touch()` 重置的停滞计时器在 STALL_MS 无进展时中止。 */
+function stallGuard() {
+  const ctrl = new AbortController();
+  const total = setTimeout(() => ctrl.abort(new Error(`超过 ${MAX_MS / 60_000} 分钟`)), MAX_MS);
+  let stall;
+  const touch = () => {
+    clearTimeout(stall);
+    stall = setTimeout(() => ctrl.abort(new Error(`${STALL_MS / 1000} 秒没有收到数据`)), STALL_MS);
+  };
+  const done = () => {
+    clearTimeout(total);
+    clearTimeout(stall);
+  };
+  touch();
+  return { signal: ctrl.signal, touch, done };
+}
+
+/** @type {WeakMap<Response, ReturnType<typeof stallGuard>>} */
+const guards = new WeakMap();
+
+/** @param {string} url @returns {Promise<Response>} */
+async function fetchStalling(url) {
+  const guard = stallGuard();
+  try {
+    const res = await fetch(url, { signal: guard.signal });
+    guard.touch();
+    guards.set(res, guard);
+    if (!res.ok) guard.done();
+    return res;
+  } catch (e) {
+    guard.done();
+    throw e;
+  }
+}
+
+/** 逐块读取响应体，每收到一块重置停滞计时。 @param {Response} res @returns {Promise<Uint8Array>} */
+async function readStalling(res) {
+  const guard = /** @type {ReturnType<typeof stallGuard>} */ (guards.get(res));
+  try {
+    if (!res.body) throw new Error('响应没有正文');
+    /** @type {Uint8Array[]} */
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of res.body) {
+      guard.touch();
+      chunks.push(chunk);
+      length += chunk.length;
+    }
+    const out = new Uint8Array(length);
+    let at = 0;
+    for (const c of chunks) {
+      out.set(c, at);
+      at += c.length;
+    }
+    return out;
+  } finally {
+    guard.done();
+  }
+}
+
 /**
- * 带超时与指数退避重试拉取字节流。
+ * 带停滞超时与指数退避重试拉取字节流。
  * @param {string} url
  * @returns {Promise<Uint8Array>}
  */
@@ -33,9 +95,9 @@ async function fetchWithRetry(url) {
   let lastError = new Error('下载失败');
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS * attempt) });
+      const res = await fetchStalling(url);
       if (res.ok) {
-        return new Uint8Array(await res.arrayBuffer());
+        return await readStalling(res);
       }
       const err = new Error(`HTTP ${res.status}`);
       // 4xx（除 429 限流）属于确定性失败，不重试。

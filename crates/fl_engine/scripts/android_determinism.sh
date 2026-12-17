@@ -34,6 +34,12 @@ adb push conformance/fonts "$dev/conformance/" >/dev/null
 adb push crates/fl_engine/tests/corpus "$dev/crates/fl_engine/tests/" >/dev/null
 adb shell "getprop ro.product.cpu.abi; getprop ro.build.version.release"
 
+# CI 传入安全句柄内核的独立测试二进制。保留仅运行引擎确定性对照的本地入口。
+if [ -n "${FL_LIFECYCLE_TESTS:-}" ]; then
+  adb push "$FL_LIFECYCLE_TESTS" "$dev/lifecycle" >/dev/null
+  adb shell "chmod 755 $dev/lifecycle && $dev/lifecycle --test-threads 2"
+fi
+
 # 确定性数学测试：过滤后必须恰好执行了这一个测试（多于 1 个说明过滤条件误匹配了别的测试）。
 log=$(mktemp)
 adb shell "cd $dev && ./script_tests math_functions_use_deterministic_libm --test-threads 1" | tee "$log"

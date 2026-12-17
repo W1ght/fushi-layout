@@ -134,7 +134,7 @@ impl LayoutContext<'_> {
             && self.paint_level(id).is_none()
     }
 
-    /// 溢出裁剪的绘制范围：内边距盒，只裁剪的那一轴，另一轴放开到视口。
+    /// 溢出裁剪的绘制范围：内边距盒，只裁剪的那一轴，另一轴放开到视口或原生分页的全部页盒。
     pub(super) fn overflow_clip(&self, id: NodeId, scale: BoxScale) -> Option<Clip> {
         let style = self.style(id);
         // paint 包含两轴都裁剪（见 `overflow_layout::clip_axes`）。
@@ -155,12 +155,12 @@ impl LayoutContext<'_> {
             height: (rect.height - t - b).max(0.),
         };
         if !cx {
-            bounds.x = 0.;
-            bounds.width = self.viewport_width;
+            bounds.x = self.paint_extent.x;
+            bounds.width = self.paint_extent.width;
         }
         if !cy {
-            bounds.y = 0.;
-            bounds.height = self.viewport_height;
+            bounds.y = self.paint_extent.y;
+            bounds.height = self.paint_extent.height;
         }
         let mut radii = if cx && cy {
             crate::style::inset_radii(scale.radii(style, rect), scaled_widths)
@@ -297,6 +297,8 @@ impl LayoutContext<'_> {
                 .get(&child)
                 .or_else(|| self.box_rects.get(&child))
             {
+                // 命中区域代表整个块盒，跟随背景登记。等前景阶段才登记会盖住宿主块里的浮动。
+                scene.paint_order.push(child);
                 self.paint_box_surface(child, canvas, scene, scale, rect);
             }
             let clip = self.overflow_clip(child, scale);

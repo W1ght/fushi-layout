@@ -475,6 +475,8 @@ fn batch_runner_aggregates_pass_fail_missing_and_seeds_baseline() {
 
     assert_eq!(report.total_runs, 4);
     assert_eq!(report.passed_runs, 2);
+    assert_eq!(report.q1_geometry_runs, 2);
+    assert_eq!(report.q2_passed_runs, 2);
     assert_eq!(report.failed_runs, 2);
     assert_eq!(report.ratchet.cells["latin/line-break"].pass, 1);
     assert_eq!(report.ratchet.cells["latin/line-break"].total, 2);

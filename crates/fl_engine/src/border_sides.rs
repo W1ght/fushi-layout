@@ -26,11 +26,11 @@
 //! CTM 为单位矩阵。边宽按 `StyleBuilderConverter::ConvertBorderWidth` 的设备像素吸附：
 //! (0, 1) 取 1，其余向下取整。
 use crate::layers;
+use crate::{paint_hints, pixel_snap};
 use fl_aaa::{
     draw::{self, ClipOp, Paint, RasterClip},
     FillType, Path, RRect,
 };
-use fl_engine::{paint_hints, pixel_snap};
 use tiny_skia::{Pixmap, Transform};
 
 type Bounds = [f64; 4];

@@ -78,6 +78,8 @@ const SHIM_FILENAME: &str = "<host-native>";
 /// Web Animations / CSS 动画与过渡垫片（见 `anim_shim.js` 与 [`crate::anim`]），在 DOM 垫片之后安装。
 const ANIM_SHIM_JS: &str = concat!("(", include_str!("anim_shim.js"), "\n)");
 const VIRTUAL_EPOCH_MS: u64 = 1_700_000_000_000;
+/// 保证时间原点加上帧时间仍能在 JavaScript 中精确表示。
+pub const MAX_FRAME_MS: u64 = MAX_SAFE_INTEGER as u64 - VIRTUAL_EPOCH_MS;
 /// QuickJS 每经过这么多个轮询点（函数调用、循环回跳、正则回溯步）调用一次中断回调
 /// （`JS_INTERRUPT_COUNTER_INIT` / libregexp `INTERRUPT_COUNTER_INIT`，内置补丁 P8 从上游的 1 万
 /// 降到 1000，必须与这两个 C 常量一致），执行步预算按此粒度扣减。内置补丁把 BigInt 运算等原生
@@ -171,6 +173,8 @@ pub enum HostAction {
     OpenEntry(String),
     /// 点击或跳转 `sound://...` 词典发音资源。
     PlaySound(String),
+    /// 由宿主预先登记的卡面命令。仅传回请求，不执行命令。
+    CardCommand(String),
 }
 
 /// 沙箱脚本执行配置。
@@ -257,10 +261,18 @@ pub struct ScriptConfig {
     /// 子框架加载完之后经 [`ScriptSession::fire_load`] 派发，定时器由 [`settle_frames`] 在共用时钟的
     /// 全部框架之间统一结算。
     pub host_driven: bool,
+    /// 独立文档由宿主按单调时钟推进，不自动结算到终态。
+    pub realtime: bool,
     /// 文档是否启用脚本（HTML「scripting flag」）。不带 `allow-scripts` 的沙箱子框架为假：文档照常
     /// 建 DOM 与垫片（同源的父框架仍可经 `contentDocument` 访问、在其上监听事件），但文档里的
     /// `<script>` 不执行、内联事件处理器不编译，`<noscript>` 的内容按标记解析。
     pub scripting: bool,
+    /// 仅允许在宿主激活期间请求离线音频。默认不安装媒体接口，保持现有对照环境。
+    pub media_requests: bool,
+    /// 主文档可以在保留脚本会话的同时更新设备像素比。
+    pub live_viewport: bool,
+    /// 每个会话独立的 pycmd 精确白名单。空集不安装入口。
+    pub card_commands: std::collections::BTreeSet<String>,
     /// 同步布局提供者（排版引擎）：设置后 `getBoundingClientRect` / `offset*` / `client*` /
     /// `scroll*` / `getComputedStyle` 读引擎的真实排版结果（DOM 变过才重排），见
     /// [`crate::layout_bridge`]；`None` 时退回近似几何与简化级联。
@@ -307,7 +319,11 @@ impl Default for ScriptConfig {
             random_seed: 0x5eed_f1a5,
             clock: None,
             host_driven: false,
+            realtime: false,
             scripting: true,
+            media_requests: false,
+            live_viewport: false,
+            card_commands: Default::default(),
             layout_provider: None,
             max_sync_layouts: 64,
             device_pixel_ratio: 1.0,
@@ -636,6 +652,10 @@ fn fire_due_timers(
 /// 一次文档脚本运行的结果：脚本 / 监听器 / 定时器报出的错误（不中断后续脚本，与浏览器一致）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScriptReport {
+    /// 顶层脚本异常中能按调用点定位的候选缺口。键限内置 API 名，无法识别的异常仍保留在 errors。
+    pub dom_gaps: BTreeMap<&'static str, usize>,
+    /// 脚本加载期间，未获宿主激活或来源不支持的媒体播放请求数。
+    pub media_denied: usize,
     /// 按发生顺序记录的错误文本。
     pub errors: Vec<String>,
 }
@@ -744,6 +764,9 @@ impl ScriptSession {
     /// 名额已满返回 [`SessionError::Saturated`]（这里只是准入检查；名额在真正丢弃线程时原子预占，
     /// 见 [`Self::abandon`]，所以并发新建、并发超时都不会让计数越过上限）。
     pub fn try_new(html: &str, config: ScriptConfig) -> Result<Self, SessionError> {
+        if config.realtime && (config.host_driven || config.clock.is_some()) {
+            return Err(SessionError::Failed("实时会话需要独立时钟".into()));
+        }
         let abandoned = abandoned_worker_count();
         if abandoned >= MAX_ABANDONED_WORKERS {
             return Err(SessionError::Saturated { abandoned });
@@ -860,6 +883,65 @@ impl ScriptSession {
         }
     }
 
+    /// 提交控件最终值，派发 input 和 change。输入不授予用户点击权限。
+    pub fn set_value(&mut self, selector: &str, value: &str) -> Result<bool, String> {
+        match self.call(Request::SetValue(selector.to_owned(), value.to_owned()))? {
+            Reply::Bool(result) => result,
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
+    /// 在下次脚本任务前更新宿主布局环境，避免纯视口变化复用旧 DOM 代的几何。
+    pub fn sync_layout(
+        &mut self,
+        provider: Arc<dyn crate::layout_bridge::LayoutProvider>,
+        dpr: f64,
+    ) -> Result<(), String> {
+        if !dpr.is_finite() || dpr <= 0. {
+            return Err("像素比无效".into());
+        }
+        match self.call(Request::SyncLayout(provider, dpr))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
+    /// 同步已绘制视口。供没有同步排版提供者的宿主使用，不产生滚动事件。
+    pub fn sync_viewport(
+        &mut self,
+        size: [f64; 2],
+        range: [[f64; 2]; 2],
+        offset: [f64; 2],
+    ) -> Result<(), String> {
+        if !size.iter().all(|s| s.is_finite() && *s > 0.)
+            || !range
+                .iter()
+                .zip(offset)
+                .all(|([min, max], v)| min.is_finite() && max.is_finite() && *min <= v && v <= *max)
+        {
+            return Err("视口参数无效".into());
+        }
+        match self.call(Request::SyncViewport {
+            size,
+            range,
+            offset,
+        })? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
+    /// 由宿主驱动视口滚动。复用 CSSOM 的夹取、失效与滚动事件调度。
+    pub fn scroll_to(&mut self, offset: [f64; 2]) -> Result<(), String> {
+        if !offset.iter().all(|v| v.is_finite()) {
+            return Err("滚动坐标无效".into());
+        }
+        match self.call(Request::ScrollTo(offset))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本会话协议错误".into()),
+        }
+    }
+
     /// 读取并验证加载后 DOM 里的交互声明。使用同一解析器计算预期步数和回放动作。
     pub fn step_count(&mut self) -> Result<usize, String> {
         match self.call(Request::StepCount)? {
@@ -890,6 +972,14 @@ impl ScriptSession {
         match self.call(Request::FireLoad)? {
             Reply::Count(_) => Ok(()),
             _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 更新布局提供者之后派发视口事件，不取得用户激活。
+    pub fn fire_viewport(&mut self, resized: bool) -> Result<(), String> {
+        match self.call(Request::ViewportChange(resized))? {
+            Reply::Count(_) => Ok(()),
+            _ => Err("脚本会话协议错误".into()),
         }
     }
 
@@ -957,6 +1047,14 @@ impl ScriptSession {
         match self.call(Request::Settle)? {
             Reply::Count(n) => Ok(n),
             _ => Err("脚本工作线程返回了意外结果".to_owned()),
+        }
+    }
+
+    /// 推进到加载后的绝对毫秒数，返回下一次需唤醒的毫秒数。空闲返回 None。
+    pub fn advance_frame(&mut self, elapsed_ms: u64) -> Result<Option<u64>, String> {
+        match self.call(Request::AdvanceFrame(elapsed_ms))? {
+            Reply::NextFrame(result) => result,
+            _ => Err("脚本会话协议错误".into()),
         }
     }
 
@@ -1097,11 +1195,21 @@ enum Request {
     Eval(String),
     RunDocumentScripts,
     Click(String),
+    SetValue(String, String),
+    SyncLayout(Arc<dyn crate::layout_bridge::LayoutProvider>, f64),
+    SyncViewport {
+        size: [f64; 2],
+        range: [[f64; 2]; 2],
+        offset: [f64; 2],
+    },
+    ScrollTo([f64; 2]),
     Steps(usize),
     Step(usize),
     StepCount,
     Settle,
+    AdvanceFrame(u64),
     FireLoad,
+    ViewportChange(bool),
     Frames,
     DispatchLoad(u64),
     NextTimer(u64),
@@ -1146,6 +1254,7 @@ enum Stall {
 }
 
 enum Reply {
+    NextFrame(Result<Option<u64>, String>),
     Text(Result<String, String>),
     Report(ScriptReport),
     Bool(Result<bool, String>),
@@ -1373,6 +1482,9 @@ struct HostInner {
     pending_external: VecDeque<NodeId>,
     /// 当前用户激活剩余可产生的宿主动作数；`None` 表示不在用户点击中。
     activation: Option<usize>,
+    viewport_size: [f64; 2],
+    viewport_range: [[f64; 2]; 2],
+    media_denied: usize,
     /// 样式变更事件之间保存的动画 / 过渡状态。
     anim: crate::anim::AnimState,
 }
@@ -1532,6 +1644,7 @@ impl Guard {
 
 /// 工作线程内原生桥与 Rust 宿主共享的状态。
 struct Shared {
+    layout_cache: RefCell<crate::layout_bridge::LayoutCache>,
     state: RefCell<HostInner>,
     guard: Rc<Guard>,
     /// 垫片交出的 `(message) => new DOMException(message, 'InvalidStateError')`，原生函数遇到
@@ -1550,10 +1663,12 @@ struct Shared {
 struct HostEntry {
     fire_dom_content_loaded: Persistent<Function<'static>>,
     fire_load: Persistent<Function<'static>>,
+    fire_viewport: Option<Persistent<Function<'static>>>,
     dispatch_click: Persistent<Function<'static>>,
     dispatch_focus: Persistent<Function<'static>>,
     dispatch_details: Persistent<Function<'static>>,
     dispatch_value: Persistent<Function<'static>>,
+    scroll_to: Persistent<Function<'static>>,
     invoke_timer: Persistent<Function<'static>>,
     dispatch_script_event: Persistent<Function<'static>>,
     /// 投递一条 `message` 事件（`postMessage` 排队的任务到期）。
@@ -1564,6 +1679,7 @@ struct HostEntry {
     animations_rest: Persistent<Function<'static>>,
     /// 静止阶段里排队的动画事件派发；返回出现过的动画数。
     animations_flush: Persistent<Function<'static>>,
+    animations_sample: Option<Persistent<Function<'static>>>,
     /// 快照用的动画导出（JSON，节点以句柄标识；没有动画时为空串）。
     export_animations: Persistent<Function<'static>>,
 }
@@ -1577,7 +1693,10 @@ enum ExecError {
 }
 
 /// 字段按声明顺序析构：持久化的 JS 引用必须先于 `Context` / `Runtime` 释放。
+mod dom_gaps;
+
 struct Worker {
+    gaps: BTreeMap<&'static str, usize>,
     entry: HostEntry,
     context: Context,
     runtime: Runtime,
@@ -1907,6 +2026,7 @@ impl Worker {
         let time_origin = clock.now_ms();
         let max_error_bytes = config.max_error_bytes;
         let shared = Rc::new(Shared {
+            layout_cache: Default::default(),
             guard,
             invalid_node_error: RefCell::new(None),
             agent: Rc::clone(agent),
@@ -1925,6 +2045,9 @@ impl Worker {
                 started_scripts,
                 pending_external: VecDeque::new(),
                 activation: None,
+                viewport_size: [360., 640.],
+                viewport_range: [[0.; 2]; 2],
+                media_denied: 0,
                 anim: crate::anim::AnimState::default(),
             }),
         });
@@ -2022,6 +2145,7 @@ impl Worker {
             link.wrap_node = Some(wrap_node);
         }
         Ok(Self {
+            gaps: BTreeMap::new(),
             entry,
             context,
             runtime,
@@ -2040,8 +2164,45 @@ impl Worker {
             Request::Click(selector) => self
                 .interact(&Step::Click { click: selector }, true)
                 .map(Reply::Bool),
+            Request::SetValue(set_value, value) => self
+                .interact(&Step::SetValue { set_value, value }, false)
+                .map(Reply::Bool),
+            Request::SyncLayout(provider, dpr) => {
+                let mut inner = self.shared.state.borrow_mut();
+                inner.config.layout_provider = Some(provider);
+                inner.config.device_pixel_ratio = dpr;
+                self.shared.layout_cache.replace(Default::default());
+                Ok(Reply::Count(0))
+            }
+            Request::SyncViewport {
+                size,
+                range,
+                offset,
+            } => {
+                let mut inner = self.shared.state.borrow_mut();
+                inner.viewport_size = size;
+                inner.viewport_range = range;
+                inner.dom.set_viewport_scroll(offset);
+                Ok(Reply::Count(0))
+            }
+            Request::ScrollTo(offset) => {
+                let scroll = self.entry.scroll_to.clone();
+                self.call_entry(&scroll, &offset)?;
+                if self.auto_settle() {
+                    self.settle_timers()?;
+                }
+                Ok(Reply::Count(0))
+            }
             Request::Steps(count) => self.run_steps(count).map(Reply::Bool),
             Request::Step(index) => self.run_step(index).map(Reply::Bool),
+            Request::ViewportChange(resized) => {
+                let f = self.entry.fire_viewport.clone().ok_or("未启用视口事件")?;
+                self.call_entry(&f, &[if resized { 1. } else { 0. }])?;
+                if self.auto_settle() {
+                    self.settle_timers()?;
+                }
+                Ok(Reply::Count(0))
+            }
             Request::FireLoad => {
                 let load = self.entry.fire_load.clone();
                 self.call_entry(&load, &[]).map(|()| Reply::Count(0))
@@ -2095,6 +2256,7 @@ impl Worker {
                 crate::steps::read(&self.shared.state.borrow().dom).map(|steps| steps.len()),
             )),
             Request::Settle => self.settle_timers().map(Reply::Count),
+            Request::AdvanceFrame(ms) => self.advance_frame(ms).map(Reply::NextFrame),
             Request::Serialize => self.serialize_with_animations().map(Reply::Html),
             Request::Snapshot => Ok(Reply::Dom(Box::new(self.shared.state.borrow().dom.clone()))),
             Request::HostActions { take } => {
@@ -2295,6 +2457,8 @@ impl Worker {
     }
 
     fn run_document_scripts(&mut self) -> Result<ScriptReport, String> {
+        self.gaps.clear();
+        self.shared.state.borrow_mut().media_denied = 0;
         let (errors_before, dropped_before) = {
             let inner = self.shared.state.borrow();
             (inner.errors.len(), inner.errors_dropped)
@@ -2323,7 +2487,9 @@ impl Worker {
         if !self.shared.state.borrow().config.host_driven {
             let load = self.entry.fire_load.clone();
             self.call_entry(&load, &[])?;
-            self.settle_timers()?;
+            if self.auto_settle() {
+                self.settle_timers()?;
+            }
         }
         let mut errors = {
             let inner = self.shared.state.borrow();
@@ -2333,7 +2499,11 @@ impl Worker {
         errors.extend(HostInner::dropped_note(
             dropped.saturating_sub(dropped_before),
         ));
-        Ok(ScriptReport { errors })
+        Ok(ScriptReport {
+            errors,
+            dom_gaps: std::mem::take(&mut self.gaps),
+            media_denied: self.shared.state.borrow().media_denied,
+        })
     }
 
     /// 执行一段脚本源码；普通错误记录，致命错误上抛。
@@ -2347,6 +2517,9 @@ impl Worker {
             ScriptSource::Code(code) => match self.eval_top_level(&code) {
                 Ok(_) => Ok(()),
                 Err(ExecError::Script(msg)) => {
+                    if let Some(name) = dom_gaps::missing_call(&code, &msg) {
+                        *self.gaps.entry(name).or_default() += 1;
+                    }
                     self.push_error(msg);
                     Ok(())
                 }
@@ -2437,7 +2610,7 @@ impl Worker {
         let outcome = self.call_entry_with_value(&func, &[handle as f64], value);
         self.shared.state.borrow_mut().activation = None;
         outcome?;
-        if !self.shared.state.borrow().config.host_driven {
+        if self.auto_settle() {
             self.settle_timers()?;
         }
         Ok(Ok(true))
@@ -2525,6 +2698,43 @@ impl Worker {
         self.run_source(source)?;
         let func = self.entry.dispatch_script_event.clone();
         self.call_entry(&func, &[handle as f64, if loaded { 1.0 } else { 0.0 }])
+    }
+
+    fn auto_settle(&self) -> bool {
+        let inner = self.shared.state.borrow();
+        !inner.config.host_driven && !inner.config.realtime
+    }
+
+    fn advance_frame(&mut self, elapsed: u64) -> Result<Result<Option<u64>, String>, String> {
+        let Some(sample) = self.entry.animations_sample.clone() else {
+            return Ok(Err("未启用实时模式".into()));
+        };
+        let (clock, limits) = {
+            let inner = self.shared.state.borrow();
+            (inner.clock.clone(), SettleLimits::of(&inner.config))
+        };
+        let deadline = VIRTUAL_EPOCH_MS.saturating_add(elapsed);
+        if deadline < clock.now_ms() || elapsed > MAX_FRAME_MS {
+            return Ok(Err("帧时间越界或回退".into()));
+        }
+        let mut counts = SettleCounts::default();
+        if fire_due_timers(self, deadline, limits, &mut counts)?
+            || self.earliest_timer(deadline).is_some()
+        {
+            return Err("单帧任务超过预算".into());
+        }
+        clock.advance_to(deadline);
+        let active = self.call_entry_text(&sample)? == "1";
+        let flush = self.entry.animations_flush.clone();
+        self.call_entry_text(&flush)?;
+        let pending = !self.shared.state.borrow().pending_external.is_empty();
+        let next = if active || pending {
+            Some(elapsed + 1)
+        } else {
+            self.earliest_timer(u64::MAX)
+                .map(|(at, _)| at.saturating_sub(VIRTUAL_EPOCH_MS).max(elapsed + 1))
+        };
+        Ok(Ok(next))
     }
 
     /// 一次结算（[`settle`]，与 [`settle_frames`] 同一套流程）：本 realm 是唯一的框架。
@@ -2997,14 +3207,19 @@ fn record_host_action(inner: &mut HostInner, href: &str) {
     let Some(action) = parse_host_href(href) else {
         return;
     };
+    queue_action(inner, action);
+}
+
+fn queue_action(inner: &mut HostInner, action: HostAction) -> bool {
     let Some(remaining) = inner.activation.as_mut() else {
-        return;
+        return false;
     };
     if *remaining == 0 || inner.host_actions.len() >= inner.config.max_host_actions {
-        return;
+        return false;
     }
     *remaining -= 1;
     inner.host_actions.push(action);
+    true
 }
 
 /// JS 数值能精确表示的最大整数（2^53 - 1）；节点句柄不会超过它。
@@ -3182,7 +3397,54 @@ fn install_shim<'js>(
     max_error_bytes: usize,
 ) -> JsResult<(HostEntry, Persistent<Function<'static>>)> {
     let bridge = build_native_bridge(ctx, shared)?;
-    let source = dom_shim_source(&shared.state.borrow().config);
+    let mut source = dom_shim_source(&shared.state.borrow().config);
+    // 只组合编译时内置的代码。未启用的会话不分配新增类、闭包或原生桥。
+    if shared.state.borrow().config.live_viewport {
+        source = std::borrow::Cow::Owned(
+            source
+                .replace("/* HOST_VIEWPORT */", include_str!("viewport_shim.js"))
+                .replace("/* HOST_QUERY */", "observeQuery(this, media);")
+                .replace(
+                    "/* HOST_REMOVE_EMPTY */",
+                    r#"
+                    if (!kept.length) {
+                      mapDelete(map, type);
+                      let active = false;
+                      mapForEach(map, () => { active = true; });
+                      if (!active) mapDelete(listenerMap, target);
+                    }
+                "#,
+                )
+                .replace("/* HOST_VIEWPORT_HOOK */", "fireViewport,")
+                .replace(
+                    "/* HOST_VIEWPORT_ENTRY */",
+                    "fireViewport: webHooks.fireViewport,",
+                ),
+        );
+    }
+    if shared.state.borrow().config.media_requests {
+        source = std::borrow::Cow::Owned(
+            source
+                .replace("/* HOST_MEDIA_INTERFACES */", include_str!("media_shim.js"))
+                .replace(
+                    "/* HOST_MEDIA_WRAPPER */",
+                    r#"
+              if (info.tag === 'audio') objectSetPrototypeOf(inst, HTMLAudioElement.prototype);
+              if (info.tag === 'video') objectSetPrototypeOf(inst, HTMLVideoElement.prototype);
+            "#,
+                ),
+        );
+    }
+    if !shared.state.borrow().config.card_commands.is_empty() {
+        source = std::borrow::Cow::Owned(source.replace(
+            "/* HOST_CARD_COMMAND */",
+            r#"
+          global.pycmd = function pycmd(command) {
+            if (typeof command === 'string') native.cardCommand(command);
+          };
+        "#,
+        ));
+    }
     let init: Function = ctx.eval_with_options(&*source, shim_eval_options())?;
     drop(source);
     let options = Object::new(ctx.clone())?;
@@ -3206,7 +3468,16 @@ fn install_shim<'js>(
     )?;
     let entry: Object = init.call((ctx.globals(), bridge.clone(), options))?;
     let hooks: Object = entry.get("animationHooks")?;
-    let anim_init: Function = ctx.eval_with_options(ANIM_SHIM_JS, shim_eval_options())?;
+    let realtime = shared.state.borrow().config.realtime;
+    let animation_source = if realtime {
+        std::borrow::Cow::Owned(ANIM_SHIM_JS.replace(
+            "/* HOST_ANIMATION_FRAME */",
+            concat!("sample:", include_str!("frame_sample.js"), ","),
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(ANIM_SHIM_JS)
+    };
+    let anim_init: Function = ctx.eval_with_options(&*animation_source, shim_eval_options())?;
     let anim_entry: Object = anim_init.call((ctx.globals(), bridge, hooks))?;
     let get_anim_fn = |name: &str| -> JsResult<Persistent<Function<'static>>> {
         let f: Function = anim_entry.get(name)?;
@@ -3219,16 +3490,26 @@ fn install_shim<'js>(
     let host_entry = HostEntry {
         fire_dom_content_loaded: get_fn("fireDomContentLoaded")?,
         fire_load: get_fn("fireLoad")?,
+        fire_viewport: shared
+            .state
+            .borrow()
+            .config
+            .live_viewport
+            .then(|| get_fn("fireViewport"))
+            .transpose()?,
         dispatch_click: get_fn("dispatchClick")?,
         dispatch_focus: get_fn("dispatchFocus")?,
         dispatch_details: get_fn("dispatchDetails")?,
         dispatch_value: get_fn("dispatchValue")?,
+        // 在页面脚本运行前保存原始 scrollTo，页面重写全局绑定不能改变宿主操作。
+        scroll_to: Persistent::save(ctx, ctx.globals().get::<_, Function>("scrollTo")?),
         invoke_timer: get_fn("invokeTimer")?,
         dispatch_script_event: get_fn("dispatchScriptEvent")?,
         deliver_message: get_fn("deliverMessage")?,
         animations_sync: get_anim_fn("sync")?,
         animations_rest: get_anim_fn("rest")?,
         animations_flush: get_anim_fn("flush")?,
+        animations_sample: realtime.then(|| get_anim_fn("sample")).transpose()?,
         export_animations: get_anim_fn("exportJson")?,
     };
     let wrap_node = get_fn("wrapNode")?;
@@ -3301,7 +3582,15 @@ fn build_native_bridge<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> JsResult<Obj
         ("postMessage", native_post_message),
     ];
     let bridge = Object::new(ctx.clone())?;
-    for &(name, f) in functions {
+    let media = shared
+        .state
+        .borrow()
+        .config
+        .media_requests
+        .then_some(("playMedia", native_play_media as NativeFn));
+    let card = (!shared.state.borrow().config.card_commands.is_empty())
+        .then_some(("cardCommand", native_card_command as NativeFn));
+    for (name, f) in functions.iter().copied().chain(media).chain(card) {
         let sh = Rc::clone(shared);
         let func = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             f(&ctx, &sh, &args.0)
@@ -3862,6 +4151,62 @@ fn native_activate_anchor<'js>(
                 Some(_) => cur = inner.dom.nodes[nid].parent,
                 None => break,
             }
+        }
+    })?;
+    Ok(Value::new_undefined(ctx.clone()))
+}
+
+/// 只允许音频元素在宿主点击中提交一个 sound:// 动作。页面给出的 URL 不用于打开文件或网络。
+fn native_play_media<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let handle = arg_node(ctx, args, 0)?;
+    let accepted = with_node(ctx, sh, handle, |inner, id| {
+        let accepted = media_action(inner, id).is_some_and(|action| queue_action(inner, action));
+        if !accepted {
+            inner.media_denied = inner.media_denied.saturating_add(1);
+        }
+        accepted
+    })?;
+    Ok(Value::new_bool(ctx.clone(), accepted))
+}
+
+fn media_action(inner: &HostInner, id: NodeId) -> Option<HostAction> {
+    if inner.activation? == 0 || inner.dom.tag_name(id) != Some("audio") {
+        return None;
+    }
+    let src = inner.dom.attr(id, "src").or_else(|| {
+        inner.dom.nodes[id]
+            .children
+            .iter()
+            .filter(|&&child| inner.dom.tag_name(child) == Some("source"))
+            .find_map(|&child| inner.dom.attr(child, "src"))
+    })?;
+    if src.len() > inner.config.max_host_action_bytes {
+        return None;
+    }
+    match parse_host_href(src)? {
+        HostAction::PlaySound(sound) if !sound.trim().is_empty() => {
+            Some(HostAction::PlaySound(sound))
+        }
+        _ => None,
+    }
+}
+
+fn native_card_command<'js>(
+    ctx: &Ctx<'js>,
+    sh: &Shared,
+    args: &[Value<'js>],
+) -> JsResult<Value<'js>> {
+    let command = arg_str(ctx, args, 0)?;
+    with_inner(ctx, sh, |inner| {
+        if !command.is_empty()
+            && command.len() <= inner.config.max_host_action_bytes
+            && inner.config.card_commands.contains(&command)
+        {
+            queue_action(inner, HostAction::CardCommand(command));
         }
     })?;
     Ok(Value::new_undefined(ctx.clone()))

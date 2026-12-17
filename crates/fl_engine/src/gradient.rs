@@ -32,8 +32,7 @@ pub(crate) use layers::Backgrounds;
 use layers::{BoxArea, BoxInput, LayerGeometry, LayerImage, Mode, Natural};
 use resolve::{Geometry, Resolved};
 
-#[path = "gradient_noise.rs"]
-mod noise;
+use crate::gradient_noise as noise;
 use noise::dither;
 
 /// 是否有需要绘制的背景图片层（渐变或 url）。
@@ -503,6 +502,12 @@ fn try_vector(
     true
 }
 
+/// 竖直线性渐变在一条扫描线上具有相同的预乘颜色。只预计算完整覆盖的八个抖动相位，
+/// 裁剪或圆角边缘仍逐像素计算覆盖率后取整。相位用光栅块内坐标，不能用行内列号。
+fn row_palette(color: [f32; 4], phase_y: u32) -> [[u8; 4]; 8] {
+    std::array::from_fn(|i| ramp::store(color, dither(i as u32, phase_y) as f32, 1.))
+}
+
 fn enqueue_layer(scene: &mut Scene, geo: LayerGeometry, resolved: Resolved) {
     scene.raster_with_mode(move |dpr, viewport, _mode| {
         let dest = geo.dest;
@@ -553,6 +558,9 @@ fn enqueue_layer(scene: &mut Scene, geo: LayerGeometry, resolved: Resolved) {
         } else {
             None
         };
+        let vertical = iw >= 8
+            && texture.is_none()
+            && matches!(resolved.geometry,Geometry::Linear{p0,p1} if p0[0]==p1[0] && p0[1]!=p1[1]);
         let phase_x: Vec<_> = (x..right).map(raster_coordinate).collect();
         for (row, bytes) in image
             .data_mut()
@@ -562,12 +570,25 @@ fn enqueue_layer(scene: &mut Scene, geo: LayerGeometry, resolved: Resolved) {
             let py = y + row as u32;
             let phase_y = raster_coordinate(py);
             let v = (f64::from(py) + 0.5) / dpr;
+            let palette = vertical.then(|| {
+                let mut lv = v - geo.tile.y;
+                if geo.mode == Mode::Wrap {
+                    lv = lv.rem_euclid(geo.tile.height);
+                }
+                row_palette(shade(0., lv), phase_y)
+            });
             for (col, dst) in bytes.chunks_exact_mut(4).enumerate() {
                 let px = x + col as u32;
                 let u = (f64::from(px) + 0.5) / dpr;
                 let cov = coverage(u, v, dpr, dest, geo.clip, geo.radii);
                 if cov <= 0. {
                     continue;
+                }
+                if let Some(row) = &palette {
+                    if cov == 1. {
+                        dst.copy_from_slice(&row[(phase_x[col] & 7) as usize]);
+                        continue;
+                    }
                 }
                 let (lu, lv) = (u - geo.tile.x, v - geo.tile.y);
                 let out = match (&texture, geo.mode) {
@@ -651,6 +672,22 @@ mod tests {
         assert_eq!(tile.at(0.25, 0.5), tile.at(1.25, 0.5));
         assert_eq!(tile.at(0., 0.5), [128., 128., 128., 255.]);
         assert_eq!(tile.at(-0.25, 0.5), [255.; 4]);
+    }
+
+    #[test]
+    fn row_palette_tracks_device_phase_across_raster_tiles() {
+        for color in [[0.213, 0.375, 0.78, 1.], [0.023, 0.111, 0.355, 0.4]] {
+            for y in [0, 1, 75, 254, 255, 511] {
+                let row = row_palette(color, raster_coordinate(y));
+                for x in 7..790 {
+                    let phase = raster_coordinate(x);
+                    assert_eq!(
+                        row[(phase & 7) as usize],
+                        ramp::store(color, dither(phase, raster_coordinate(y)) as f32, 1.)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

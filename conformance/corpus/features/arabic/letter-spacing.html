@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="fl-features" content="arabic/joining">
+<title>Arabic letter-spacing: joined letters stay joined, spaces still widen</title>
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 8px; font-family: var(--fl-font-arabic); }
+p { margin: 0.5em 0; }
+.box { width: 14em; }
+.pos { letter-spacing: 0.15em; }
+.neg { letter-spacing: -0.05em; }
+.word { word-spacing: 0.3em; }
+</style>
+</head>
+<body>
+<p class="pos">كتاب صغير على الطاولة</p>
+<p class="neg">كتاب صغير على الطاولة</p>
+<p class="pos word">قلم أزرق وورقة&nbsp;بيضاء</p>
+<p class="pos">الغرفة ١٢ والباب 34، ثم book هنا.</p>
+<p>بيت <span class="pos">كبير جدا</span> قديم</p>
+<p class="box pos">تمشي القطة ببطء فوق السور ثم تنام تحت الشجرة</p>
+</body>
+</html>

@@ -27,7 +27,7 @@ mod steps;
 pub use anim::REST_MAX_ROUNDS;
 pub use layout_bridge::{ElementLayout, LayoutProvider, LayoutRect, LayoutSnapshot};
 pub use node_state::{
-    reserved_name, ANIMATION_MARKER_NAME, SCROLL_OFFSET_ATTR, VIEWPORT_SCROLL_ATTR,
+    reserved_name, ANIMATION_MARKER_NAME, SCROLL_OFFSET_ATTR, TEXT_RUNS_ATTR, VIEWPORT_SCROLL_ATTR,
 };
 pub use runtime::{
     scripts_available, settle_frames, FrameElement, FrameSet, HostAction, OriginPolicy,

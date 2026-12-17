@@ -7,7 +7,7 @@
 //! - `w` 描述符的密度为宽度 ÷ `sizes` 求得的源尺寸，缺省 `sizes` 为 100vw；
 //! - 有 `w` 描述符时不把 `src` 作为 1x 候选；已有 1x 候选时 `src` 也不加入。
 //!
-//! `<video poster>` 同样在这里解析为来源（密度 1）。只接受 `data:image/` 资源。
+//! `<video poster>` 同样在这里解析为来源（密度 1）。宿主模式也解析选中的包内或本地图片。
 //! https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/core/html/parser/html_srcset_parser.cc
 
 use crate::dom::{DomTree, NodeId, NodeKind};
@@ -24,6 +24,7 @@ pub(crate) struct Selected {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Env {
     pub dpr: f64,
+    pub pointers: crate::style::Pointers,
     pub viewport: [f64; 2],
 }
 
@@ -43,25 +44,38 @@ struct Candidate {
 }
 
 /// 对文档中所有 `img` 与带 poster 的 `video` 选图。
-pub(crate) fn select_all(dom: &DomTree, env: Env) -> BTreeMap<NodeId, Selected> {
+pub(crate) fn select_all(
+    dom: &DomTree,
+    env: Env,
+    resources: Option<(&crate::local_resource::ResourceRoot, &std::path::Path)>,
+) -> BTreeMap<NodeId, Selected> {
     let mut out = BTreeMap::new();
+    // 同一图片重复引用时也计入展开预算。
+    let mut remaining = 32 * 1024 * 1024;
     for node in &dom.nodes {
         let NodeKind::Element { tag, .. } = &node.kind else {
             continue;
         };
         let picked = match tag.as_str() {
             "img" => select_img(dom, node.id, env),
-            "video" => dom
-                .attr(node.id, "poster")
-                .filter(|p| is_data_image(p))
-                .map(|p| Selected {
-                    url: p.trim().to_owned(),
-                    density: 1.,
-                }),
+            "video" => dom.attr(node.id, "poster").map(|p| Selected {
+                url: p.trim().to_owned(),
+                density: 1.,
+            }),
             _ => None,
         };
-        if let Some(sel) = picked {
-            out.insert(node.id, sel);
+        if let Some(mut sel) = picked {
+            if !is_data_image(&sel.url) {
+                let Some(url) =
+                    resources.and_then(|(root, dir)| root.image(dir, &sel.url, &mut remaining))
+                else {
+                    continue;
+                };
+                sel.url = url;
+            }
+            if resources.is_none_or(|(root, _)| root.valid_image(&sel.url)) {
+                out.insert(node.id, sel);
+            }
         }
     }
     out
@@ -160,9 +174,6 @@ fn pick(candidates: Vec<Candidate>, source_size: f64, dpr: f64) -> Option<Select
     }
     let winner = selection_logic(&deduped.iter().map(|(d, _)| *d).collect::<Vec<_>>(), dpr);
     let (density, c) = deduped.into_iter().nth(winner)?;
-    if !is_data_image(&c.url) {
-        return None;
-    }
     Some(Selected {
         url: c.url,
         density,
@@ -457,7 +468,7 @@ fn media_condition(cond: &str, env: Env) -> bool {
 
 fn media_env(env: Env) -> crate::style::media::MediaEnv {
     let [w, h] = env.viewport;
-    crate::style::media::MediaEnv::reference(w, h, env.dpr)
+    crate::style::media::MediaEnv::reference(w, h, env.dpr).with_pointers(env.pointers)
 }
 
 #[cfg(test)]
@@ -465,6 +476,7 @@ mod tests {
     use super::*;
 
     const ENV: Env = Env {
+        pointers: crate::style::Pointers::NONE,
         dpr: 2.,
         viewport: [400., 800.],
     };
@@ -492,6 +504,28 @@ mod tests {
         // DPR 不超过 1 时只要高于当前密度就取下一个。
         assert_eq!(selection_logic(&[0.5, 2.], 1.), 1);
         assert_eq!(selection_logic(&[1., 2.], 3.), 1);
+    }
+
+    #[test]
+    fn pointer_conditions_apply_to_source_sizes() {
+        use crate::style::{Pointer, Pointers};
+        let mixed = Env {
+            pointers: Pointers::new(&[Pointer::Coarse, Pointer::FineHover]),
+            ..ENV
+        };
+        let sizes = Some("(hover: hover) 40px, (any-hover: hover) 30px, 20px");
+        assert_eq!(source_size(sizes, ENV), 20.);
+        assert_eq!(source_size(sizes, mixed), 30.);
+        assert_eq!(
+            source_size(
+                sizes,
+                Env {
+                    pointers: Pointers::new(&[Pointer::FineHover]),
+                    ..ENV
+                }
+            ),
+            40.
+        );
     }
 
     #[test]

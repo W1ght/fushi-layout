@@ -73,8 +73,13 @@ fn composited(
         || (descendants_3d && (t.has_perspective() || preserves))
 }
 
-/// 每个节点的 L1 矩形、累积矩阵与祖先裁剪链（命中测试用）。
-type GeometryRegions = BTreeMap<NodeId, (Rect, Projective, Vec<(Projective, Rect)>)>;
+/// 在投影前保留实际片段。跨页、分栏与折行的并集框会覆盖片段之间的其它正文。
+enum HitShape {
+    Single(Rect),
+    Fragments(Vec<Rect>),
+}
+
+type GeometryRegions = BTreeMap<NodeId, (HitShape, Projective, Vec<(Projective, Rect)>)>;
 
 impl LayoutContext<'_> {
     /// 最近的非 `display: contents` 祖先元素。容器 `perspective` 由它提供。
@@ -253,14 +258,40 @@ impl LayoutContext<'_> {
     }
 
     /// 绘制结束后把 L1 几何映射为变换后的包围盒，并生成命中区域。
-    pub(super) fn map_general_geometry(&mut self, root: NodeId, paint_order: &[NodeId]) -> HitMap {
+    pub(super) fn map_general_geometry(
+        &mut self,
+        root: NodeId,
+        paint_order: &[NodeId],
+        source_len: usize,
+    ) -> HitMap {
         let mut regions: GeometryRegions = BTreeMap::new();
         let mut clips = Vec::new();
         self.walk_geometry(root, Matrix4::IDENTITY, false, &mut clips, &mut regions);
         let mut map = HitMap::default();
         for id in paint_order {
-            if let Some((rect, m, clips)) = regions.remove(id) {
-                map.push(*id, rect, &m, &clips);
+            // 按各个盒的计算值决定能否命中。不能跳过整个子树，后代可以恢复 visible 或 auto。
+            let style = self.style(*id);
+            if !style.pointer_events || !style.visibility.paints() {
+                continue;
+            }
+            if let Some((shape, m, clips)) = regions.remove(id) {
+                // 表单影子、伪元素和匿名盒只在排版树中。保留局部几何、变换和裁剪，
+                // 将命中目标交给最近的源元素，避免把内部节点编号暴露给宿主。
+                let mut target = Some(*id);
+                while let Some(node) = target {
+                    if node < source_len {
+                        match shape {
+                            HitShape::Single(rect) => map.push(node, rect, &m, &clips),
+                            HitShape::Fragments(parts) => {
+                                for rect in parts {
+                                    map.push(node, rect, &m, &clips)
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    target = self.dom.node(node).parent;
+                }
             }
         }
         map
@@ -299,28 +330,19 @@ impl LayoutContext<'_> {
             let region = match self.rotated.get(&id) {
                 Some(surface) => {
                     let (rect, m) = surface.hit_shape();
-                    (rect, projective_mul(&screen, &m))
+                    (HitShape::Single(rect), projective_mul(&screen, &m))
                 }
-                None => (local, screen),
+                None => {
+                    let shape = match self.tracks.fragments.get(&id) {
+                        Some(parts) if parts.len() > 1 => HitShape::Fragments(parts.clone()),
+                        _ => HitShape::Single(local),
+                    };
+                    (shape, screen)
+                }
             };
             regions.insert(id, (region.0, region.1, clips.clone()));
             if !identity {
-                // 整个平面都在投影中心后方时，与 Blink 一样返回空矩形。
-                let mapped = acc.map_rect_bounds(local).unwrap_or(Rect {
-                    x: 0.,
-                    y: 0.,
-                    width: 0.,
-                    height: 0.,
-                });
-                self.box_rects.insert(id, mapped);
-                // getClientRects 的逐段矩形（跨行行内盒、跨栏块、剔除的行内盒）各自映射，不先合并。
-                if let Some(parts) = self.tracks.fragments.get_mut(&id) {
-                    for part in parts {
-                        if let Some(mapped) = acc.map_rect_bounds(*part) {
-                            *part = mapped;
-                        }
-                    }
-                }
+                self.map_client_box(id, |rect| acc.map_rect_bounds(rect));
             }
             let (cx, cy) = (style.overflow_x.clips(), style.overflow_y.clips());
             if cx || cy {

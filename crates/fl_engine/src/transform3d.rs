@@ -464,11 +464,22 @@ impl HitMap {
         });
     }
 
+    /// 先把新视口坐标映回保留帧，再沿用原来的局部矩阵与裁剪。
+    pub(crate) fn translate_viewport(&mut self, dx: f64, dy: f64) {
+        let back = [1., 0., -dx, 0., 1., -dy, 0., 0., 1.];
+        for hit in &mut self.regions {
+            hit.inverse = projective_mul(&hit.inverse, &back);
+            for (inverse, _) in &mut hit.clips {
+                *inverse = projective_mul(inverse, &back);
+            }
+        }
+    }
+
     pub fn regions(&self) -> &[HitRegion] {
         &self.regions
     }
 
-    /// 视口点命中的最上层元素（排版 DOM 的节点编号）。
+    /// 视口点命中的最上层源元素。排版生成的内部盒指向所属源元素。
     pub fn hit_test(&self, x: f64, y: f64) -> Option<crate::dom::NodeId> {
         self.regions.iter().rev().find_map(|region| {
             let local = unproject(&region.inverse, x, y)?;

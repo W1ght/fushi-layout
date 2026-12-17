@@ -356,7 +356,7 @@ pub(crate) fn geometry_from_snapshot(
 pub(crate) struct ViewportScrollReply {
     /// 当前滚动位置：有引擎时取引擎夹取后的值，否则取记录值。
     pub scroll: [f64; 2],
-    /// 取值区间（无提供者时全为 0：近似几何里文档恰好填满视口）。
+    /// 取值区间（无提供者时使用宿主最近同步的范围，默认全为 0）。
     pub range: [[f64; 2]; 2],
 }
 
@@ -364,6 +364,7 @@ pub(crate) struct ViewportScrollReply {
 pub(crate) fn viewport_scroll_reply(
     snapshot: Option<&LayoutSnapshot>,
     dom: &ScriptDom,
+    fallback_range: [[f64; 2]; 2],
 ) -> ViewportScrollReply {
     match snapshot {
         Some(s) => ViewportScrollReply {
@@ -372,7 +373,7 @@ pub(crate) fn viewport_scroll_reply(
         },
         None => ViewportScrollReply {
             scroll: dom.viewport_scroll(),
-            range: [[0.0; 2]; 2],
+            range: fallback_range,
         },
     }
 }

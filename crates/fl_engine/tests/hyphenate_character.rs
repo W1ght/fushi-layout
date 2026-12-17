@@ -76,6 +76,13 @@ fn multi_character_string_is_shaped_and_measured() {
 fn empty_string_breaks_without_a_glyph() {
     let out = render("width:40px;hyphenate-character:\"\"", "en", "UV&shy;WX");
     assert_eq!(glyph_count(&out), 4);
+    let clusters = &out.layout_dump.root.children[1].children[0].texts[0].clusters;
+    let mark = clusters[2].rects.last().unwrap();
+    assert_eq!(mark.width, 0.);
+    assert_eq!(mark.x, 40.);
+    assert_eq!(mark.height, 20.);
+    assert_eq!(clusters[3].rects.len(), 2);
+    assert_eq!(&clusters[3].rects[0], mark);
     assert_eq!(cluster_lines(&out)[3], 1);
 }
 

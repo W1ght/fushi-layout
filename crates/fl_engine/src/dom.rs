@@ -64,6 +64,22 @@ pub struct ParsedDocument {
     pub(crate) scripting: bool,
 }
 
+impl ParsedDocument {
+    /// 宿主视口沿用脚本快照的滚动入口，排版时由 CSSOM View 范围夹取。
+    pub fn set_viewport_scroll(&mut self, offset: [f64; 2]) -> Result<(), String> {
+        if !offset.iter().all(|v| v.is_finite()) {
+            return Err("滚动坐标必须有限".into());
+        }
+        let root = self.dom.document_element().ok_or("缺少文档根")?;
+        let NodeKind::Element { attrs, .. } = &mut self.dom.nodes[root].kind else {
+            return Err("缺少文档根".into());
+        };
+        let name = fl_script::reserved_name(fl_script::VIEWPORT_SCROLL_ATTR);
+        attrs.insert(name.to_owned(), format!("{} {}", offset[0], offset[1]));
+        Ok(())
+    }
+}
+
 impl From<DomTree> for ParsedDocument {
     fn from(dom: DomTree) -> Self {
         Self {
@@ -98,7 +114,81 @@ impl DomTree {
         let mut parsed = parse_document(sink, opts).one(html);
         parsed.scripting = scripting;
         crate::style::animation::detach_marker(&mut parsed.dom);
+        let name = fl_script::reserved_name(fl_script::TEXT_RUNS_ATTR);
+        if html.contains(name) {
+            for id in 0..parsed.dom.nodes.len() {
+                if let NodeKind::Element { attrs, .. } = &mut parsed.dom.nodes[id].kind {
+                    if let Some(record) = attrs.remove(name) {
+                        parsed.dom.restore_text_runs(id, &record);
+                    }
+                }
+            }
+        }
         parsed
+    }
+
+    /// 只接收同进程脚本快照的边界信息。先验证整份子节点记录，HTML 纠错、换行
+    /// 规范化或不合法的 UTF-8 边界导致无法对应时保留原解析结果，不部分恢复。
+    fn restore_text_runs(&mut self, parent: NodeId, record: &str) -> Option<()> {
+        let mut children = self.nodes[parent].children.iter().copied().peekable();
+        let mut plan = Vec::new();
+        for (i, group) in record.split(';').enumerate() {
+            if i > 0 {
+                let id = children.next()?;
+                if matches!(self.nodes[id].kind, NodeKind::Text(_)) {
+                    return None;
+                }
+                plan.push((Some(id), None));
+            }
+            if group.is_empty() {
+                continue;
+            }
+            let mut original = None;
+            let mut text = "";
+            if let Some(&id) = children.peek() {
+                if let NodeKind::Text(s) = &self.nodes[id].kind {
+                    original = children.next();
+                    text = s;
+                }
+            }
+            for len in group.split(',') {
+                let len = len.parse::<usize>().ok()?;
+                let part = text.get(..len)?;
+                text = text.get(len..)?;
+                plan.push((original.take(), Some(part.to_owned())));
+            }
+            if !text.is_empty() {
+                return None;
+            }
+        }
+        if children.next().is_some() {
+            return None;
+        }
+        let mut restored = Vec::with_capacity(plan.len());
+        for (existing, part) in plan {
+            let id = match (existing, part) {
+                (Some(id), text) => {
+                    if let Some(s) = text {
+                        self.nodes[id].kind = NodeKind::Text(s);
+                    }
+                    id
+                }
+                (None, Some(s)) => {
+                    let id = self.nodes.len();
+                    self.nodes.push(DomNode {
+                        id,
+                        parent: Some(parent),
+                        children: Vec::new(),
+                        kind: NodeKind::Text(s),
+                    });
+                    id
+                }
+                (None, None) => unreachable!("只有文本片段会新增节点"),
+            };
+            restored.push(id);
+        }
+        self.nodes[parent].children = restored;
+        Some(())
     }
 
     pub fn node(&self, id: NodeId) -> &DomNode {

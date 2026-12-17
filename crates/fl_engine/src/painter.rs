@@ -1,10 +1,6 @@
-//! 仅供对照使用的 CPU 绘制端。使用布局时持有的字体实例，不查询系统字体或再次整形。
+//! 宿主和命令行共用的 CPU 绘制端。使用布局时持有的字体实例，不查询系统字体或再次整形。
 use crate::bleed::Bleed;
 use crate::{
-    glyph_mask, layers,
-    transform_raster::{self, Mode, Space},
-};
-use fl_engine::{
     fonts::FontRegistry,
     fragments::Rect as Bounds,
     frame::{
@@ -16,6 +12,10 @@ use fl_engine::{
     images::{sampling, Image},
     style::paint_color::Source,
     transform3d::projective_mul,
+};
+use crate::{
+    glyph_mask, layers,
+    transform_raster::{self, Mode, Space},
 };
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
 use tiny_skia::{Color, FilterQuality, Paint, Pattern, Pixmap, Rect, SpreadMode, Transform};
@@ -133,10 +133,10 @@ fn transformed_image(
 }
 
 /// 变换下栅格化图片的位图尺寸：设备尺寸乘矩阵列缩放，面积超出图片像素预算
-/// （[`fl_engine::images::MAX_PIXELS`]）时按面积等比降低栅格比例（与 `transform_raster::composite_group`
+/// （[`crate::images::MAX_PIXELS`]）时按面积等比降低栅格比例（与 `transform_raster::composite_group`
 /// 限制分组画布的做法相同），只损失清晰度，不让整帧失败。
 fn raster_size(w: f64, h: f64, scale: f64) -> [u32; 2] {
-    let budget = fl_engine::images::MAX_PIXELS as f64;
+    let budget = crate::images::MAX_PIXELS as f64;
     let area = w * h * scale * scale;
     let k = if area > budget {
         scale * (budget / area).sqrt()
@@ -146,7 +146,7 @@ fn raster_size(w: f64, h: f64, scale: f64) -> [u32; 2] {
     let size = |v: f64, round: fn(f64) -> f64| (round(v * k) as u32).max(1);
     let rounded = [size(w, f64::round), size(h, f64::round)];
     // 两边都向上取整可能略超预算，退回向下取整（乘积不超过 w·h·k² ≤ 预算）。
-    if u64::from(rounded[0]) * u64::from(rounded[1]) > fl_engine::images::MAX_PIXELS {
+    if u64::from(rounded[0]) * u64::from(rounded[1]) > crate::images::MAX_PIXELS {
         [size(w, f64::floor), size(h, f64::floor)]
     } else {
         rounded
@@ -207,6 +207,7 @@ fn composite_in_space(
             render(
                 local,
                 &transform_raster::Target {
+                    cache: target.cache,
                     images: target.images,
                     faces: target.faces,
                     keys: target.keys,
@@ -532,7 +533,15 @@ fn draw_raster_pipeline(
 }
 
 pub(crate) fn draw(frame: &Frame, fonts: &FontRegistry) -> Result<Pixmap, String> {
-    draw_on(frame, fonts, Some(Color::WHITE))
+    draw_on(frame, fonts, Some(Color::WHITE), None)
+}
+
+pub(crate) fn draw_cached(
+    frame: &Frame,
+    fonts: &FontRegistry,
+    cache: &crate::RasterCache,
+) -> Result<Pixmap, String> {
+    draw_on(frame, fonts, Some(Color::WHITE), Some(cache))
 }
 
 /// 帧入口的结构校验（两个绘制端共用）：`bleed.clip_layer` 的命令数是帧里的不可信输入，
@@ -557,6 +566,7 @@ fn draw_on(
     frame: &Frame,
     fonts: &FontRegistry,
     background: Option<Color>,
+    cache: Option<&crate::RasterCache>,
 ) -> Result<Pixmap, String> {
     if !ACCEPTED_SCHEMAS.contains(&frame.schema.as_str()) {
         return Err("未知绘制协议".into());
@@ -573,6 +583,7 @@ fn draw_on(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let target = transform_raster::Target {
+        cache,
         images: &frame.images,
         faces: &faces,
         keys: &frame.fonts,
@@ -961,12 +972,23 @@ pub(crate) fn render(
                 );
                 if iw > 0 && ih > 0 {
                     let src = target.images.get(*resource).ok_or("图片索引越界")?;
-                    let image = Image::from_data_url(src)?;
-                    if let Some(bitmap) = image.native_png(iw, ih) {
-                        image_at(&mut surface, bitmap, x, y);
-                        continue;
-                    }
-                    let image = image.rasterize(iw, ih)?;
+                    use crate::raster_cache::Bitmap;
+                    let owned;
+                    let cached;
+                    let bitmap = if let Some(cache) = target.cache {
+                        cached = cache.image(src, iw, ih)?;
+                        cached.as_ref()
+                    } else {
+                        owned = Image::from_data_url(src)?.into_bitmap(iw, ih)?;
+                        &owned
+                    };
+                    let image = match bitmap {
+                        Bitmap::Native(bitmap) => {
+                            image_at(&mut surface, bitmap, x, y);
+                            continue;
+                        }
+                        Bitmap::Rendered(bitmap) => bitmap,
+                    };
                     surface.draw_pixmap(
                         x,
                         y,
@@ -1062,8 +1084,8 @@ pub(crate) fn render(
                     brush.anti_alias = true;
                     let stroke = tiny_skia::Stroke {
                         width: face.units_per_em() as f32
-                            * fl_engine::fonts::font_match::fake_bold_scale(
-                                fl_engine::fonts::cached_font_size(*font_size) as f32,
+                            * crate::fonts::font_match::fake_bold_scale(
+                                crate::fonts::cached_font_size(*font_size) as f32,
                             ),
                         ..tiny_skia::Stroke::default()
                     };
@@ -1290,7 +1312,7 @@ fn glyph_position_rounding(linear: Linear, device_size: f64) -> GlyphRounding {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fl_engine::frame::SCHEMA;
+    use crate::frame::SCHEMA;
 
     #[test]
     fn glyph_origins_follow_skia_cache_rounding() {
@@ -1446,7 +1468,7 @@ mod tests {
             rounded(None, [0, 0, 255, 255]),
             Command::Pop,
         ];
-        fl_engine::paint_hints::annotate_folds(&mut commands);
+        crate::paint_hints::annotate_folds(&mut commands);
         assert!(matches!(commands[0], Command::Push { fold: true, .. }));
         let layer = sample(commands);
         let direct = sample(vec![rounded(None, [0, 0, 255, 128])]);
@@ -1496,7 +1518,7 @@ mod tests {
     fn transformed_image_over_the_pixel_budget_lowers_the_raster_scale() {
         // 旋转下 4096×4096 CSS px、DPR 3 的矢量图：按原比例需 1.5 亿像素，超出图片预算。
         let [iw, ih] = raster_size(4096. * 3., 4096. * 3., 1.);
-        assert!(u64::from(iw) * u64::from(ih) <= fl_engine::images::MAX_PIXELS);
+        assert!(u64::from(iw) * u64::from(ih) <= crate::images::MAX_PIXELS);
         assert_eq!(iw, ih);
         // 预算之内保持原比例。
         assert_eq!(raster_size(30., 20., 1.5), [45, 30]);
@@ -1579,14 +1601,14 @@ mod tests {
 
     /// Ahem 的 `X` 是整个 em 方块：字号决定设备里的字形边长。
     fn ahem_frame(font_size: f64) -> (FontRegistry, Frame) {
-        let options = fl_engine::RenderOptions {
+        let options = crate::RenderOptions {
             case_id: "probe.html".into(),
             viewport_width: 160.,
             viewport_height: 100.,
             device_pixel_ratio: 2.,
             font_size_px: 20.,
             line_height: "normal".into(),
-            matrix_injection: fl_engine::style::MatrixInjection::Layer,
+            matrix_injection: crate::style::MatrixInjection::Layer,
             hyphen_data_dir: None,
             resource_root: Some(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
         };
@@ -1594,11 +1616,11 @@ mod tests {
             "<!doctype html><style>@font-face{{font-family:Probe;src:url(tests/corpus/assets/ahem.woff)}}\
              body{{margin:0;font-family:Probe;font-size:{font_size}px;line-height:1}}</style>X"
         );
-        let (_, fonts, frame) = fl_engine::pipeline::render_frame(
-            fl_engine::dom::DomTree::parse(&html),
+        let (_, fonts, frame) = crate::pipeline::render_frame(
+            crate::dom::DomTree::parse(&html),
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
             &options,
-            &fl_engine::pipeline::Axes::default(),
+            &crate::pipeline::Axes::default(),
         )
         .unwrap();
         (fonts, frame)

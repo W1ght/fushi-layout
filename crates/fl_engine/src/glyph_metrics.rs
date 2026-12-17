@@ -30,6 +30,9 @@
 //! 未设置时取 [`GlyphMetricsBackend::DEFAULT`]；命令行 `--glyph-metrics` 与 [`with_backend`] 可以再覆盖。
 //! 排版本身单线程，测试线程之间互不影响。
 
+use skrifa::raw::types::Tag;
+use skrifa::raw::{FileRef, TableProvider};
+
 use std::cell::Cell;
 use std::sync::OnceLock;
 
@@ -88,6 +91,38 @@ pub fn initial_backend() -> GlyphMetricsBackend {
 
 thread_local! {
     static BACKEND: Cell<GlyphMetricsBackend> = Cell::new(initial_backend());
+}
+
+/// `WebFontTypefaceFactory::CreateTypeface` 在 Windows 上是否把这份字体文件交给 Fontations。
+pub(crate) fn fontations_routed(data: &[u8]) -> bool {
+    let font = match FileRef::new(data) {
+        Ok(FileRef::Font(font)) => font,
+        Ok(FileRef::Collection(collection)) => match collection.get(0) {
+            Ok(font) => font,
+            Err(_) => return false,
+        },
+        Err(_) => return false,
+    };
+    let has = |tag: &[u8; 4]| font.table_data(Tag::new(tag)).is_some();
+    let colr_version = font.colr().ok().map(|c| c.version());
+    // `FontFormatAvar2` 在 Chrome 158 为 stable。
+    let avar2 = font.avar().ok().is_some_and(|a| a.version().major >= 2);
+    (has(b"CBDT") && has(b"CBLC"))
+        || colr_version == Some(1)
+        || has(b"sbix")
+        || has(b"CFF2")
+        || avar2
+}
+
+/// Windows 上经 Fontations 的彩色字体需要逐字选择度量。
+/// COLR 保留设计前进；嵌入位图可以自带前进；普通轮廓使用取整后的标称宽度。
+pub(crate) fn color_advance(font: &skrifa::FontRef<'_>, id: u32, size: f32, design: f32) -> f32 {
+    let glyph = skrifa::GlyphId::new(id);
+    if crate::colr::has_color_glyph(font, glyph) {
+        return design;
+    }
+    crate::bitmap_glyph::horizontal_advance(font, glyph, size)
+        .unwrap_or_else(|| libm::roundf(design))
 }
 
 /// 当前线程的字形度量后端。
@@ -230,6 +265,36 @@ mod tests {
     fn default_does_not_depend_on_target() {
         // 默认后端是常量，任何编译目标上都相同，跨平台转储才能逐字节一致。
         assert_eq!(GlyphMetricsBackend::DEFAULT, GlyphMetricsBackend::FreeType);
+    }
+
+    #[test]
+    fn windows_color_metrics_follow_glyph_source() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let html = include_str!("../../../conformance/corpus/features/emoji/bitmap-glyphs.html");
+        let fonts: Vec<_> = html
+            .split("base64,")
+            .skip(1)
+            .map(|s| {
+                let bytes = STANDARD.decode(s.split('"').next().unwrap()).unwrap();
+                crate::fonts::LoadedFont::device_face(std::sync::Arc::new(bytes), 0).unwrap()
+            })
+            .collect();
+        let width = |index: usize, c: char, size: f32, design: f32| {
+            let f = &fonts[index];
+            let glyph = f.rustybuzz_face(400).unwrap().glyph_index(c).unwrap().0;
+            super::color_advance(
+                &f.windows_color_face().unwrap(),
+                u32::from(glyph),
+                size,
+                design,
+            )
+        };
+        assert_eq!(width(0, ' ', 16.4, 4.1), 4.);
+        assert_eq!(width(1, ' ', 30., 7.5), 8.);
+        assert_eq!(width(1, 'A', 30., 21.66), 22.);
+        assert_eq!(width(0, 'A', 30., 21.66), 30.);
+        assert_eq!(width(2, 'A', 16., 11.552), 16.);
+        assert_eq!(width(2, 'A', 20., 14.44), 14.);
     }
 
     #[test]

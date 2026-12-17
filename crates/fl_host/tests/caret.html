@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ja" data-fl-theme="fixed">
+<meta charset="utf-8">
+<link rel="stylesheet" href="../../../fonts/fonts.css">
+<style>
+body { margin: 0; font:16px/1.5 var(--fl-font-japanese) }
+p { margin:0 }
+#v { height:110px; writing-mode:vertical-rl }
+#columns { width:168px; column-count:2; column-gap:8px; height:48px; column-fill:auto }
+</style>
+<p id="h">明日は雨。</p>
+<p id="v"><ruby id="base">明日<rt id="rt">あした</rt></ruby>は雨。</p>
+<div id="columns"><span id="cross">一二三四五六七八九十春夏秋冬朝昼夜</span></div>
+<script>
+addEventListener('load',async()=>{
+ await document.fonts.ready;
+ const rows=[];
+ for(const key of ['h','base','rt','cross']){
+   const text=document.getElementById(key).firstChild;
+   for(let i=0;i<text.length;i++){
+     const range=new Range();
+     range.setStart(text,i);range.setEnd(text,i+1);
+     const r=range.getClientRects()[0];
+     const vertical=key==='base'||key==='rt';
+     const points=[0.2,0.8].map(t=>{
+       const x=r.x+r.width*(vertical?0.5:t), y=r.y+r.height*(vertical?t:0.5);
+       const pos=document.caretPositionFromPoint(x,y);
+       return [x,y,pos?.offsetNode===text?pos.offset:-1];
+     });
+     const parts=[];
+     for(let el=text.parentElement;el.parentElement;el=el.parentElement){
+       parts.unshift([...el.parentElement.children].indexOf(el));
+     }
+     rows.push({key,path:parts.join('/'),i,rect:[r.x,r.y,r.width,r.height],points});
+   }
+ }
+ document.body.textContent=JSON.stringify(rows);
+});
+</script>

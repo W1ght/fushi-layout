@@ -1,7 +1,7 @@
 //! `fl-conformance` 命令行。
 //!
 //! ```text
-//! fl-conformance diff <参考.json> <被测.json> [--tolerance <px>]
+//! fl-conformance diff <参考.json> <被测.json> [--tolerance <px> | --quality]
 //! fl-conformance coverage <conformance 目录>
 //! fl-conformance matrix <matrix.toml> [--core-only] [--active-dims] [--json]
 //! fl-conformance batch <corpus 目录> <参考目录> <被测目录> [选项]
@@ -31,7 +31,7 @@ use fl_conformance::{
 use fl_tree::LayoutDump;
 
 const USAGE: &str = "用法：
-  fl-conformance diff <参考.json> <被测.json> [--tolerance <px>]
+  fl-conformance diff <参考.json> <被测.json> [--tolerance <px> | --quality]
   fl-conformance coverage <conformance 目录>
   fl-conformance --batch-jsonl (标准输入逐行传入对照 argv 数组)\n  fl-conformance matrix <matrix.toml> [--core-only] [--active-dims] [--json]
   fl-conformance batch <corpus 目录> <参考目录> <被测目录> [--matrix <matrix.toml>] [--core-only] [--active-dims] [--variant <id>] [--scope <语料子目录或用例>]... [--baseline <ratchet.json>] [--tolerance <px>] [--ratchet-out <结果.json>] [--report-out <报告.json>]
@@ -71,6 +71,17 @@ fn run(argv: &[&str]) -> Result<bool, String> {
         ["-h" | "--help"] => {
             println!("{USAGE}");
             Ok(true)
+        }
+        ["diff", reference, actual, "--quality"] => {
+            let r = LayoutDump::from_json(&read(reference)?)?;
+            let a = LayoutDump::from_json(&read(actual)?)?;
+            let mismatches = diff::compare(&r, &a, diff::DEFAULT_TOLERANCE);
+            let quality = diff::quality(&r, &a, diff::DEFAULT_TOLERANCE, &mismatches);
+            println!(
+                "{}",
+                serde_json::to_string(&quality).map_err(|e| e.to_string())?
+            );
+            Ok(quality.q2)
         }
         ["diff", reference, actual, rest @ ..] => {
             let tolerance: f64 = match rest {
@@ -787,6 +798,11 @@ fn geometry(
     } else {
         format!("{} 处不一致", mismatches.len())
     };
+    let quality = diff::quality(&r, &a, tolerance, &mismatches);
+    let summary = format!(
+        "{summary}；Q1 几何候选={}，Q2={}",
+        quality.q1_geometry, quality.q2
+    );
     Ok((mismatches.is_empty(), json, summary))
 }
 

@@ -19,6 +19,14 @@ node crates/fl_engine/scripts/conformance.mjs --chrome <chrome> --full --jobs 4 
 - 输出目录由 `--results` 的父目录决定。汇总表在 `engine-summary.md`，逐项结果在 `engine-checks.json`，含各层、组别、用例、组合、像素差和引擎错误。L1 按格子的统计沿用 `fl-conformance batch`，不把交互步和引擎回归重复计入格子。`engine-batch-report.json` 可查明细。
 - 退出码 0 表示选定范围通过，1 表示有差异，2 表示工具、输入或引擎出错。只有宿主、全部矩阵和三层检查均满足[切换门槛](../../GOVERNANCE.md)才能替换 WebView。
 
+### 重放指针与悬停能力
+
+`conformance.mjs` 在提取参考时给 Chromium 提取器传入 `--record-pointers`。提取器设置视口与 DPR 后，在导航到用例前读取 `pointer`、`hover`、`any-pointer` 和 `any-hover`。只记录能重现这些媒体查询的能力组合，不保存设备标识。主语料与回归语料各自保存 `input/<组合编号>.pointers`，复用或分片合并参考时要一起保留。组合内不同页面、主语料与回归语料之间的能力必须一致。采集失败、记录矛盾或部分缺失时报错。
+
+`--skip-extract` 复用完全没有记录的旧参考时发出警告，按原来的无设备环境执行。逐组合的记录写入 `engine-checks.json` 的 `scope.pointers`，其中 `null` 表示旧参考缺记录，`none` 表示实测无指针。这些记录不改动 `fl-tree/2` 和矩阵编号。
+
+单页重放可给 `fl-engine` 传 `--pointers fine_hover`（鼠标）、`--pointers coarse,fine_hover`（触摸优先并有可悬停的精细指针）或 `--pointers none`。支持 `fine`、`fine_hover`、`coarse`、`coarse_hover`，以逗号分隔，第一项决定主指针。未指定时默认无设备，每条批处理命令重新设置。页面样式、主框架脚本同步布局和 `matchMedia` 共用本次设置，字体度量后端独立选择。子框架脚本仍没有独立视口的同步布局提供方。
+
 ### 分开保存不同平台的对照产物
 
 在同一提交上复用已生成的参考时，给每轮指定独立目录。比如已经准备好两套参考和同版断字词典时，可依次执行
@@ -168,3 +176,10 @@ node crates/fl_engine/scripts/layout_probe.mjs --chrome "$CHROME"
 - [#59](https://github.com/hajisensai/fushi-layout/issues/59) 的断行和正交排版整合自 W1ght 的 [5b0afcb](https://github.com/W1ght/fushi-layout/commit/5b0afcb)，随后补充词典前瞻、混合文字、跨行簇和排版探针。
 - [#60](https://github.com/hajisensai/fushi-layout/issues/60) 的层叠、字体容器、弹窗布局整合自 W1ght 的 [ac49fe8](https://github.com/W1ght/fushi-layout/commit/ac49fe8)，矩阵实现共用本仓库配置。
 - 词典脚本和阅读器工具分别见 [脚本说明](../fl_script/README.md) 和 [阅读器宿主](../../conformance/hosts/reader/README.md)。脚本引擎以主线正式合入版本为基础。其余早期分支基于主仓库变更许可证前的版本。合并或发布前应单独核对贡献授权，不能直接从主仓库的许可证推断。
+
+## 本机 CSS 与脚本诊断
+
+`fl-engine page.html --out target/tree.json --unsupported-out target/css.local.json` 在主渲染期间统计作者规则。按匹配到的不同属性和值组合去重，未知属性进入 `unknown_properties`，现有支持性探针未接受的值按属性汇总到 `unsupported_values`。未知 at 规则按解析次数记录到 `unknown_at_rules`。仅作缺口线索，未匹配选择器、未执行的分支及变量求值后的合法性无法由此证明。原始键名可能来自私有页面，报告限本机使用。
+启用 `--scripts` 时仍只接受仓库内受信的词典语料。加载时归并主页面和子框架的脚本报告。`dom_apis` 是按固定 API 名归类的顶层未捕获调用失败，`dom_calls` 是其总次数，没有拿到脚本报告时为 null。`script_errors` 记录协调器取到的错误条数，含无法分类的错误，受会话错误配额约束。脚本失败依然返回非零，渲染闭包失败时尽量写出 `render_succeeded: false` 的部分诊断。命令参数、路径或文件读取失败可能不产生报告，检查退出状态并避免复用旧文件。覆盖限制与本机脱敏统计见 [DOM 缺口](../../docs/dom-gaps.md)。
+
+与 Windows Chromium 对照时显式传 `--glyph-metrics directwrite`。默认 FreeType 用于 Linux 参考。诊断不改变布局判定和差异容差。

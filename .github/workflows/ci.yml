@@ -11,14 +11,52 @@ permissions:
   contents: read
 
 env:
-  # 自托管 runner 每个 job 的并行度上限：自托管的「持久 target 目录」步骤把它写进 CARGO_BUILD_JOBS、
-  # RUST_TEST_THREADS 与 FL_JOBS（conformance.mjs / determinism_dump.mjs 的 --jobs），托管 runner 不受影响。
-  # 依据：两台 Linux runner（fl-main 的 WSL 与 fl-ref）在同一个 WSL2 虚拟机的两个发行版里（.wslconfig：12 核、
-  # 18 GB、swap 4 GB），各自一次只跑一个 job，但两边可能同时满载编译；cargo 默认按 nproc 开 12 个 rustc，
-  # 两边合计 24 个，CPU 满载且 release 编译与链接的内存峰值可能超出 18 GB，虚拟机卡死时 runner 报
-  # 「lost communication」（曾在 fl-main 的 WSL 跑 rust、fl-ref 同时编译 reference 组时发生）。每台 4 个合计 8 个，给 runner 进程、Chrome 提取与系统留出约 4 核和内存余量。
-  # Windows runner 在宿主上（16 线程，其中 12 给了虚拟机），同样取 4。改机器配置时按「两台同时满载不超出虚拟机」重算。
-  FL_LOCAL_JOBS: '4'
+  # 与 tools/unit_status.mjs 严格同公式（fl-unit-v1），仅在尚未包含 tools/unit_status.mjs 的旧 PR 分支上回退使用。
+  FL_UNIT_CHECK_FALLBACK: |
+    const { createHash } = require('node:crypto');
+    const { appendFileSync } = require('node:fs');
+    const { execFileSync } = require('node:child_process');
+    const unit = process.env.UNIT, sha = process.env.HEAD_SHA, repo = process.env.GITHUB_REPOSITORY;
+    const readOnly = process.env.READ_ONLY === '--read-only';
+    const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
+    const digest = createHash('sha256').update(`fl-unit-v1\n${unit}\n${tree}\n`).digest('hex').slice(0, 16);
+    (async () => {
+      let run = true;
+      if (!readOnly) {
+        for (let page = 1; page <= 20; page++) {
+          const r = await fetch(`https://api.github.com/repos/${repo}/commits/${sha}/statuses?per_page=100&page=${page}`, {
+            headers: { accept: 'application/vnd.github+json', authorization: `Bearer ${process.env.GITHUB_TOKEN}`, 'x-github-api-version': '2022-11-28' },
+          });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const list = await r.json();
+          const hit = list.find((s) => s.context === `fl-unit/${unit}` && s.state === 'success' && /(?:^|\s)digest=([0-9a-f]{16})(?=\s|$)/.exec(s.description || '')?.[1] === digest);
+          if (hit) { console.log(`::notice title=工作单元已绿::${hit.context} 已通过（${hit.description}），跳过`); run = false; break; }
+          if (list.length < 100) break;
+        }
+      }
+      appendFileSync(process.env.GITHUB_OUTPUT, `digest=${digest}\ntree=${tree}\nrun=${run}\n`);
+    })().catch((e) => { console.error(e); process.exit(1); });
+  FL_UNIT_POST_FALLBACK: |
+    const { createHash } = require('node:crypto');
+    const { execFileSync } = require('node:child_process');
+    const unit = process.env.UNIT, sha = process.env.HEAD_SHA, repo = process.env.GITHUB_REPOSITORY, expected = process.env.DIGEST;
+    const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
+    const actual = createHash('sha256').update(`fl-unit-v1\n${unit}\n${tree}\n`).digest('hex').slice(0, 16);
+    if (actual !== expected) throw new Error(`digest 漂移：期望 ${expected}，实际 ${actual}`);
+    (async () => {
+      const payload = { state: 'success', context: `fl-unit/${unit}`, description: `hosted: ${unit} green digest=${actual}`, target_url: process.env.RUN_URL };
+      for (let n = 1; n <= 4; n++) {
+        if (n > 1) await new Promise((r) => setTimeout(r, 1000 * (1 << (n - 1))));
+        const r = await fetch(`https://api.github.com/repos/${repo}/statuses/${sha}`, {
+          method: 'POST',
+          headers: { accept: 'application/vnd.github+json', authorization: `Bearer ${process.env.GITHUB_TOKEN}`, 'x-github-api-version': '2022-11-28', 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (r.ok) { console.log(`fl-unit/${unit}: success (digest=${actual})`); return; }
+        if (r.status >= 400 && r.status < 500 && r.status !== 429) throw new Error(`HTTP ${r.status}`);
+      }
+      throw new Error(`写入 fl-unit/${unit} 失败`);
+    })().catch((e) => { console.error(e); process.exit(1); });
 
 # 同一个 PR 的新提交取消旧运行（PR 的 ref 是 refs/pull/<n>/merge）；主仓库 main 上的 push 不取消，每个合并提交都跑完。
 # fork 上同一个镜像分支的新 push 取消旧运行。
@@ -26,35 +64,24 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.repository != 'hajisensai/fushi-layout' }}
 
-# 本机自托管 runner（都带标签 fl-local；注册到主仓库的另带 fl-main，与 ubuntu-latest 对齐的那台 Linux 另带 fl-ref）。
-# - 主仓库：只有 push（只推 main / pr-*，须有写权限）与本仓库分支发起的 PR 用自托管，各 job 的 runs-on 里条件为
-#     github.repository == 'hajisensai/fushi-layout'
-#     && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
-#     && vars.FL_SELF_HOSTED != 'false'
-#     && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'
-#   fork 来的 PR 的 head 仓库是 fork（fork 已删除时为空），条件不成立，用 GitHub 托管 runner。
-#   dependabot 的 PR 虽是本仓库分支，内容（新版第三方 action 等）没人看过，同样走托管：actor 与 PR 作者都要排除，
-#   因为有人往 dependabot 分支追加提交或重跑时 actor 会变成那个人，PR 作者仍是 dependabot[bot]。
-#   注意：runs-on 表达式本身不是安全边界——它写在工作流里，PR 作者改了工作流，改后的版本就会生效。真正的边界是
-#   （1）只有有写权限的成员能在本仓库开分支；（2）仓库设置要求所有外部贡献者的 fork PR 经维护者审批才运行，
-#   且维护者审批前必须先看这个 PR 是否改了 .github/（GOVERNANCE.md「维护流程」）。
-#   runner 离线、job 一直排队时，把主仓库的仓库变量 FL_SELF_HOSTED 设为 'false' 即全部回到托管 runner。
-#   有写权限令牌的 job（determinism-compare 的 actions: write、sync-l1-issues 的 issues: write）固定用托管 runner，
-#   不与跑过 PR 代码的本机共用工作区与用户目录。
-#   Linux 普通 job → fl-main 的 Linux；Chrome 参考端、提取、glibc 哨兵等须与 ubuntu-latest 对齐的 job → fl-ref；
-#   Windows job → fl-main 的 Windows；macOS、arm64、Android 等本机没有的平台仍用托管 runner。
-# - W1ght fork：只有 determinism 矩阵在 push 且仓库变量 FL_SELF_HOSTED 为 'true' 时用自托管（见该 job）。
-# 自托管上工作区与工具链跨 job 保留、每台一次只跑一个 job：checkout 清掉未跟踪文件，cargo 的 target 放到工作区之外
-# 按「事件 / 缓存键」持久保留（fl-target/<push|pull_request>/<键>），不用 rust-cache（runner.environment == 'self-hosted'
-# 的步骤）；runner 用户没有 sudo。按事件分开只防 PR 的构建产物被之后 main 的 push 复用（意外污染），不防恶意代码：
-# 同一台机器上 PR 与 push 的 job 是同一个系统用户，rustup 工具链（~/.rustup、~/.cargo）与用户目录仍共用。
+# 托管 CI 与本机门双端负载均衡架构（对齐 Fushi：docs/conformance.md「CI 分流与本机门负载均衡」）：
+# - 本仓库不注册公开仓库 self-hosted Actions runner：所有 workflow job 固定运行在 GitHub 托管 runner 上，
+#   维护者机器离线或停机时 CI 永远照常跑完、绝不卡死排队，也消除公仓 self-hosted runner 的安全暴露面。
+# - 同仓库分支（非 fork、非 dependabot）的 pull_request 上，各 job 检出 `github.event.pull_request.head.sha`
+#   （与本机门 tools/local_gate.mjs 检出同一棵 Git 树 `HEAD^{tree}`），通过 7 个工作单元 commit status
+#   （`fl-unit/<unit>`，携带基于 `HEAD^{tree}` 的 SHA-256 摘要，见 tools/unit_status.mjs）与本机门动态分摊：
+#   - 任一侧跑绿一个单元即写入 `fl-unit/<unit> = success`（只写 success，绝不写 pending / failure 覆盖另一边）；
+#   - 托管 job 开跑前先查，已绿且摘要匹配即数秒跳过；本机门（及自动认领进程 tools/auto_gate.mjs）避让托管在跑项、
+#     在本地复用持久 CARGO_TARGET_DIR 与 fl-local-ref（Ubuntu 26.04 / glibc 2.43）抢跑其余单元；
+#   - 全部 7 个单元对同一 `HEAD^{tree}` 全绿后，先观察到全绿的一侧写入统一门禁 `gate = success`（gate-status 绝不检出 PR 代码）。
+# - fork PR、dependabot PR 与 main push 一律走 `--read-only`：既不跳过也不写 `fl-unit/*` 或 `gate`。
 jobs:
   # 是否需要跑跨平台确定性矩阵：只看本 PR 改了哪些路径（crates/fl_engine/scripts/determinism_paths.mjs）。
   # main 上的 push 始终跑；拿不到差异也按「要跑」处理。
   # 主仓库的 PR 不跑跨平台矩阵与 webkit-host（Actions 并发名额按仓库所有者计，主仓库排队是瓶颈）：
   # 维护者把 PR head 推到 fork 的 pr-<编号> 分支，在 fork 的名额里跑（tools/ci_offload.mjs、docs/conformance.md）。
   changes:
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       engine: ${{ steps.paths.outputs.engine == 'true' && steps.route.outputs.full == 'true' }}
@@ -93,26 +120,44 @@ jobs:
           fi
 
   rust:
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: 自托管 runner 的持久 target 目录
-        if: runner.environment == 'self-hosted'
+        with:
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && github.event.pull_request.head.sha || '' }}
+      - name: 检查工作单元是否已由本机门跑绿
+        id: unit
+        shell: bash
+        env:
+          UNIT: rust
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
-          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/rust" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
+          if [ -f tools/unit_status.mjs ]; then
+            node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
+          else
+            node -e "$FL_UNIT_CHECK_FALLBACK"
+          fi
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.unit.outputs.run == 'true'
         with:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: runner.environment != 'self-hosted'
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
+        if: steps.unit.outputs.run == 'true'
+      - if: steps.unit.outputs.run == 'true'
+        run: cargo fmt --check
+      - if: steps.unit.outputs.run == 'true'
+        run: cargo clippy --all-targets -- -D warnings
       # fl_blur（模糊核）承诺 no_std：只依赖 core / alloc / libm——前提是不开 correctly-rounded feature
       # （它引入的 pxfm 依赖 std）。在无 std 的目标上按默认 feature 单独编一次，防止误引 std。
       - name: fl_blur 的 no_std 构建
+        if: steps.unit.outputs.run == 'true'
         run: |
           rustup target add thumbv7em-none-eabihf
           cargo build --locked -p fl_blur --target thumbv7em-none-eabihf
@@ -120,85 +165,173 @@ jobs:
       # （third_party/vendor.json、各目录 PATCHES.md；docs/conformance.md「跨平台确定性」）；Cargo.lock 里的
       # 外部 crate 必须在 third_party/dependency_audit.json 审计登记，平台条件只允许 platform_allow.json 里的条目。
       - name: 内置第三方 crate 守卫
+        if: steps.unit.outputs.run == 'true'
         run: |
           cargo fetch --locked
           node --test third_party/check_vendor.test.mjs
           node third_party/check_vendor.mjs
       # 引擎二进制的第三方许可汇总（THIRD_PARTY_NOTICES）须与 Cargo.lock 和各包的许可证文件一致。
       - name: 第三方许可声明与依赖一致
+        if: steps.unit.outputs.run == 'true'
         run: |
           node --test tools/spdx.test.mjs
           node tools/third_party_notices.mjs --check
-      - name: CI 分流脚本单测
-        run: node --test tools/ci_offload.test.mjs
+      - name: CI 与本机门工具单测
+        if: steps.unit.outputs.run == 'true'
+        run: node --test tools/*.test.mjs
       # fl_engine 的 cargo 级回归（如 cascade-important 的 Ahem 断言）读锁定字体，字体文件不入库。
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.unit.outputs.run == 'true'
         with:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
-      - run: node conformance/fonts/fetch_fonts.mjs
-        env:
-          FL_FONT_CACHE: ${{ runner.environment == 'self-hosted' && format('{0}/../fl-fonts', runner.temp) || '' }}
+      - if: steps.unit.outputs.run == 'true'
+        run: node conformance/fonts/fetch_fonts.mjs
         timeout-minutes: 10
       # 含语言覆盖与登记源一致性守卫（repository_registry_is_complete）
-      - run: cargo test
+      - if: steps.unit.outputs.run == 'true'
+        run: cargo test
       - name: 覆盖守卫 CLI 自检
+        if: steps.unit.outputs.run == 'true'
         run: cargo run -q -p fl_conformance -- coverage conformance
       - name: ratchet 守卫（引擎接入前用基线自检格式）
+        if: steps.unit.outputs.run == 'true'
         run: cargo run -q -p fl_conformance -- ratchet check conformance/ratchet.json conformance/ratchet.json
+      - name: 登记工作单元已绿（供本机门分摊跳过）
+        if: ${{ success() && steps.unit.outputs.run == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' }}
+        shell: bash
+        env:
+          UNIT: rust
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          DIGEST: ${{ steps.unit.outputs.digest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -f tools/unit_status.mjs ]; then
+            node tools/unit_status.mjs post --unit "$UNIT" --digest "$DIGEST" --by hosted --detail "rust green" --target-url "$RUN_URL"
+          else
+            node -e "$FL_UNIT_POST_FALLBACK"
+          fi
 
   # 脚本引擎选型基准是独立 workspace（自带 Cargo.lock），根目录的 fmt / clippy / test 覆盖不到。
   # 它直接读入 fl_script 的垫片并为 Boa 自建原生桥，fl_script 改桥或垫片后容易漂移，
   # 所以这里跑格式、lint 和一次两引擎的 jQuery 端到端冒烟（debug，不跑耗时的计时轮）。
   script-engine-bench:
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
     defaults:
       run:
         working-directory: tools/script-engine-bench
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: 自托管 runner 的持久 target 目录
-        if: runner.environment == 'self-hosted'
+        with:
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && github.event.pull_request.head.sha || '' }}
+      - name: 检查工作单元是否已由本机门跑绿
+        id: unit
+        working-directory: .
+        shell: bash
+        env:
+          UNIT: script-engine-bench
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
-          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/script-engine-bench" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
+          if [ -f tools/unit_status.mjs ]; then
+            node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
+          else
+            node -e "$FL_UNIT_CHECK_FALLBACK"
+          fi
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.unit.outputs.run == 'true'
         with:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: runner.environment != 'self-hosted'
+        if: steps.unit.outputs.run == 'true'
         with:
           workspaces: tools/script-engine-bench -> target
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - if: steps.unit.outputs.run == 'true'
+        run: cargo fmt --check
+      - if: steps.unit.outputs.run == 'true'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - if: steps.unit.outputs.run == 'true'
+        run: cargo test --locked
+      - name: 登记工作单元已绿（供本机门分摊跳过）
+        if: ${{ success() && steps.unit.outputs.run == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' }}
+        working-directory: .
+        shell: bash
+        env:
+          UNIT: script-engine-bench
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          DIGEST: ${{ steps.unit.outputs.digest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -f tools/unit_status.mjs ]; then
+            node tools/unit_status.mjs post --unit "$UNIT" --digest "$DIGEST" --by hosted --detail "script-engine-bench green" --target-url "$RUN_URL"
+          else
+            node -e "$FL_UNIT_POST_FALLBACK"
+          fi
 
   windows-painter:
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Windows","X64","fl-main"]') || 'windows-latest' }}
+    runs-on: windows-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: 自托管 runner 的持久 target 目录
-        if: runner.environment == 'self-hosted'
+        with:
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && github.event.pull_request.head.sha || '' }}
+      - name: 检查工作单元是否已由本机门跑绿
+        id: unit
+        shell: bash
+        env:
+          UNIT: windows-painter
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
-          "CARGO_TARGET_DIR=$(Split-Path $env:RUNNER_WORKSPACE)\fl-target\$env:GITHUB_EVENT_NAME\windows-painter" >> $env:GITHUB_ENV
-          "CARGO_BUILD_JOBS=$env:FL_LOCAL_JOBS", "RUST_TEST_THREADS=$env:FL_LOCAL_JOBS", "FL_JOBS=$env:FL_LOCAL_JOBS" >> $env:GITHUB_ENV
+          if [ -f tools/unit_status.mjs ]; then
+            node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
+          else
+            node -e "$FL_UNIT_CHECK_FALLBACK"
+          fi
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.unit.outputs.run == 'true'
         with:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: runner.environment != 'self-hosted'
+        if: steps.unit.outputs.run == 'true'
       - name: Windows 原生绘制端 clippy
+        if: steps.unit.outputs.run == 'true'
         run: cargo clippy --locked --all-targets --features fl_engine/windows-skia -- -D warnings
       - name: Windows 原生绘制与字体轴测试
-        env:
-          FL_FONT_CACHE: ${{ runner.environment == 'self-hosted' && format('{0}/../fl-fonts', runner.temp) || '' }}
+        if: steps.unit.outputs.run == 'true'
         run: |
           node conformance/fonts/fetch_fonts.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --release -p fl_engine --features windows-skia --bin fl-engine -- --include-ignored
+          cargo test --locked --release -p fl_engine --features windows-skia --lib --bin fl-engine
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release -p fl_engine --features windows-skia --lib skia_painter::tests:: -- --ignored
+      - name: 登记工作单元已绿（供本机门分摊跳过）
+        if: ${{ success() && steps.unit.outputs.run == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' }}
+        shell: bash
+        env:
+          UNIT: windows-painter
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          DIGEST: ${{ steps.unit.outputs.digest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -f tools/unit_status.mjs ]; then
+            node tools/unit_status.mjs post --unit "$UNIT" --digest "$DIGEST" --by hosted --detail "windows-painter green" --target-url "$RUN_URL"
+          else
+            node -e "$FL_UNIT_POST_FALLBACK"
+          fi
 
   # WebKit 参考端：编译 WKWebView 宿主，跑虚拟时钟真浏览器测试的 WebKit 部分。
   # runner 的系统 WebKit 与维护者的 Mac 版本不同，结论以真机为准；这里守住宿主能编译、守卫与时钟在 WebKit 上成立。
@@ -216,8 +349,6 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
-        env:
-          FL_FONT_CACHE: ${{ runner.environment == 'self-hosted' && format('{0}/../fl-fonts', runner.temp) || '' }}
         timeout-minutes: 10
       - name: 编译 WKWebView 宿主
         run: swiftc -O conformance/reference/wkwebview_host.swift -o "$RUNNER_TEMP/wkhost"
@@ -238,24 +369,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # local：可改用本机自托管 runner 时的系统标签（Windows / Linux），见下面的 runs-on。
         include:
-          - { name: linux-x86_64, os: ubuntu-latest, local: Linux, target: '', features: '' }
-          - { name: linux-i686, os: ubuntu-latest, local: Linux, target: i686-unknown-linux-gnu, features: '' }
-          - { name: linux-aarch64, os: ubuntu-24.04-arm, local: '', target: '', features: '' }
-          - { name: windows-x86_64, os: windows-latest, local: Windows, target: '', features: '' }
-          - { name: windows-i686, os: windows-latest, local: Windows, target: i686-pc-windows-msvc, features: '' }
-          - { name: windows-x86_64-skia, os: windows-latest, local: Windows, target: '', features: fl_engine/windows-skia }
-          - { name: macos-arm64, os: macos-latest, local: '', target: '', features: '' }
-    # W1ght fork 只在 push、且仓库变量 FL_SELF_HOSTED 为 'true' 时用自托管 runner（标签 fl-local），其 pull_request 事件一律不用；
-    # runner 不在线、job 一直排队时把变量改掉即回到 GitHub 托管 runner。主仓库按文件头的条件（本 job 在主仓库只随 main 的 push 运行）。
-    runs-on: ${{ (matrix.local != '' && ((github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true') || (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'))) && fromJSON(format('["self-hosted","{0}","X64","fl-local"]', matrix.local)) || matrix.os }}
+          - { name: linux-x86_64, os: ubuntu-latest, target: '', features: '' }
+          - { name: linux-i686, os: ubuntu-latest, target: i686-unknown-linux-gnu, features: '' }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: '', features: '' }
+          - { name: windows-x86_64, os: windows-latest, target: '', features: '' }
+          - { name: windows-i686, os: windows-latest, target: i686-pc-windows-msvc, features: '' }
+          - { name: windows-x86_64-skia, os: windows-latest, target: '', features: fl_engine/windows-skia }
+          - { name: macos-arm64, os: macos-latest, target: '', features: '' }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
       run:
         shell: bash
     env:
-      FL_LOCAL: ${{ matrix.local != '' && ((github.repository == 'W1ght/fushi-layout' && github.event_name == 'push' && vars.FL_SELF_HOSTED == 'true') || (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]')) }}
       TARGET_ARGS: ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
       FEATURE_ARGS: ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
       BIN_DIR: target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release
@@ -264,39 +391,22 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      # 自托管：checkout 每次清掉工作区里未跟踪的文件，target 放到工作区之外按矩阵名持久保留，不用 rust-cache。
-      - name: 自托管 runner 的持久 target 目录
-        if: env.FL_LOCAL == 'true'
-        env:
-          NAME: ${{ matrix.name }}
-          TRIPLE: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          dir=$(node -e 'console.log(require("node:path").resolve(process.argv[1], "..", "fl-target", process.argv[2], process.argv[3]))' "$RUNNER_WORKSPACE" "$GITHUB_EVENT_NAME" "$NAME")
-          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
-          echo "BIN_DIR=$dir/${TRIPLE:+$TRIPLE/}release" >> "$GITHUB_ENV"
-          echo "target 目录：$dir"
-          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: env.FL_LOCAL != 'true'
         with:
           key: ${{ matrix.name }}
       - name: 32 位 Linux 的 C 工具链
         if: matrix.target == 'i686-unknown-linux-gnu'
         run: |
-          # 自托管机器上通常已预装，避免每次都要 sudo。
           if dpkg -s gcc-multilib >/dev/null 2>&1; then echo "gcc-multilib 已安装"; else sudo apt-get update && sudo apt-get install -y gcc-multilib; fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
-        env:
-          FL_FONT_CACHE: ${{ runner.environment == 'self-hosted' && format('{0}/../fl-fonts', runner.temp) || '' }}
         timeout-minutes: 10
       # 32 位两路跑 fl_script 的全部脚本测试（含 P12 的 NaN 载荷、确定性数学），其余平台只跑数学测试；
       # 两种情况都核对实际执行数，过滤后 0 个也不会显示绿。
@@ -360,8 +470,8 @@ jobs:
           key: determinism-full-${{ github.run_id }}-${{ matrix.name }}-${{ steps.stash.outputs.digest }}
           enableCrossOsArchive: true
 
-  # Android（bionic）：NDK 交叉编译 aarch64 与 x86_64，x86_64 在模拟器里实测（GitHub 托管的 arm64 runner
-  # 不支持嵌套虚拟化，arm64 实测由上面的 linux-aarch64 / macos-arm64 覆盖）。
+  # Android（bionic）：NDK 交叉编译四种原生目标。模拟器只实测 x86_64，
+  # Linux 与 macOS 的原生 ARM 运行不计作 Android ARM 真机验收。
   determinism-android:
     needs: changes
     if: needs.changes.outputs.engine == 'true'
@@ -386,8 +496,6 @@ jobs:
           path: conformance/fonts/files
           key: fonts-${{ runner.os }}-${{ hashFiles('conformance/fonts/fonts.json') }}
       - run: node conformance/fonts/fetch_fonts.mjs
-        env:
-          FL_FONT_CACHE: ${{ runner.environment == 'self-hosted' && format('{0}/../fl-fonts', runner.temp) || '' }}
         timeout-minutes: 10
       - name: NDK 工具链
         run: |
@@ -429,12 +537,20 @@ jobs:
             cargo build --locked --release --target "$t" -p fl_engine
             file "$CARGO_TARGET_DIR/$t/release/fl-engine"
             node crates/fl_engine/scripts/check_imports.mjs "$CARGO_TARGET_DIR/$t/release/fl-engine"
+            cargo build --locked --release --target "$t" -p fl_host --example fl_view_host
+            node crates/fl_engine/scripts/check_imports.mjs "$CARGO_TARGET_DIR/$t/release/examples/fl_view_host"
           done
+          python3 -B bindings/flutter/android_preview/test_verify.py
+          python3 bindings/flutter/android_preview/verify.py --target "$CARGO_TARGET_DIR" --out "$GITHUB_WORKSPACE/android-host-sizes.json"
           cargo build --locked --release -p fl_conformance
           exe=$(cargo test --locked --release --target x86_64-linux-android -p fl_script --test script_tests --no-run \
             --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -n 1)
           test -n "$exe"
           echo "SCRIPT_TESTS=$exe" >> "$GITHUB_ENV"
+          lifecycle=$(cargo test --locked --release --target x86_64-linux-android -p fl_ffi --test lifecycle --no-run \
+            --message-format=json | jq -r 'select(.executable != null and .target.name == "lifecycle") | .executable')
+          test -f "$lifecycle"
+          echo "FL_LIFECYCLE_TESTS=$lifecycle" >> "$GITHUB_ENV"
       - name: 启用 KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -450,7 +566,17 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           working-directory: /data/local/tmp/fl
-          script: bash crates/fl_engine/scripts/android_determinism.sh "$CARGO_TARGET_DIR/x86_64-linux-android/release/fl-engine" "$SCRIPT_TESTS" "$CARGO_TARGET_DIR/release/fl-conformance" determinism-out
+          script: |
+            python3 bindings/flutter/android_preview/smoke.py "$CARGO_TARGET_DIR/x86_64-linux-android/release/examples/fl_view_host" > "$GITHUB_WORKSPACE/android-host-smoke.json"
+            bash crates/fl_engine/scripts/android_determinism.sh "$CARGO_TARGET_DIR/x86_64-linux-android/release/fl-engine" "$SCRIPT_TESTS" "$CARGO_TARGET_DIR/release/fl-conformance" determinism-out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-host-checks
+          path: |
+            android-host-sizes.json
+            android-host-smoke.json
+          if-no-files-found: error
+          retention-days: 7
       - name: 输出摘要与全量暂存
         id: stash
         run: |
@@ -668,40 +794,58 @@ jobs:
   # 最后由必需检查 reference 汇总判定。各步骤的命令、参数与语料不变；浏览器提取在每台机器上仍是单浏览器、
   # --concurrency 1，不与编译或其它提取争 CPU（#41：并发时序可能影响参考答案）。
   # 前置 job 共用 shared-key 为 reference 的 rust-cache（与拆分前同一个缓存键），只有 engine-build 写回缓存。
-# 自托管时这一组都派到 fl-ref（只有一台、依次运行），共用同一个持久 target 目录（fl-target/<事件>/reference）代替 rust-cache；
-# 每个 job 检出后先跑 .github/actions/reference-host：自托管时 glibc 版本与 CPU 指令集须与登记的参考机器等价，不符判红；
-# engine-build 不打包上传构建产物，reference 直接在该目录里由 cargo 按源码时间戳增量构建（不改检出文件的时间戳）。
+  # 同仓 PR 上每个单元开跑前检查 `fl-unit/*`：本机门（tools/local_gate.mjs，在 fl-local-ref 硬校验 glibc 2.43 + HSW CPU）
+  # 已跑绿并写下匹配 HEAD^{tree} 摘要的 success 时，托管侧直接跳过，两边并行分摊、互不重复。
 
   # JS 与真浏览器单测、虚拟时钟确定性（原 reference 中提取语料之前的步骤，Math.tanh 移到 engine-build）。
   reference-tests:
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/reference-host  # 自托管时硬校验 glibc 与 CPU 档位，托管只记录
-      - name: 自托管 runner 的持久 target 目录
-        if: runner.environment == 'self-hosted'
+        with:
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && github.event.pull_request.head.sha || '' }}
+      - name: 检查工作单元是否已由本机门跑绿
+        id: unit
+        shell: bash
+        env:
+          UNIT: reference-tests
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
-          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/reference" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
+          if [ -f tools/unit_status.mjs ]; then
+            node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
+          else
+            node -e "$FL_UNIT_CHECK_FALLBACK"
+          fi
+      - uses: ./.github/actions/reference-host
+        if: steps.unit.outputs.run == 'true'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.unit.outputs.run == 'true'
         with:
           node-version: 24
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.unit.outputs.run == 'true'
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: runner.environment != 'self-hosted'
+        if: steps.unit.outputs.run == 'true'
         with:
           shared-key: reference
           save-if: false
       - name: 第二参考端（WebKit）与双端比对工具单测
+        if: steps.unit.outputs.run == 'true'
         run: |
           node --check conformance/reference/extract_webkit.mjs
           node --check conformance/reference/compare_refs.mjs
           node --check conformance/reference/font_coverage.mjs
           node --test conformance/reference/font_coverage.test.mjs conformance/reference/compare_refs.test.mjs
       - name: JS 工具语法检查与单测
+        if: steps.unit.outputs.run == 'true'
         run: |
           node --check conformance/fonts/fetch_fonts.mjs
           node --check conformance/reference/extract.mjs
@@ -719,38 +863,63 @@ jobs:
           node --check conformance/corpus/epub/fetch_epub_tests.mjs
           node --test conformance/corpus/epub/fetch_epub_tests.test.mjs
       - uses: ./.github/actions/chrome-for-testing
+        if: steps.unit.outputs.run == 'true'
       - name: 矩阵注入真浏览器测试（层叠优先级、fl-tree 路径）
+        if: steps.unit.outputs.run == 'true'
         run: node --test conformance/reference/matrix_inject.browser.test.mjs
       - name: 交互步骤真浏览器测试（逐步输出、原生 toggle、类型校验）
+        if: steps.unit.outputs.run == 'true'
         run: node --test conformance/reference/steps.browser.test.mjs
       - name: 提取器并发页面真浏览器测试（每个页面可见、能出帧）
+        if: steps.unit.outputs.run == 'true'
         run: node --test conformance/reference/extract.browser.test.mjs
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.unit.outputs.run == 'true'
         with:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
-      - run: node conformance/fonts/fetch_fonts.mjs
-        env:
-          FL_FONT_CACHE: ${{ runner.environment == 'self-hosted' && format('{0}/../fl-fonts', runner.temp) || '' }}
+      - if: steps.unit.outputs.run == 'true'
+        run: node conformance/fonts/fetch_fonts.mjs
         timeout-minutes: 10
       - name: 字体覆盖与宿主快照测试
+        if: steps.unit.outputs.run == 'true'
         run: node --test conformance/reference/font_coverage.locked.test.mjs conformance/hosts/fushi/fonts.test.mjs
       # 用到词典语料（锁定字体），放在取字体之后。
       - name: 参考端虚拟时钟真浏览器测试（确定性、动画静止状态、子框架共用时钟、脚本链上限、外网与导航守卫）
+        if: steps.unit.outputs.run == 'true'
         run: node --test conformance/reference/script_clock.browser.test.mjs
       - name: 带脚本词典用例重复并发提取逐字节一致（虚拟时钟确定性）
+        if: steps.unit.outputs.run == 'true'
         run: >-
           node conformance/reference/extract.stress.mjs --chrome "$CHROME" --rounds 8 --concurrency 4
           --writing-mode vertical-rl --theme dark
           conformance/corpus/dict/mdx/jquery-entry.html conformance/corpus/dict/mdx/styled-entry.html
           conformance/corpus/dict/mdx/script-clock-timers.html conformance/corpus/dict/mdx/script-clock-time-model.html
           conformance/corpus/dict/mdx/script-clock-cap.html conformance/corpus/dict/mdx/script-clock-order.html
+      - name: 登记工作单元已绿（供本机门分摊跳过）
+        if: ${{ success() && steps.unit.outputs.run == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' }}
+        shell: bash
+        env:
+          UNIT: reference-tests
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          DIGEST: ${{ steps.unit.outputs.digest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -f tools/unit_status.mjs ]; then
+            node tools/unit_status.mjs post --unit "$UNIT" --digest "$DIGEST" --by hosted --detail "reference-tests green" --target-url "$RUN_URL"
+          else
+            node -e "$FL_UNIT_POST_FALLBACK"
+          fi
 
   # 参考端自检：全部语料的两组提取各占一台 runner。两片的截图由 reference 合并成原来的 reference-smoke-wpt。
   reference-extract:
     name: reference-extract (${{ matrix.part }})
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      statuses: write
     strategy:
       # 一片失败时另一片照常跑完并上传截图，便于看差异图。
       fail-fast: false
@@ -758,25 +927,44 @@ jobs:
         part: [horizontal-wpt, vertical-dark]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/reference-host  # 自托管时硬校验 glibc 与 CPU 档位，托管只记录
+        with:
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && github.event.pull_request.head.sha || '' }}
+      - name: 检查工作单元是否已由本机门跑绿
+        id: unit
+        shell: bash
+        env:
+          UNIT: reference-extract/${{ matrix.part }}
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
+        run: |
+          if [ -f tools/unit_status.mjs ]; then
+            node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
+          else
+            node -e "$FL_UNIT_CHECK_FALLBACK"
+          fi
+      - uses: ./.github/actions/reference-host
+        if: steps.unit.outputs.run == 'true'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.unit.outputs.run == 'true'
         with:
           node-version: 24
       - uses: ./.github/actions/chrome-for-testing
+        if: steps.unit.outputs.run == 'true'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.unit.outputs.run == 'true'
         with:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
-      - run: node conformance/fonts/fetch_fonts.mjs
-        env:
-          FL_FONT_CACHE: ${{ runner.environment == 'self-hosted' && format('{0}/../fl-fonts', runner.temp) || '' }}
+      - if: steps.unit.outputs.run == 'true'
+        run: node conformance/fonts/fetch_fonts.mjs
         timeout-minutes: 10
       - name: 参考端提取全部语料（含冒烟、词典与 WPT；字体回退或外网请求即红）
-        if: matrix.part == 'horizontal-wpt'
+        if: steps.unit.outputs.run == 'true' && matrix.part == 'horizontal-wpt'
         # #41：基线提取单并发，独立的 extract.browser.test.mjs 仍验证并发窗口。
         run: node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1 conformance/corpus
       - name: 验证 WPT 子集 L3 像素完全相等（360x640@2 与 WPT 默认 800x600@1 双视口）
-        if: matrix.part == 'horizontal-wpt'
+        if: steps.unit.outputs.run == 'true' && matrix.part == 'horizontal-wpt'
         run: |
           node --check conformance/fonts/fetch_fonts.mjs
           node --test conformance/corpus/wpt/collect_evidence.test.mjs conformance/corpus/wpt/isolate_reftests.test.mjs
@@ -787,70 +975,104 @@ jobs:
           node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1 --viewport 800x600 --dpr 1 conformance/corpus/wpt
           node conformance/corpus/wpt/verify_reftests.mjs --dir conformance/out/reference --variant w800-h600-dpr1-f16-lhnormal-hor-light-s1
       - name: 参考端提取语料（竖排 / 深色 core 组合，覆盖 data-fl-flow="neutral" 用例）
-        if: matrix.part == 'vertical-dark'
+        if: steps.unit.outputs.run == 'true' && matrix.part == 'vertical-dark'
         run: >-
           node conformance/reference/extract.mjs --chrome "$CHROME" --concurrency 1
           --viewport 390x844 --dpr 3 --font-size 20 --line-height 1.5
           --writing-mode vertical-rl --theme dark --ui-scale 1 conformance/corpus
       # 失败时也上传截图；reference 把两片合并为 reference-smoke-wpt（保留 14 天）。
-      # 自托管参考端（WSL）到产物存储的连接偶尔被重置（ECONNRESET / BlobNotFound），第一次失败时整体重传一次。
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && steps.unit.outputs.run == 'true'
         continue-on-error: true
         with:
           name: reference-smoke-wpt-${{ matrix.part }}
           path: conformance/out/reference
           retention-days: 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && steps.upload.outcome == 'failure'
+        if: always() && steps.unit.outputs.run == 'true' && steps.upload.outcome == 'failure'
         with:
           name: reference-smoke-wpt-${{ matrix.part }}
           path: conformance/out/reference
           retention-days: 1
           overwrite: true
+      - name: 登记工作单元已绿（供本机门分摊跳过）
+        if: ${{ success() && steps.unit.outputs.run == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' }}
+        shell: bash
+        env:
+          UNIT: reference-extract/${{ matrix.part }}
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          DIGEST: ${{ steps.unit.outputs.digest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -f tools/unit_status.mjs ]; then
+            node tools/unit_status.mjs post --unit "$UNIT" --digest "$DIGEST" --by hosted --detail "reference-extract/${{ matrix.part }} green" --target-url "$RUN_URL"
+          else
+            node -e "$FL_UNIT_POST_FALLBACK"
+          fi
 
   # 引擎对照用的串行参考帧：核心矩阵按组合分片（conformance.mjs --extract-only --shard i/n），每片一台 runner。
   # 片数取自 strategy.job-total；各片提取参数与不分片时逐项相同，并起来恰为全部组合。
+  # 仅当整套 `fl-unit/reference` 已由本机门跑绿时跳过（不单独跳单分片，避免下游 reference 缺参考帧产物）。
   engine-extract:
     name: engine-extract (${{ matrix.shard }})
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      statuses: read
     strategy:
       matrix:
         shard: [0, 1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: 自托管 runner 的持久 target 目录
-        if: runner.environment == 'self-hosted'
+        with:
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && github.event.pull_request.head.sha || '' }}
+      - name: 检查整体 reference 单元是否已由本机门跑绿
+        id: unit
+        shell: bash
+        env:
+          UNIT: reference
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
-          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/reference" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
+          if [ -f tools/unit_status.mjs ]; then
+            node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
+          else
+            node -e "$FL_UNIT_CHECK_FALLBACK"
+          fi
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.unit.outputs.run == 'true'
         with:
           node-version: 24
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.unit.outputs.run == 'true'
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: runner.environment != 'self-hosted'
+        if: steps.unit.outputs.run == 'true'
         with:
           shared-key: reference
           save-if: false
       - uses: ./.github/actions/chrome-for-testing
+        if: steps.unit.outputs.run == 'true'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.unit.outputs.run == 'true'
         with:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
-      - run: node conformance/fonts/fetch_fonts.mjs
-        env:
-          FL_FONT_CACHE: ${{ runner.environment == 'self-hosted' && format('{0}/../fl-fonts', runner.temp) || '' }}
+      - if: steps.unit.outputs.run == 'true'
+        run: node conformance/fonts/fetch_fonts.mjs
         timeout-minutes: 10
       # 光栅流水线的指令集档位（docs/conformance.md「参考端光栅流水线的指令集档位」）：Skia 按 CPU 选
       # 基线 / ML3（HSW）/ ML4（SKX）阶段，引擎按 fl_blur::pipeline::RASTER_PIPELINE_TIER 对齐。参考帧在本 job 提取：
-      # 记录这台 runner 的型号、指令集标志与 glibc；自托管（fl-ref）时 glibc 与登记值不符、或缺 HSW 档指令集即判红。
+      # 记录这台 runner 的型号、指令集标志与 glibc。
       - uses: ./.github/actions/reference-host
+        if: steps.unit.outputs.run == 'true'
       - name: 提取引擎对照的串行参考帧（核心矩阵分片）
+        if: steps.unit.outputs.run == 'true'
         env:
           SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
         run: >-
@@ -859,6 +1081,7 @@ jobs:
       # 同 reference-extract：上传被重置时整体重传一次。
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.unit.outputs.run == 'true'
         continue-on-error: true
         with:
           name: engine-reference-${{ matrix.shard }}
@@ -866,7 +1089,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.upload.outcome == 'failure'
+        if: steps.unit.outputs.run == 'true' && steps.upload.outcome == 'failure'
         with:
           name: engine-reference-${{ matrix.shard }}
           path: conformance/out/engine-reference
@@ -877,36 +1100,53 @@ jobs:
   # 引擎 release 构建与 Math.tanh 哨兵。构建命令与 reference 里 conformance.mjs、cargo test 的完全一致，
   # 打包 target 交给 reference 复用；只有本 job 写回 rust-cache，缓存覆盖全部前置 job 的依赖。
   engine-build:
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      statuses: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/reference-host  # 自托管时硬校验 glibc 与 CPU 档位，托管只记录
-      - name: 自托管 runner 的持久 target 目录
-        if: runner.environment == 'self-hosted'
+        with:
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && github.event.pull_request.head.sha || '' }}
+      - name: 检查整体 reference 单元是否已由本机门跑绿
+        id: unit
+        shell: bash
+        env:
+          UNIT: reference
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
-          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/reference" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
+          if [ -f tools/unit_status.mjs ]; then
+            node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
+          else
+            node -e "$FL_UNIT_CHECK_FALLBACK"
+          fi
+      - uses: ./.github/actions/reference-host
+        if: steps.unit.outputs.run == 'true'
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.unit.outputs.run == 'true'
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: runner.environment != 'self-hosted'
+        if: steps.unit.outputs.run == 'true'
         with:
           shared-key: reference
       - name: 构建引擎对照用的 release 二进制与测试
+        if: steps.unit.outputs.run == 'true'
         run: |
           cargo build --locked --release -q -p fl_engine -p fl_conformance
           cargo test --release --locked -p fl_engine --no-run
-      # tar 保留构建时的时间戳，reference 里 cargo 据此判为最新、不再编译。自托管时 reference 直接用持久 target 目录。
+      # tar 保留构建时的时间戳，reference 里 cargo 据此判为最新、不再编译。
       - name: 打包 release 构建产物
-        if: runner.environment != 'self-hosted'
+        if: steps.unit.outputs.run == 'true'
         run: |
           set -euo pipefail
           tar -C "$GITHUB_WORKSPACE" --exclude=target/debug -cf - target | zstd -T0 -3 -q -o "$RUNNER_TEMP/engine-target.tar.zst"
           ls -l "$RUNNER_TEMP/engine-target.tar.zst"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: runner.environment != 'self-hosted'
+        if: steps.unit.outputs.run == 'true'
         with:
           name: engine-target
           path: ${{ runner.temp }}/engine-target.tar.zst
@@ -915,11 +1155,13 @@ jobs:
           retention-days: 1
       # compare_refs 单测在 reference-tests 里构建 debug 版 fl-conformance：一并编译，写回的缓存才包含它的依赖。
       - name: 补齐 rust-cache 的 debug 依赖
+        if: steps.unit.outputs.run == 'true'
         run: cargo build --locked -q -p fl_conformance
       # Math.tanh 与参考端一致性哨兵（third_party/rquickjs-sys/PATCHES.md P10）：Chrome 158 的 Math.tanh 是本机
       # glibc 的 tanh。在这台与生成参考答案同种的 runner 上，用 C 程序调用 glibc tanh 输出约 4.9 万个输入
       # （含 expm1 归约 k 的取整边界）的位模式，与引擎 QuickJS 的移植实现逐位比较；runner 的 glibc 一变就判红。
       - name: Math.tanh 与参考机器 glibc 逐位比较
+        if: steps.unit.outputs.run == 'true'
         run: |
           set -euo pipefail
           libm="$(gcc -print-file-name=libm.so.6)"
@@ -946,8 +1188,12 @@ jobs:
     if: ${{ !cancelled() }}
     outputs:
       l1_report: ${{ steps.l1.outputs.report }}
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-ref"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      statuses: write
+      actions: read
     steps:
       - name: 前置 job 全部成功
         env:
@@ -960,53 +1206,69 @@ jobs:
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/reference-host  # 自托管时硬校验 glibc 与 CPU 档位，托管只记录
-      - name: 自托管 runner 的持久 target 目录
-        if: runner.environment == 'self-hosted'
+        with:
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && github.event.pull_request.head.sha || '' }}
+      - name: 检查整体 reference 单元是否已由本机门跑绿
+        id: unit
+        shell: bash
+        env:
+          UNIT: reference
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
-          echo "CARGO_TARGET_DIR=$(dirname "$RUNNER_WORKSPACE")/fl-target/$GITHUB_EVENT_NAME/reference" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "RUST_TEST_THREADS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"; echo "FL_JOBS=$FL_LOCAL_JOBS" >> "$GITHUB_ENV"
+          if [ -f tools/unit_status.mjs ]; then
+            node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
+          else
+            node -e "$FL_UNIT_CHECK_FALLBACK"
+          fi
+      - uses: ./.github/actions/reference-host
+        if: steps.unit.outputs.run == 'true'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.unit.outputs.run == 'true'
         with:
           node-version: 24
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.unit.outputs.run == 'true'
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: runner.environment != 'self-hosted'
+        if: steps.unit.outputs.run == 'true'
         with:
           shared-key: reference
           save-if: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        if: runner.environment != 'self-hosted'
+        if: steps.unit.outputs.run == 'true'
         with:
           name: engine-target
           path: ${{ runner.temp }}/engine-target
       # 产物保留 engine-build 的时间戳；检出文件的时间戳改为提交时间（早于构建），cargo 按时间戳判定源码未变。
       # 两边是同一提交、同一工具链；若判定不成立，cargo 只会照常重新编译，结果不变。
-      # 自托管不走这一步：持久 target 目录里可能是别的提交的产物，改时间戳会让 cargo 误判为最新。
       - name: 复用 engine-build 的 release 构建产物
-        if: runner.environment != 'self-hosted'
+        if: steps.unit.outputs.run == 'true'
         run: |
           set -euo pipefail
           zstd -dc "$RUNNER_TEMP/engine-target/engine-target.tar.zst" | tar -C "$GITHUB_WORKSPACE" -xf -
           git ls-files -z | xargs -0 touch -m -d "@$(git log -1 --format=%ct)"
           rm -rf -- "$RUNNER_TEMP/engine-target"
       - uses: ./.github/actions/chrome-for-testing
+        if: steps.unit.outputs.run == 'true'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.unit.outputs.run == 'true'
         with:
           path: conformance/fonts/files
           key: fonts-${{ hashFiles('conformance/fonts/fonts.json') }}
-      - run: node conformance/fonts/fetch_fonts.mjs
-        env:
-          FL_FONT_CACHE: ${{ runner.environment == 'self-hosted' && format('{0}/../fl-fonts', runner.temp) || '' }}
+      - if: steps.unit.outputs.run == 'true'
+        run: node conformance/fonts/fetch_fonts.mjs
         timeout-minutes: 10
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: steps.unit.outputs.run == 'true'
         with:
           pattern: engine-reference-*
           merge-multiple: true
           path: conformance/out/engine-reference
       - name: 引擎核心矩阵 L1、CPU L2 与引擎 WPT L3
+        if: steps.unit.outputs.run == 'true'
         run: |
           # 独立目录保留引擎所用的串行参考帧（engine-extract 各片在 ubuntu-latest 上用同一 Chrome 提取，
           # 故字形度量后端为 freetype，与本机提取时按 Linux 推断的相同），不与参考端自检产物混用。
@@ -1025,13 +1287,29 @@ jobs:
           "${CARGO_TARGET_DIR:-target}/release/fl-conformance" ratchet check conformance/ratchet.json conformance/out/engine-results.json
       - name: L1 差异摘要（供主线建单，PR 上演练）
         id: l1
+        if: steps.unit.outputs.run == 'true'
         run: |
           set -euo pipefail
           # 只读取上一步同一轮的产物；不完整、有工具错误或与批量报告不符时退出码 2，本 job 变红、不会建单。
           node crates/fl_engine/scripts/conformance_report.mjs conformance/out conformance/out/engine-l1-issues.json
           { printf 'report='; cat conformance/out/engine-l1-issues.json; } >> "$GITHUB_OUTPUT"
+      - name: 登记工作单元已绿（供本机门分摊跳过）
+        if: ${{ success() && steps.unit.outputs.run == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' }}
+        shell: bash
+        env:
+          UNIT: reference
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          DIGEST: ${{ steps.unit.outputs.digest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -f tools/unit_status.mjs ]; then
+            node tools/unit_status.mjs post --unit "$UNIT" --digest "$DIGEST" --by hosted --detail "reference green" --target-url "$RUN_URL"
+          else
+            node -e "$FL_UNIT_POST_FALLBACK"
+          fi
       - name: 保存引擎对照报告
-        if: always()
+        if: always() && steps.unit.outputs.run == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: engine-conformance
@@ -1041,19 +1319,132 @@ jobs:
             conformance/out/engine*/**/*.diff
             conformance/out/engine*/**/*.pixel.json
           retention-days: 14
+      # 若参考端自检两片均被本机门提前跑绿跳过，本次运行没有 reference-smoke-wpt-* 产物，跳过合并。
+      - name: 检查是否有参考端自检截图可合并
+        id: smoke_artifacts
+        if: always() && steps.unit.outputs.run != 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          count="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '[.artifacts[].name | select(startswith("reference-smoke-wpt-"))] | length' 2>/dev/null || echo 0)"
+          if [ "$count" -gt 0 ]; then echo "has=true" >> "$GITHUB_OUTPUT"; else echo "has=false" >> "$GITHUB_OUTPUT"; fi
       # 参考端自检两片的截图合并为原来的 reference-smoke-wpt；失败时也合并，便于看差异图。
       - uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && steps.smoke_artifacts.outputs.has == 'true'
         with:
           name: reference-smoke-wpt
           pattern: reference-smoke-wpt-*
           retention-days: 14
 
+  # 统一门禁状态（对齐 Fushi main.yml gate-status）：托管与本机门共用同一个 `gate` commit status，
+  # 谁先让全部 7 个工作单元对同一 HEAD^{tree} 全绿，谁就写 `gate = success`（只写 success，永不写 pending / failure）。
+  # 安全边界：本 job 绝不检出 PR 代码，仅调用 GitHub API 校验全部 `fl-unit/*` 摘要与 PR 作者许可。
+  gate-status:
+    needs: [rust, script-engine-bench, windows-painter, reference]
+    if: >-
+      ${{ !cancelled()
+      && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.actor != 'dependabot[bot]'
+      && github.event.pull_request.user.login != 'dependabot[bot]'
+      && needs.rust.result == 'success'
+      && needs.script-engine-bench.result == 'success'
+      && needs.windows-painter.result == 'success'
+      && needs.reference.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+      pull-requests: read
+    steps:
+      - name: 核对全部 7 个工作单元与作者许可后写入 gate=success
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          node -e '
+            const { createHash } = require("node:crypto");
+            const repo = process.env.GITHUB_REPOSITORY;
+            const sha = process.env.HEAD_SHA;
+            const prNum = process.env.PR_NUMBER;
+            const token = process.env.GITHUB_TOKEN;
+            const runUrl = process.env.RUN_URL;
+            const allowed = ["hajisensai", "w1ght"];
+            const units = [
+              "rust",
+              "script-engine-bench",
+              "windows-painter",
+              "reference-tests",
+              "reference-extract/horizontal-wpt",
+              "reference-extract/vertical-dark",
+              "reference",
+            ];
+            const api = async (method, path, body) => {
+              const r = await fetch(`https://api.github.com${path}`, {
+                method,
+                headers: {
+                  accept: "application/vnd.github+json",
+                  authorization: `Bearer ${token}`,
+                  "x-github-api-version": "2022-11-28",
+                  ...(body ? { "content-type": "application/json" } : {}),
+                },
+                body: body ? JSON.stringify(body) : undefined,
+              });
+              const txt = await r.text();
+              if (!r.ok) throw new Error(`${method} ${path} -> HTTP ${r.status} ${txt}`);
+              return txt ? JSON.parse(txt) : null;
+            };
+            (async () => {
+              const pr = await api("GET", `/repos/${repo}/pulls/${prNum}`);
+              const author = (pr.user?.login || "").toLowerCase();
+              const labels = (pr.labels || []).map((l) => l?.name);
+              if (author === "dependabot[bot]") {
+                console.log("dependabot PR 不写 gate");
+                return;
+              }
+              if (!allowed.includes(author) && !labels.includes("merge-approved")) {
+                console.log(`作者 ${author} 不在维护者白名单且无 merge-approved 标签，不写 gate`);
+                return;
+              }
+              const commit = await api("GET", `/repos/${repo}/git/commits/${sha}`);
+              const treeSha = commit.tree?.sha;
+              if (!/^[0-9a-f]{40}$/.test(treeSha || "")) throw new Error(`无效 treeSha: ${treeSha}`);
+              const statuses = [];
+              for (let page = 1; page <= 20; page++) {
+                const batch = await api("GET", `/repos/${repo}/commits/${sha}/statuses?per_page=100&page=${page}`);
+                statuses.push(...batch);
+                if (batch.length < 100) break;
+              }
+              const missing = [];
+              for (const unit of units) {
+                const want = createHash("sha256").update(`fl-unit-v1\n${unit}\n${treeSha}\n`).digest("hex").slice(0, 16);
+                const hit = statuses.find(
+                  (s) => s.context === `fl-unit/${unit}` && s.state === "success" && /(?:^|\s)digest=([0-9a-f]{16})(?=\s|$)/.exec(s.description || "")?.[1] === want,
+                );
+                if (!hit) missing.push(unit);
+              }
+              if (missing.length > 0) {
+                throw new Error(`工作单元未全绿（tree=${treeSha.slice(0, 12)}），缺：${missing.join(", ")}`);
+              }
+              await api("POST", `/repos/${repo}/statuses/${sha}`, {
+                state: "success",
+                context: "gate",
+                description: `hosted: ci.yml all ${units.length} units green (tree=${treeSha.slice(0, 12)})`,
+                target_url: runUrl,
+              });
+              console.log(`gate: success (tree=${treeSha.slice(0, 12)})`);
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '
+
   # PR 上用同一份摘要演练建单逻辑：只读现有工单，打印将要执行的操作，不写入。
+  # 若本轮 reference 已由本机门提前跑绿跳过（无 l1_report 输出），则跳过重复演练。
   l1-issues-dry-run:
     needs: [reference]
-    if: github.event_name == 'pull_request'
-    runs-on: ${{ (github.repository == 'hajisensai/fushi-layout' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FL_SELF_HOSTED != 'false' && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && fromJSON('["self-hosted","Linux","X64","fl-main"]') || 'ubuntu-latest' }}
+    if: github.event_name == 'pull_request' && needs.reference.outputs.l1_report != ''
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read

@@ -6,8 +6,7 @@ use skia_safe::{
     images, AlphaType, Color4f, ColorType, Data, FilterMode, ImageInfo, Matrix, Paint, TileMode,
 };
 
-#[path = "gradient_noise.rs"]
-mod noise;
+use crate::gradient_noise as noise;
 
 type Rgb = [f32; 3];
 type Row = [Rgb; 8];

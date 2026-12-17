@@ -82,6 +82,7 @@ pub fn frame_source(srcdoc: Option<&str>, src: Option<&str>, base_dir: &Path) ->
         };
     }
     if is_remote_or_unsupported_scheme(url) {
+        crate::style::unsupported::denied();
         return FrameSource::Unavailable;
     }
     FrameSource::File(crate::style::resolve_local_path(base_dir, url))

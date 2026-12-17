@@ -5,7 +5,7 @@
 <title>content 全部取值：attr()（含后备）、quotes 与 open/close-quote（按语言默认引号）、图片、替代文字</title>
 <link rel="stylesheet" href="../../../../conformance/fonts/fonts.css">
 <style>
-body { margin: 8px; font-family: var(--fl-font-latin), var(--fl-font-japanese); font-size: 16px; }
+body { margin: 8px; font-family: var(--fl-font-latin), var(--fl-font-japanese), var(--fl-font-han-simplified), var(--fl-font-hangul); font-size: 16px; }
 p { margin: 0 0 4px; }
 .attr::before { content: "[" attr(data-label) "] "; }
 .attr-fb::after { content: " <" attr(data-missing, "fallback") ">"; }

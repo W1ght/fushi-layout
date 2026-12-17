@@ -30,8 +30,8 @@
 //!   `gfx::FontRenderParams` 在没有 ClearType 调校注册表项时原样交给 `SkSurfaceProps`，即 sRGB 亮度曲线、对比度 1。
 
 use crate::bitmap_glyph::BitmapGlyph;
-use fl_engine::display_list::PositionedGlyph;
-use fl_engine::frame::Linear;
+use crate::display_list::PositionedGlyph;
+use crate::frame::Linear;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{
     DrawSettings, Engine, GlyphStyles, HintingInstance, HintingMode, HintingOptions,
@@ -293,7 +293,7 @@ impl<'a> FaceState<'a> {
         data: &'a [u8],
         index: u32,
         weight: u16,
-        instance: Option<&fl_engine::fonts::font_match::FontInstance>,
+        instance: Option<&crate::fonts::font_match::FontInstance>,
     ) -> Option<FaceState<'a>> {
         let font = FontRef::from_index(data, index).ok()?;
         // 字体匹配得到实例时取实例的全部轴坐标（fl-display/2 字体条目的 `variations`），
@@ -364,7 +364,7 @@ impl<'a> FaceState<'a> {
 /// 一次文字绘制的参数。字体与缓存同寿命（`'a`）；字形列表只在本次绘制里借用（`'g`），
 /// 变换分组按轴改写坐标时传入的是临时映射的字形。
 pub(crate) struct Run<'a, 'g> {
-    pub(crate) font: &'a fl_engine::fonts::LoadedFont,
+    pub(crate) font: &'a crate::fonts::LoadedFont,
     /// 帧内字体下标，用作缓存键。
     pub(crate) font_index: usize,
     pub(crate) font_weight: u16,
@@ -407,6 +407,18 @@ fn draws_as_path(ppem: f32, [m0, m1, m2, m3]: [f32; 4]) -> bool {
 struct DevicePath {
     path: tiny_skia::Path,
     bounds: [i32; 4],
+}
+
+/// 使用实际变换和次像素相位处理后的轮廓界限，LCD 滤波会在水平方向多覆盖两侧各一列。
+fn mask_visible(bounds: [i32; 4], origin: [i64; 2], extent: [u32; 2], lcd: bool) -> bool {
+    let [l, t, r, b] = bounds.map(i64::from);
+    let [x, y] = origin;
+    let [w, h] = extent.map(i64::from);
+    let pad = i64::from(lcd);
+    x.saturating_add(l - pad) < w
+        && x.saturating_add(r + pad) > 0
+        && y.saturating_add(t) < h
+        && y.saturating_add(b) > 0
 }
 
 fn device_path(path: tiny_skia::Path) -> Option<DevicePath> {
@@ -520,6 +532,11 @@ fn pack_4x(samples: &[u8], sample_width: usize) -> Vec<[u8; 3]> {
 /// 字形蒙版的去处：Linux 绘制端的 tiny-skia 画布，或 windows-skia 绘制端的 Skia 画布。
 /// 坐标都是设备像素的左上角；路径蒙版已按平台的预混表校正。
 pub(crate) trait MaskSink {
+    /// 只有坐标直接对应目标设备的绘制端提供尺寸，带外部变换的画布仍由其自身裁剪。
+    fn pixel_extent(&self) -> Option<[u32; 2]> {
+        None
+    }
+
     /// LCD16：每像素 R、G、B 三个 5 位覆盖率（`blend_lcd16` 的输入），`width` 为每行像素数。
     fn lcd(
         &mut self,
@@ -587,6 +604,10 @@ pub(crate) struct BitmapPlace {
 }
 
 impl MaskSink for Pixmap {
+    fn pixel_extent(&self) -> Option<[u32; 2]> {
+        Some([self.width(), self.height()])
+    }
+
     fn lcd(
         &mut self,
         left: i64,
@@ -684,7 +705,7 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
     let horizontal = b == 0. && run.glyphs.iter().all(|g| g.y_advance == 0.);
     // Blink 字体缓存把字号截断到 1/100 CSS px；竖排直立的字形由画布逆旋转，不经过这一步。
     let size = if horizontal {
-        fl_engine::fonts::cached_font_size(run.font_size)
+        crate::fonts::cached_font_size(run.font_size)
     } else {
         run.font_size
     } as f32;
@@ -880,6 +901,12 @@ pub(crate) fn draw_into<'a, S: MaskSink>(
         let Some(path) = device_path(path) else {
             continue;
         };
+        if sink
+            .pixel_extent()
+            .is_some_and(|extent| !mask_visible(path.bounds, placement.origin, extent, lcd))
+        {
+            continue;
+        }
         let [ox, oy] = placement.origin;
         let [l, top, _, _] = path.bounds;
         if lcd {
@@ -966,6 +993,20 @@ fn blend_a8(dst: &mut [u8], color: [u8; 4], aa: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_clip_preserves_lcd_fringe_and_excludes_offscreen_rows() {
+        let bounds = [-2, -4, 6, 8];
+        let size = [40, 30];
+        for x in [-6, 42] {
+            assert!(mask_visible(bounds, [x, 0], size, true));
+            assert!(!mask_visible(bounds, [x, 0], size, false));
+        }
+        for y in [-8, 34, i64::MIN, i64::MAX] {
+            assert!(!mask_visible(bounds, [1, y], size, true));
+        }
+        assert!(mask_visible(bounds, [41, 33], size, false));
+    }
 
     #[test]
     fn lcd_blend_reproduces_skia_five_bit_steps() {

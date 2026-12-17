@@ -369,7 +369,7 @@ impl ExclusionSpace {
 pub(super) struct FlowCheckpoint {
     display_len: usize,
     exclusions: usize,
-    annotation: (f64, f64),
+    annotation: (super::AnnotationSpace, f64),
     anonymous_after_sibling: bool,
 }
 

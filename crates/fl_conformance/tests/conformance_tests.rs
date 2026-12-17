@@ -60,6 +60,30 @@ fn dump(engine: &str, cluster_x: f64) -> LayoutDump {
 }
 
 #[test]
+fn quality_is_independent_of_custom_tolerance_and_preserves_structure() {
+    let r = dump("ref", 17.0);
+    let check = |a: &LayoutDump| diff::quality(&r, a, 3.0, &diff::compare(&r, a, 3.0));
+    assert_eq!(
+        check(&dump("engine", 17.5)),
+        diff::Quality {
+            q1_geometry: true,
+            q2: false
+        }
+    );
+    assert!(check(&dump("engine", 18.0)).q1_geometry);
+    assert!(!check(&dump("engine", 18.01)).q1_geometry);
+    let mut a = r.clone();
+    a.root.children[0].texts[0].clusters[1].rects[0].y += 20.0;
+    assert!(!check(&a).q1_geometry);
+    let mut a = r.clone();
+    a.root.children[0].texts[0].clusters[1].offset += 1;
+    assert!(!check(&a).q1_geometry);
+    let mut a = r.clone();
+    a.root.children[0].texts[0].clusters[1].rects.clear();
+    assert!(!check(&a).q1_geometry);
+}
+
+#[test]
 fn identical_dumps_pass_even_across_engines() {
     let r = dump("chromium/x", 17.0);
     let a = dump("fushi-layout/x", 17.0);
@@ -505,6 +529,20 @@ fn cli_validates_tolerance_and_ratchet_bump_exit_code() {
     let dump_path = tmp.join("dump.json");
     fs::write(&dump_path, dump("chromium/x", 17.0).to_json()).unwrap();
 
+    let shifted = tmp.join("shifted.json");
+    fs::write(&shifted, dump("engine", 17.5).to_json()).unwrap();
+    let output = Command::new(bin)
+        .arg("diff")
+        .arg(&dump_path)
+        .arg(&shifted)
+        .arg("--quality")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::json!({"q1_geometry":true,"q2":false})
+    );
     for bad in ["-0.1", "NaN", "inf"] {
         let status = Command::new(bin)
             .args([

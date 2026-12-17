@@ -481,3 +481,41 @@ fn corpus_page_sides_document_starts_on_a_right_page() {
     assert_eq!(out.pages[1].side, PageSide::Left);
     assert_eq!(out.pages[1].page_area.x - out.pages[1].page_box.x, 36.);
 }
+
+#[test]
+fn mixed_inline_runs_keep_source_paths_and_forced_page_boundaries() {
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+        let html=format!("<!doctype html><style>@font-face{{font-family:A;src:url(assets/ahem.woff)}}html,body{{margin:0;writing-mode:{mode}}}body{{font:12px/16px A}}section{{break-before:page;break-after:page}}</style><body>abc<span>de</span><section>xy</section>fg<img style='width:12px;height:12px' alt='icon'></body>");
+        let result = render_html_paged(&html, &base, &options(), &PageOptions::new()).unwrap();
+        assert_eq!(result.pages.len(), 3, "{mode}");
+        let body = &result.output.layout_dump.root.children[1];
+        assert_eq!(
+            body.children
+                .iter()
+                .map(|e| e.tag.as_str())
+                .collect::<Vec<_>>(),
+            ["span", "section", "img"]
+        );
+        assert_eq!(
+            body.texts.iter().map(|t| t.node_index).collect::<Vec<_>>(),
+            [0, 3]
+        );
+        let on = |page: usize, r: &fl_tree::Rect| {
+            let b = result.pages[page].page_box;
+            assert!(
+                (b.x..b.x + b.width).contains(&(r.x + r.width / 2.)),
+                "{mode} {page} {r:?}"
+            );
+        };
+        on(0, &body.children[0].rect);
+        on(1, &body.children[1].rect);
+        on(2, &body.children[2].rect);
+        for (run, n) in body.texts.iter().zip([0, 2]) {
+            assert!(!run.clusters.is_empty());
+            for c in &run.clusters {
+                on(n, &c.rects[0]);
+            }
+        }
+    }
+}

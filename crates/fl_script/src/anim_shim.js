@@ -1164,6 +1164,7 @@ function installAnimations(global, native, hooks) {
 
   // ---------- 宿主入口 ----------
   return {
+    /* HOST_ANIMATION_FRAME */
     /** 宿主任务之后的样式变更事件。 */
     sync() {
       sync();

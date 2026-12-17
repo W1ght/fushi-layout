@@ -230,23 +230,7 @@ fn security_sandbox_blocks_network_traversal_and_infinite_loops() {
     assert!(sess.click("#ext").unwrap());
     assert!(sess.host_actions().unwrap().is_empty());
 
-    // 朴素死循环（含被 try/catch 包住的）由 QuickJS 中断回调在墙钟上限内打断，中断异常不可捕获，
-    // 会话作废。
-    let mut spin = ScriptSession::new(
-        "<html><body></body></html>",
-        ScriptConfig {
-            call_time_limit: Duration::from_millis(300),
-            ..ScriptConfig::default()
-        },
-    )
-    .unwrap();
-    let t = Instant::now();
-    let err = spin
-        .eval_script("try { while (true) {} } catch (e) { 'caught' }")
-        .unwrap_err();
-    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
-    assert!(err.contains("墙钟"), "应因墙钟上限报错：{err}");
-    assert!(spin.is_dead());
+    assert_spin_interrupts("try { while (true) {} } catch (e) { 'caught' }");
 
     // 拒绝加载 http/https 外链 <script src>：记为脚本错误，不中断文档。
     let remote_html = r#"<!DOCTYPE html><html><head><script src="https://evil.example/x.js"></script></head><body></body></html>"#;
@@ -2375,15 +2359,35 @@ fn small_bigint_arithmetic_unchanged() {
 /// 进程以 `Assertion failed: p->ref_count > 0` 中止。现在进程不崩、工作线程退出。
 #[test]
 fn interrupted_promise_job_does_not_corrupt_context() {
-    let cases = [
-        "Promise.resolve().then(function () { for (;;); }); 1",
-        "Promise.resolve().then(function () { var x = 2n ** 32000n - 1n; for (;;) x * x; }); 1",
-    ];
-    for code in cases {
-        let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(300)).unwrap();
-        let err = sess.eval_script(code).unwrap_err();
-        assert_eq!(err, "脚本执行超过墙钟上限，会话已作废", "{code}");
-        assert_worker_exits(sess, Duration::from_secs(1));
+    assert_spin_interrupts("Promise.resolve().then(function () { for (;;); }); 1");
+    let code =
+        "Promise.resolve().then(function () { var x = 2n ** 32000n - 1n; for (;;) x * x; }); 1";
+    let mut sess = ScriptSession::new("<html><body></body></html>", quick_config(300)).unwrap();
+    let err = sess.eval_script(code).unwrap_err();
+    assert_eq!(err, "脚本执行超过墙钟上限，会话已作废", "{code}");
+    assert_worker_exits(sess, Duration::from_secs(1));
+}
+
+/// 同步和 Promise 空循环都可能在 300 ms 内先耗尽默认执行步。提前墙钟截止点，
+/// 再用独立会话单测执行步。两次都必须由引擎中断，并且工作线程能正常退出。
+fn assert_spin_interrupts(code: &str) {
+    for (config, expected) in [
+        (quick_config(100), "脚本执行超过墙钟上限，会话已作废"),
+        (
+            ScriptConfig {
+                instruction_budget: 3_000_000,
+                ..untimed_config()
+            },
+            "脚本耗尽会话指令预算，会话已作废",
+        ),
+    ] {
+        let mut session = ScriptSession::new("<html><body></body></html>", config).unwrap();
+        let t = Instant::now();
+        let err = session.eval_script(code).unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert_eq!(err, expected, "{code}");
+        assert!(session.is_dead());
+        assert_worker_exits(session, Duration::from_secs(1));
     }
 }
 
@@ -2711,17 +2715,39 @@ fn straight_line_code_is_interrupted_in_engine() {
     ]);
 }
 
+const LARGE_SORT_SETUP: &str = "var t = new Uint8Array(4e7), b = new Uint8Array(65536); \
+             for (var i = 0; i < 65536; i++) b[i] = (i * 2654435761) >>> 24; \
+             for (var o = 0; o + 65536 <= t.length; o += 65536) t.set(b, o);";
+
+/// 固定输入下独立检验 P8 工作量，另保留下方原有的 1 s 墙钟守卫。
+/// 计数每 4096 个元素折算 256 步，每满四块触发一次千步轮询；
+/// 写回的 256 个桶各超过一次轮询量。原生计费块越界不跨块结转。
+#[test]
+fn counting_sort_cost_tracks_elements_independent_of_cpu_speed() {
+    let config = untimed_config();
+    assert_eq!(config.instruction_budget, 200_000_000);
+    let mut sess = ScriptSession::new("<html><body></body></html>", config).unwrap();
+    sess.eval_script(LARGE_SORT_SETUP).unwrap();
+    let charge = (40_000_000 / (4 * 4096) + 256) * 1000;
+    let available = 200_000_000 - sess.steps_used().unwrap();
+    assert_eq!(available / charge, 74);
+    for n in 1..=74 {
+        let (result, steps) = eval_counting_steps(&mut sess, "t.sort(); t[0]+','+t[t.length-1]");
+        assert_eq!(result, "0,255");
+        assert_eq!(steps, charge, "第 {n} 次排序");
+    }
+    let err = sess.eval_script("t.sort()").unwrap_err();
+    assert_eq!(err, "脚本耗尽会话指令预算，会话已作废");
+    assert!(sess.is_dead());
+    assert_worker_exits(sess, Duration::from_secs(1));
+}
+
 /// 类型化数组无比较器排序（`rqsort` 没有轮询点，单次 4000 万元素约 1 s）与 `JSON.stringify`。
 /// 只接受墙钟超时：P7 的计数排序计费偏重，4000 万元素的循环 0.7 s 就耗尽了预算（P8 修正）。
 #[test]
 fn typed_array_sort_and_json_are_interrupted_in_engine() {
     assert_loops_hit_wall_clock(&[
-        (
-            "var t = new Uint8Array(4e7), b = new Uint8Array(65536); \
-             for (var i = 0; i < 65536; i++) b[i] = (i * 2654435761) >>> 24; \
-             for (var o = 0; o + 65536 <= t.length; o += 65536) t.set(b, o);",
-            "t.sort()",
-        ),
+        (LARGE_SORT_SETUP, "t.sort()"),
         ("var a = new Array(1e6).fill(1.5);", "JSON.stringify(a)"),
     ]);
 }
@@ -4080,4 +4106,88 @@ fn subframes_share_the_page_dom_quota_and_step_budget() {
         OriginPolicy::Inherit,
     );
     assert!(r.is_err(), "超出页面配额的子框架文档应被拒绝");
+}
+
+/// 不能把页面发出的自动播放、定时器或其它协议转成宿主操作。
+#[test]
+fn media_play_requires_host_activation_and_a_sound_source() {
+    let mut s = ScriptSession::new(
+        r#"<audio id="a"><source src="sound://allowed.ogg"></audio>
+    <video id="v" src="sound://movie"></video><button id="b">play</button>
+    <script>
+    const a = document.querySelector('audio');
+    const v = document.querySelector('video');
+    let state = '';
+    a.play().catch(e=>state=e.name);
+    document.getElementById('b').onclick = () => {
+      v.play().catch(()=>{});
+      new Audio('entry://forbidden').play().catch(()=>{});
+      new Audio('file:///bad').play().catch(()=>{});
+      new Audio('https://example.org/test.mp3').play().catch(()=>{});
+      a.play().then(()=>state='queued');
+      new Audio('sound://duplicate').play().catch(()=>{});
+      setTimeout(()=>a.play().catch(()=>{}),0);
+    };
+    </script>"#,
+        ScriptConfig {
+            media_requests: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let report = s.run_document_scripts().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.media_denied, 1);
+    assert_eq!(s.eval_script("state").unwrap(), "NotAllowedError");
+    assert_eq!(
+        s.eval_script(concat!(
+            "a instanceof HTMLMediaElement && a instanceof HTMLAudioElement",
+            " && v instanceof HTMLVideoElement && !(v instanceof HTMLAudioElement)",
+            " && !('play' in document.body)"
+        ))
+        .unwrap(),
+        "true"
+    );
+    s.eval_script("document.getElementById('b').click()")
+        .unwrap();
+    s.settle_timers().unwrap();
+    assert!(s.take_host_actions().unwrap().is_empty());
+    assert_eq!(s.eval_script("state").unwrap(), "NotAllowedError");
+    assert_eq!(
+        s.eval_script("new Audio('sound://ok').src").unwrap(),
+        "sound://ok"
+    );
+    assert!(s.host_actions().unwrap().is_empty());
+    assert!(s.click("#b").unwrap());
+    assert_eq!(s.eval_script("state").unwrap(), "queued");
+    assert_eq!(
+        s.take_host_actions().unwrap(),
+        vec![HostAction::PlaySound("allowed.ogg".into())]
+    );
+}
+
+#[test]
+fn media_requests_share_limits_with_links() {
+    let mut s = ScriptSession::new(
+        r#"<button id="b">play</button>
+      <script>document.getElementById('b').onclick = () => {
+        new Audio('sound://way-too-long').play().catch(()=>{});
+        new Audio('sound://ok').play().catch(()=>{});
+        location.href='entry://x';
+      };</script>"#,
+        ScriptConfig {
+            media_requests: true,
+            max_host_action_bytes: 12,
+            max_host_actions: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(s.run_document_scripts().unwrap().errors.is_empty());
+    assert!(s.click("#b").unwrap());
+    assert!(s.click("#b").unwrap());
+    assert_eq!(
+        s.take_host_actions().unwrap(),
+        vec![HostAction::PlaySound("ok".into())]
+    );
 }
