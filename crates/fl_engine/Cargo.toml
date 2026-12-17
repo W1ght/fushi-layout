@@ -16,6 +16,10 @@ publish = false
 name = "fl-engine"
 path = "src/main.rs"
 
+[[bench]]
+name = "host_stages"
+harness = false
+
 [features]
 windows-skia = ["dep:skia-safe", "fl_aaa/windows-skia"]
 # 把 LGPL-2.1 的俄语断字词典（data/hyphenation-ru）编进二进制。默认关闭：开启后分发者需履行

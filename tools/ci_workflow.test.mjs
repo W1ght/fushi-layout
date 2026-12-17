@@ -65,3 +65,12 @@ test('ci.yml 中所有内联 Node 脚本（回退 check/post 与 gate-status）�
   assert.ok(!nodeMatch[1].includes("'"), 'gate-status 的单引号 node -e 脚本内不能包含单引号');
   assert.doesNotThrow(() => new Function(nodeMatch[1]));
 });
+
+test('ci.yml 的 READ_ONLY 表达式不得使用会落入空串假值的 `&& \'\' ||` 写法', () => {
+  assert.ok(!CI_YML.includes("&& '' ||"), "发现会恒取右值的三元表达式 `&& '' ||`");
+  const readOnlyLines = CI_YML.split(/\r?\n/).filter((l) => /^\s+READ_ONLY:/.test(l));
+  assert.equal(readOnlyLines.length, 8, `预期 8 处 READ_ONLY，实际 ${readOnlyLines.length}`);
+  for (const line of readOnlyLines) {
+    assert.ok(line.includes("&& '--read-only' || ''"), `READ_ONLY 写法须为 !<cond> && '--read-only' || ''：${line.trim()}`);
+  }
+});

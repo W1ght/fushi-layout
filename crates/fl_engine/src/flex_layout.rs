@@ -955,6 +955,13 @@ impl LayoutContext<'_> {
                 }
             };
             it.cross_content = content_w;
+            // 固有尺寸测量会重建文字簇，必须在写入项目的试排几何之前完成。
+            let vertical_sizes = match it.kind {
+                FlexItemKind::Element(c) if self.style(c).writing_mode.is_vertical() => {
+                    Some(self.vertical_intrinsic_heights(c))
+                }
+                _ => None,
+            };
             let paint_start = self.display_items.len();
             if let FlexItemKind::Element(c) = it.kind {
                 self.intrinsic_content_heights.remove(&c);
@@ -971,11 +978,18 @@ impl LayoutContext<'_> {
                     let s = self.style(c).clone();
                     // 内容尺寸取内在块尺寸（Blink `IntrinsicBlockSize`：不受项目自身
                     // `height` / min / max 影响），供 `flex-basis: content` 与内容尺寸建议使用。
-                    let natural = self
-                        .intrinsic_content_heights
-                        .get(&c)
-                        .copied()
-                        .unwrap_or(natural);
+                    // 列主轴与竖排子项的行内轴平行。试排高度是 fit-content，
+                    // 不能同时用作自动最小尺寸和内容基准尺寸。
+                    let (min_content, max_content) = if let Some(sizes) = vertical_sizes {
+                        sizes
+                    } else {
+                        let h = self
+                            .intrinsic_content_heights
+                            .get(&c)
+                            .copied()
+                            .unwrap_or(natural);
+                        (h, h)
+                    };
                     let specified = self
                         .resolve_length_raw(s.height, explicit_height)
                         .map(|v| Self::to_content_size(v, vp, s.box_sizing));
@@ -995,7 +1009,10 @@ impl LayoutContext<'_> {
                             } else {
                                 // 内容尺寸建议：比例盒取比例换算高度与内容高度的较大者。
                                 let suggestion = self.aspect_flex_column_content_suggestion(
-                                    c, &s, content_w, natural,
+                                    c,
+                                    &s,
+                                    content_w,
+                                    min_content,
                                 );
                                 specified
                                     .map_or(suggestion, |h| h.min(suggestion))
@@ -1015,7 +1032,7 @@ impl LayoutContext<'_> {
                     // 比例盒的内容基准尺寸是由交叉尺寸换算的高度，不含内容撑高。
                     let content_based = self
                         .aspect_height_from_width(c, &s, content_w)
-                        .unwrap_or(natural);
+                        .unwrap_or(max_content);
                     it.base = self.flex_base_size(&s, s.height, explicit_height, vp, content_based);
                     it.min_main = min_h.max(0.0);
                     it.max_main = max_h;
@@ -1123,26 +1140,44 @@ impl LayoutContext<'_> {
                 // 多行容器中的拉伸项目：以行交叉尺寸重新排版（主尺寸已定）。
                 if let FlexItemKind::Element(c) = items[idx].kind {
                     let s = self.style(c).clone();
-                    if align == CrossAlign::Stretch && matches!(s.width, LengthOrAuto::Auto) {
-                        let w = self.clamp_content_width(
-                            (cross - m[1] - m[3] - hp).max(0.0),
-                            &s,
-                            inner_cross,
-                            hp,
-                        );
-                        if (w - items[idx].cross_content).abs() > 1e-6 {
-                            self.display_items.discard(items[idx].paint_range.clone());
-                            items[idx].cross_content = w;
-                            let it = items[idx].clone();
-                            let (h, first, last) =
-                                self.layout_flex_item_measured(id, &it, content_x, content_y, w);
-                            items[idx].border_cross = h;
-                            items[idx].baseline = first;
-                            items[idx].last_baseline = last;
+                    let final_w =
+                        if align == CrossAlign::Stretch && matches!(s.width, LengthOrAuto::Auto) {
+                            self.clamp_content_width(
+                                (cross - m[1] - m[3] - hp).max(0.0),
+                                &s,
+                                inner_cross,
+                                hp,
+                            )
+                        } else {
+                            items[idx].cross_content
+                        };
+                    let final_h = snap_layout_unit(items[idx].target + vp);
+                    let vertical = s.writing_mode.is_vertical();
+                    if (items[idx].cross_content - final_w).abs() > 1e-6
+                        || (vertical && (items[idx].border_cross - final_h).abs() > 1e-6)
+                    {
+                        // 一次应用最终两轴约束。正交项目的物理高度决定竖排断点，
+                        // 仅修改外框会遗留旧文字位置，按轴分别试排还会重复绘制。
+                        let it = &mut items[idx];
+                        self.display_items.discard(it.paint_range.clone());
+                        it.cross_content = final_w;
+                        let previous = vertical.then(|| self.height_override.insert(c, it.target));
+                        let start = self.display_items.len();
+                        let (h, first, last) =
+                            self.layout_flex_item_measured(id, it, content_x, content_y, final_w);
+                        if let Some(saved) = previous {
+                            match saved {
+                                Some(value) => self.height_override.insert(c, value),
+                                None => self.height_override.remove(&c),
+                            };
                         }
+                        it.paint_range = start..self.display_items.len();
+                        it.border_cross = h;
+                        it.baseline = first;
+                        it.last_baseline = last;
                     }
                     if let Some(r) = self.box_rects.get_mut(&c) {
-                        r.height = snap_layout_unit(items[idx].target + vp);
+                        r.height = final_h;
                     }
                 } else if align == CrossAlign::Stretch {
                     // 匿名项目的交叉尺寸总是 auto（无外边距、边框），同样以行交叉尺寸重排。

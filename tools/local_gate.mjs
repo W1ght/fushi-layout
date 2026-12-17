@@ -732,7 +732,14 @@ async function runWindowsPainterUnit({ winWorktree, stateDir, jobs, logFile }) {
 
   code = await runLogged(
     cargo,
-    ['test', '--locked', '--release', '-p', 'fl_engine', '--features', 'windows-skia', '--bin', 'fl-engine', '--', '--include-ignored'],
+    ['test', '--locked', '--release', '-p', 'fl_engine', '--features', 'windows-skia', '--lib', '--bin', 'fl-engine'],
+    { cwd: winWorktree, env, logFile },
+  );
+  if (code !== 0) return code;
+
+  code = await runLogged(
+    cargo,
+    ['test', '--locked', '--release', '-p', 'fl_engine', '--features', 'windows-skia', '--lib', 'skia_painter::tests::', '--', '--ignored'],
     { cwd: winWorktree, env, logFile },
   );
   return code;

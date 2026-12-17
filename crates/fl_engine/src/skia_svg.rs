@@ -1,7 +1,7 @@
 //! Windows 对照端直接在原生 Skia 画布上绘制纯色 SVG 路径。
 //! 结构和几何由受限 usvg 解析器提供，绘制器不打开文件或解析外链。
 use super::{ink, Bounds};
-use fl_engine::images::VectorImage;
+use crate::images::VectorImage;
 use resvg::usvg;
 use skia_safe::{paint, Canvas, Matrix, Paint, PathBuilder, PathFillType, Rect};
 use tiny_skia::PathSegment;
@@ -199,7 +199,7 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fl_engine::images::Image;
+    use crate::images::Image;
 
     fn parse(content: &str) -> Image {
         let svg = format!(

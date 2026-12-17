@@ -981,6 +981,7 @@ fn bind_style(style: &mut crate::style::ComputedStyle, fonts: &mut FontRegistry)
         return;
     }
     let query = FontQuery::from_style(style);
+    style.font_family.extend(fonts.fallback.iter().cloned());
     let used = style
         .font_family
         .iter()

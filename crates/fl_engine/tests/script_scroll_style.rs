@@ -392,3 +392,102 @@ fn match_media_uses_the_cascade_media_environment() {
         .unwrap();
     assert_eq!(out, "10110010101");
 }
+
+#[test]
+fn file_pointer_input_is_captured_by_css_and_script_and_restored() {
+    use fl_engine::style::{Pointer, Pointers};
+
+    let html = "<!doctype html><style>div{width:1px}@media (pointer:coarse) and (any-hover:hover){div{width:73px}}</style><body><div id=box></div>";
+    let mut mixed = Pointers::new(&[Pointer::Coarse, Pointer::FineHover]).with_file_input(|| {
+        let mut mouse = Pointers::new(&[Pointer::FineHover]).with_file_input(|| scripted(html));
+        assert_eq!(
+            mouse
+                .eval_script("matchMedia('(hover: hover)').matches")
+                .unwrap(),
+            "true"
+        );
+        scripted(html)
+    });
+    // 退出作用域后，再交替调用脚本同步排版，检查会话值不会被外层或全局默认覆盖。
+    let mut plain = scripted(html);
+    let query = "[matchMedia('(pointer:coarse)').matches,matchMedia('(hover:hover)').matches,matchMedia('(any-hover:hover)').matches,document.getElementById('box').offsetWidth].join(',')";
+    assert_eq!(mixed.eval_script(query).unwrap(), "true,false,true,73");
+    assert_eq!(plain.eval_script(query).unwrap(), "false,false,false,1");
+    assert_eq!(mixed.eval_script(query).unwrap(), "true,false,true,73");
+}
+
+#[test]
+fn layout_snapshot_preserves_adjacent_and_empty_text_nodes_without_exposing_metadata() {
+    use fl_engine::dom::{DomTree, NodeKind};
+    let mut page = scripted("<!doctype html><div id=box>前</div>");
+    let visible = page
+        .eval_script(
+            r#"
+      const box=document.getElementById('box');
+      function add(s){box.appendChild(document.createTextNode(s));}
+      add("🍵"); add(""); add("&<"); box.appendChild(document.createElement("b"));
+      add("");box.appendChild(document.createComment("gap"));add("后");add("文");
+      box.outerHTML
+    "#,
+        )
+        .unwrap();
+    assert_eq!(
+        visible,
+        r#"<div id="box">前🍵&amp;&lt;<b></b><!--gap-->后文</div>"#
+    );
+    let html = page.serialize_html().unwrap();
+    let marker = fl_script::reserved_name(fl_script::TEXT_RUNS_ATTR);
+    assert!(html.contains(marker));
+    assert_eq!(page.eval_script("box.outerHTML").unwrap(), visible);
+    let dom = DomTree::parse(&html);
+    let parent = dom
+        .nodes
+        .iter()
+        .find(|n| dom.attr(n.id, "id") == Some("box"))
+        .unwrap();
+    assert!(dom.attr(parent.id, marker).is_none());
+    let values: Vec<_> = parent
+        .children
+        .iter()
+        .map(|&id| {
+            let node = dom.node(id);
+            assert_eq!(node.parent, Some(parent.id));
+            match &node.kind {
+                NodeKind::Text(s) => s.as_str(),
+                NodeKind::Comment => "comment",
+                NodeKind::Element { tag, .. } => tag.as_str(),
+                _ => panic!("意外的子节点"),
+            }
+        })
+        .collect();
+    assert_eq!(
+        values,
+        ["前", "🍵", "", "&<", "b", "", "comment", "后", "文"]
+    );
+}
+
+#[test]
+fn damaged_text_boundary_records_never_split_only_half_a_document_element() {
+    use fl_engine::dom::{DomTree, NodeKind};
+    let marker = fl_script::reserved_name(fl_script::TEXT_RUNS_ATTR);
+    for record in [
+        "1,1;1,2",
+        "1,1;9",
+        "1,1;0,0",
+        "1,1;18446744073709551616",
+        "1,1;3;",
+    ] {
+        let html =
+            format!(r#"<div {marker}="{record}" data-fl-text-runs="1,1;3">ab<i></i>汉</div>"#);
+        let dom = DomTree::parse(&html);
+        let parent = dom
+            .nodes
+            .iter()
+            .find(|n| dom.tag_name(n.id) == Some("div"))
+            .unwrap();
+        assert_eq!(parent.children.len(), 3);
+        assert!(matches!(&dom.node(parent.children[0]).kind,NodeKind::Text(s) if s=="ab"));
+        assert_eq!(dom.attr(parent.id, "data-fl-text-runs"), Some("1,1;3"));
+        assert!(dom.attr(parent.id, marker).is_none());
+    }
+}

@@ -16,6 +16,12 @@
 
 不和浏览器做「整张截图逐像素全等」：那条标准永远是红的，也说明不了任何问题。
 
+## 路线图几何诊断
+
+`fl-conformance diff <参考.json> <被测.json> --quality` 只输出布尔值 `q1_geometry` 和 `q2`，退出码仍依据严格 L1（0 通过、1 差异、2 工具错误）。默认 diff 的标准输出保留差异数组。batch 新增 `q1_geometry_runs` 和 `q2_passed_runs`，不随自定义容差改变。输入缺失两项均不计通过。
+
+Q1 几何候选要求节点、字素偏移、矩形数量一致且每个分量差不超过 1 CSS px。fl-tree/2 未记录实际行号和栏号，候选仍须结合断点证据才可验收。Q2 固定使用 1/64 CSS px。现有治理和 ratchet 口径不变。
+
 ## L1 转储格式
 
 格式定义在 `crates/fl_tree`（`fl-tree/2`），参考端和被测端都输出它：
@@ -88,6 +94,10 @@
 Chromium 的字体后端随平台而变（Linux FreeType / Windows DirectWrite / macOS CoreText），同一锁定字体的字形前进宽度在 LayoutUnit（1/64 px）精度上不一致：例如 1000 upem 字体在 Linux 上经 FreeType 16.16 定点缩放，Ahem 20px 的 `1ch` 是 19.984375px、Noto Sans JP 16px 的全角宽在盒尺寸上取整为 16.015625px，而 Windows 上都是整数。所以本地 Windows / macOS 跑出的 L1 / L3 结果只作参考，与 CI 不一致时以 CI 为准；要在本地复现 CI，请在 Linux 上使用工作流锁定的同一 Chrome for Testing 版本。
 
 引擎按字体后端模拟这条差异（`crates/fl_engine/src/glyph_metrics.rs`）：FreeType 模型按 Skia 无微调时的线性度量链计算标称前进——`FT_Set_Char_Size` 的 26.6 字号向零截断、`x_scale = FT_DivFix(字号, upem)`、`linearHoriAdvance = FT_MulDiv(设计前进, x_scale, 64)`；DirectWrite 模型按单精度线性缩放。GPOS 字距与锚点、竖排前进不经字体后端，两种模型相同。后端的语义是「对齐哪个平台生成的参考答案」，与引擎的编译平台无关：默认固定为 `freetype`（CI 权威参考端是 Linux Chrome，Fushi 的主要宿主 Android WebView 同样经 Skia 的 FreeType 后端取前进宽度），对照 Windows Chrome 生成的参考答案时用 `fl-engine --glyph-metrics directwrite` 或环境变量 `FL_GLYPH_METRICS=directwrite` 显式选择；macOS / iOS 的 CoreText 未建模，对照 macOS 参考时按 `directwrite` 近似。对照工具都显式传后端：`crates/fl_engine/scripts/conformance.mjs` 与宿主工具（`conformance/hosts/**`）在本轮用本机 Chrome 提取参考时按本机平台推断，`--skip-extract` 复用参考时必须用 `--glyph-metrics` 指明；`fl-conformance fuzz run` / `local-dict` 用本机 `extract.mjs` 当参考端且未设 `FL_GLYPH_METRICS` 时按本机平台给被测端设置该变量，用 `--ref-cmd` 自定义参考端时必须设置 `FL_GLYPH_METRICS`，否则报错（不按本机平台猜）。
+
+### 输入设备环境
+
+Chromium 核心与全量矩阵在导航前采集每个组合的指针和悬停能力，重放时用同一组能力求值 CSS 与主框架脚本媒体查询。重用参考时要整目录保存输入记录，详见[重放方法](../crates/fl_engine/README.md#重放指针与悬停能力)。生成跨平台确定性摘要仍使用固定的无输入设备配置，避免随运行器硬件变化。
 
 ### 跨平台确定性
 

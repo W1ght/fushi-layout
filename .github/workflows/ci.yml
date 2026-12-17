@@ -136,7 +136,7 @@ jobs:
           UNIT: rust
           GITHUB_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          READ_ONLY: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '' || '--read-only' }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
           if [ -f tools/unit_status.mjs ]; then
             node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
@@ -236,7 +236,7 @@ jobs:
           UNIT: script-engine-bench
           GITHUB_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          READ_ONLY: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '' || '--read-only' }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
           if [ -f tools/unit_status.mjs ]; then
             node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
@@ -292,7 +292,7 @@ jobs:
           UNIT: windows-painter
           GITHUB_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          READ_ONLY: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '' || '--read-only' }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
           if [ -f tools/unit_status.mjs ]; then
             node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
@@ -314,7 +314,9 @@ jobs:
         run: |
           node conformance/fonts/fetch_fonts.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --release -p fl_engine --features windows-skia --bin fl-engine -- --include-ignored
+          cargo test --locked --release -p fl_engine --features windows-skia --lib --bin fl-engine
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release -p fl_engine --features windows-skia --lib skia_painter::tests:: -- --ignored
       - name: 登记工作单元已绿（供本机门分摊跳过）
         if: ${{ success() && steps.unit.outputs.run == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' }}
         shell: bash
@@ -468,8 +470,8 @@ jobs:
           key: determinism-full-${{ github.run_id }}-${{ matrix.name }}-${{ steps.stash.outputs.digest }}
           enableCrossOsArchive: true
 
-  # Android（bionic）：NDK 交叉编译 aarch64 与 x86_64，x86_64 在模拟器里实测（GitHub 托管的 arm64 runner
-  # 不支持嵌套虚拟化，arm64 实测由上面的 linux-aarch64 / macos-arm64 覆盖）。
+  # Android（bionic）：NDK 交叉编译四种原生目标。模拟器只实测 x86_64，
+  # Linux 与 macOS 的原生 ARM 运行不计作 Android ARM 真机验收。
   determinism-android:
     needs: changes
     if: needs.changes.outputs.engine == 'true'
@@ -535,12 +537,20 @@ jobs:
             cargo build --locked --release --target "$t" -p fl_engine
             file "$CARGO_TARGET_DIR/$t/release/fl-engine"
             node crates/fl_engine/scripts/check_imports.mjs "$CARGO_TARGET_DIR/$t/release/fl-engine"
+            cargo build --locked --release --target "$t" -p fl_host --example fl_view_host
+            node crates/fl_engine/scripts/check_imports.mjs "$CARGO_TARGET_DIR/$t/release/examples/fl_view_host"
           done
+          python3 -B bindings/flutter/android_preview/test_verify.py
+          python3 bindings/flutter/android_preview/verify.py --target "$CARGO_TARGET_DIR" --out "$GITHUB_WORKSPACE/android-host-sizes.json"
           cargo build --locked --release -p fl_conformance
           exe=$(cargo test --locked --release --target x86_64-linux-android -p fl_script --test script_tests --no-run \
             --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -n 1)
           test -n "$exe"
           echo "SCRIPT_TESTS=$exe" >> "$GITHUB_ENV"
+          lifecycle=$(cargo test --locked --release --target x86_64-linux-android -p fl_ffi --test lifecycle --no-run \
+            --message-format=json | jq -r 'select(.executable != null and .target.name == "lifecycle") | .executable')
+          test -f "$lifecycle"
+          echo "FL_LIFECYCLE_TESTS=$lifecycle" >> "$GITHUB_ENV"
       - name: 启用 KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -556,7 +566,17 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           working-directory: /data/local/tmp/fl
-          script: bash crates/fl_engine/scripts/android_determinism.sh "$CARGO_TARGET_DIR/x86_64-linux-android/release/fl-engine" "$SCRIPT_TESTS" "$CARGO_TARGET_DIR/release/fl-conformance" determinism-out
+          script: |
+            python3 bindings/flutter/android_preview/smoke.py "$CARGO_TARGET_DIR/x86_64-linux-android/release/examples/fl_view_host" > "$GITHUB_WORKSPACE/android-host-smoke.json"
+            bash crates/fl_engine/scripts/android_determinism.sh "$CARGO_TARGET_DIR/x86_64-linux-android/release/fl-engine" "$SCRIPT_TESTS" "$CARGO_TARGET_DIR/release/fl-conformance" determinism-out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-host-checks
+          path: |
+            android-host-sizes.json
+            android-host-smoke.json
+          if-no-files-found: error
+          retention-days: 7
       - name: 输出摘要与全量暂存
         id: stash
         run: |
@@ -795,7 +815,7 @@ jobs:
           UNIT: reference-tests
           GITHUB_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          READ_ONLY: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '' || '--read-only' }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
           if [ -f tools/unit_status.mjs ]; then
             node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
@@ -916,7 +936,7 @@ jobs:
           UNIT: reference-extract/${{ matrix.part }}
           GITHUB_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          READ_ONLY: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '' || '--read-only' }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
           if [ -f tools/unit_status.mjs ]; then
             node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
@@ -1016,7 +1036,7 @@ jobs:
           UNIT: reference
           GITHUB_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          READ_ONLY: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '' || '--read-only' }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
           if [ -f tools/unit_status.mjs ]; then
             node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
@@ -1096,7 +1116,7 @@ jobs:
           UNIT: reference
           GITHUB_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          READ_ONLY: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '' || '--read-only' }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
           if [ -f tools/unit_status.mjs ]; then
             node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY
@@ -1195,7 +1215,7 @@ jobs:
           UNIT: reference
           GITHUB_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          READ_ONLY: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '' || '--read-only' }}
+          READ_ONLY: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]') && '--read-only' || '' }}
         run: |
           if [ -f tools/unit_status.mjs ]; then
             node tools/unit_status.mjs check --unit "$UNIT" $READ_ONLY

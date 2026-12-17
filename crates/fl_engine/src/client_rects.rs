@@ -23,6 +23,28 @@ use super::{
 use crate::text::snap_layout_unit;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// 空片段不扩张总框。全部退化时保留第一段起点。
+pub(super) fn client_bounds(parts: &[Rect]) -> Rect {
+    let mut visible = parts.iter().filter(|r| r.width > 0. && r.height > 0.);
+    let Some(&first) = visible.next() else {
+        return parts.first().copied().unwrap_or_default();
+    };
+    let (mut x, mut y) = (first.x, first.y);
+    let (mut right, mut bottom) = (x + first.width, y + first.height);
+    for r in visible {
+        x = x.min(r.x);
+        y = y.min(r.y);
+        right = right.max(r.x + r.width);
+        bottom = bottom.max(r.y + r.height);
+    }
+    Rect {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
+    }
+}
+
 /// 行内的一个文本片段项：`(文本节点, 所在双向段, 最后所在槽, 组成该项的字素簇矩形下标)`。
 type LineTextItem = (NodeId, usize, usize, Vec<(usize, usize)>);
 
@@ -648,9 +670,74 @@ impl LayoutContext<'_> {
         })
     }
 
+    /// 被流内块中断的多层行内盒，按后代到祖先的顺序恢复片段。
+    pub(super) fn resolve_interrupted_inline(&mut self, id: NodeId, x: f64, width: f64) {
+        let mut parts = Vec::new();
+        let mut block = false;
+        let mut slots = BTreeSet::new();
+        for &child in &self.dom.node(id).children {
+            if !self.participates_in_flow(child) {
+                continue;
+            }
+            if let Some(text) = self.text_item_rects(child) {
+                parts.extend(text);
+                block = false;
+            } else if let Some(&rect) = self.box_rects.get(&child) {
+                if self.is_block_box(child) {
+                    let rect = Rect { x, width, ..rect };
+                    if parts.is_empty() {
+                        parts.push(Rect {
+                            x,
+                            y: rect.y,
+                            ..Rect::default()
+                        });
+                    }
+                    if let Some(last) = parts.last_mut().filter(|_| block) {
+                        *last = union_rect(*last, rect);
+                    } else {
+                        slots.insert(parts.len());
+                        parts.push(rect);
+                    }
+                    block = true;
+                } else {
+                    if let Some(child_parts) = self.tracks.fragments.get(&child) {
+                        if let Some(nested) = self.tracks.block_slots.get(&child) {
+                            slots.extend(nested.iter().map(|i| parts.len() + i));
+                        }
+                        parts.extend(child_parts);
+                    } else {
+                        parts.push(rect);
+                    }
+                    block = false;
+                }
+            }
+        }
+        if block {
+            if let Some(last) = parts.last() {
+                parts.push(Rect {
+                    x,
+                    y: last.y + last.height,
+                    ..Rect::default()
+                });
+            }
+        }
+        self.tracks.block_slots.insert(id, slots);
+        self.box_rects.insert(id, client_bounds(&parts));
+        if parts.len() > 1 {
+            self.tracks.fragments.insert(id, parts);
+        } else {
+            self.tracks.fragments.remove(&id);
+        }
+    }
+
     /// 块包在行内的行内盒 `id`：按流顺序列出各匿名块里的行片段，以及块所在的那一行。
     /// 相邻的块落在同一个匿名块里，只算一段，行内尺寸取该行内盒所在行的整个可用宽度。
-    pub(super) fn block_in_inline_parts(&self, id: NodeId, own: Rect) -> Vec<Rect> {
+    pub(super) fn block_in_inline_parts(
+        &self,
+        id: NodeId,
+        own: Rect,
+    ) -> (Vec<Rect>, BTreeSet<usize>) {
+        let mut slots = BTreeSet::new();
         let children = self.flatten_display_contents_readonly(&self.dom.node(id).children);
         let mut parts: Vec<Rect> = Vec::new();
         let mut previous_block = false;
@@ -693,7 +780,10 @@ impl LayoutContext<'_> {
                     }
                     match parts.last_mut() {
                         Some(last) if previous_block => *last = union_rect(*last, rect),
-                        _ => parts.push(rect),
+                        _ => {
+                            slots.insert(parts.len());
+                            parts.push(rect);
+                        }
                     }
                     previous_block = true;
                 }
@@ -710,7 +800,24 @@ impl LayoutContext<'_> {
                 });
             }
         }
-        parts
+        (parts, slots)
+    }
+
+    /// CSSOM View 的总框取映射后的片段并集。旋转前先合并会把行间空白也投影到总框。
+    /// 这里保留浮点精度，不能用布局阶段会吸附到 1/64 px 的 union_rect。
+    pub(super) fn map_client_box(&mut self, id: NodeId, map: impl Fn(Rect) -> Option<Rect>) {
+        let Some(parts) = self.tracks.fragments.get_mut(&id).filter(|v| !v.is_empty()) else {
+            if let Some(rect) = self.box_rects.get_mut(&id) {
+                *rect = map(*rect).unwrap_or_default();
+            }
+            return;
+        };
+        for part in parts.iter_mut() {
+            *part = map(*part).unwrap_or_default();
+        }
+        if let Some(rect) = self.box_rects.get_mut(&id) {
+            *rect = client_bounds(parts);
+        }
     }
 
     /// 旋转（或含旋转的变换序列）作用于不能独立绘制的盒：子树几何逐段映射，
@@ -725,18 +832,7 @@ impl LayoutContext<'_> {
             return;
         }
         if display != Display::Contents {
-            if let Some(parts) = self.tracks.fragments.get_mut(&root) {
-                for part in parts {
-                    if let Some(mapped) = map(*part) {
-                        *part = mapped;
-                    }
-                }
-            }
-            if let Some(rect) = self.box_rects.get_mut(&root) {
-                if let Some(mapped) = map(*rect) {
-                    *rect = mapped;
-                }
-            }
+            self.map_client_box(root, map);
         }
         let children = self.dom.node(root).children.clone();
         for c in children {

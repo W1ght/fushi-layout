@@ -13,6 +13,47 @@ use serde::Serialize;
 /// 默认容差：1/64 CSS px。
 pub const DEFAULT_TOLERANCE: f64 = 1.0 / 64.0;
 
+/// 路线图 Q1 的几何上限。仅作诊断，不参与 L1 守卫。
+pub const STRUCTURE_TOLERANCE: f64 = 1.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Quality {
+    pub q1_geometry: bool,
+    pub q2: bool,
+}
+
+/// 从严格差异中筛选结构错误，避免再遍历和复制整棵树。
+/// fl-tree/2 没有行号、栏号，几何候选不能独自证明实际断点一致。
+pub fn quality(
+    reference: &LayoutDump,
+    actual: &LayoutDump,
+    tolerance: f64,
+    differences: &[Mismatch],
+) -> Quality {
+    let strict;
+    let mismatches = if tolerance == DEFAULT_TOLERANCE {
+        differences
+    } else {
+        strict = compare(reference, actual, DEFAULT_TOLERANCE);
+        &strict
+    };
+    Quality {
+        q2: mismatches.is_empty(),
+        q1_geometry: mismatches.iter().all(|m| match m {
+            Mismatch::BoxRect {
+                reference, actual, ..
+            }
+            | Mismatch::FragmentRect {
+                reference, actual, ..
+            } => rect_close(reference, actual, STRUCTURE_TOLERANCE),
+            Mismatch::ClusterRect {
+                reference, actual, ..
+            } => rects_close(reference, actual, STRUCTURE_TOLERANCE),
+            _ => false,
+        }),
+    }
+}
+
 /// 一处不一致。`path` 是元素路径，见 [`fl_tree::BoxNode::path`]。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

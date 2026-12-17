@@ -1,6 +1,6 @@
 //! Blink 的背景渗色规避（`BackgroundBleedAvoidance`）在绘制端的部分：选择本身由 frame 端按
 //! `BoxDecorationData::ComputeBleedAvoidance` 求出，写进 fl-display/2 背景 `box` 的 `bleed` 字段
-//! （`fl_engine::paint_hints`），这里只给出 `kBackgroundBleedShrinkBackground` 的背景几何。
+//! （`crate::paint_hints`），这里只给出 `kBackgroundBleedShrinkBackground` 的背景几何。
 //! `kBackgroundBleedClipLayer` 的绘制（外框 AA 裁剪 + 图层、背景按直角吸附矩形填充、边框改画内框的
 //! 反向填充、复杂路径不再裁外框）在 `layers.rs`。
 //!

@@ -253,6 +253,29 @@ pub fn draw(
     if x0 >= x1 || y0 >= y1 {
         return;
     }
+    // 整图按原尺寸平移，像素中心恰好对齐。先裁剪再换算首地址，不为透明区域逐像素做浮点变换。
+    if filter == Filter::Nearest
+        && tiling.is_none()
+        && src == [0., 0., dw, dh]
+        && dw == f64::from(image.width())
+        && dh == f64::from(image.height())
+        && dx.fract() == 0.
+        && dy.fract() == 0.
+    {
+        let len = (x1 - x0) as usize * 4;
+        for y in y0..y1 {
+            let from =
+                ((y - dy as i64) as usize * image.width() as usize + (x0 - dx as i64) as usize) * 4;
+            let to = (y as usize * tw as usize + x0 as usize) * 4;
+            let input = &image.data()[from..from + len];
+            let output = &mut target.data_mut()[to..to + len];
+            for (s, d) in input.chunks_exact(4).zip(output.chunks_exact_mut(4)) {
+                let a = s[3];
+                blend_texel(d, [s[0].min(a), s[1].min(a), s[2].min(a), a]);
+            }
+        }
+        return;
+    }
     let sampler = Sampler::new(
         image,
         src,
@@ -286,23 +309,26 @@ pub fn draw(
                 continue;
             };
             let s = sampler.sample(u, v);
-            if s[3] == 0 {
-                continue;
-            }
             let o = (py as usize * width + px as usize) * 4;
-            let d = &mut data[o..o + 4];
-            if s[3] == 255 {
-                d.copy_from_slice(&s);
-                continue;
-            }
-            // 预乘 source-over：d = s + d × (255 − sa) / 255，按 Skia div255 的舍入。
-            let inv = 255 - u32::from(s[3]);
-            for c in 0..4 {
-                let prod = u32::from(d[c]) * inv + 128;
-                let scaled = (prod + (prod >> 8)) >> 8;
-                d[c] = (u32::from(s[c]) + scaled).min(255) as u8;
-            }
+            blend_texel(&mut data[o..o + 4], s);
         }
+    }
+}
+
+fn blend_texel(d: &mut [u8], s: [u8; 4]) {
+    if s[3] == 0 {
+        return;
+    }
+    if s[3] == 255 {
+        d.copy_from_slice(&s);
+        return;
+    }
+    // 预乘 source-over：d = s + d × (255 − sa) / 255，按 Skia div255 的舍入。
+    let inv = 255 - u32::from(s[3]);
+    for c in 0..4 {
+        let prod = u32::from(d[c]) * inv + 128;
+        let scaled = (prod + (prod >> 8)) >> 8;
+        d[c] = (u32::from(s[c]) + scaled).min(255) as u8;
     }
 }
 
@@ -716,6 +742,44 @@ mod tests {
         // (0 + 30 + 120 + 150) >> 2 = 75，(60 + 90 + 180 + 210) >> 2 = 135。
         let red: Vec<u8> = scaled.data().chunks_exact(4).map(|p| p[0]).collect();
         assert_eq!(red, [75, 135]);
+    }
+
+    #[test]
+    fn integer_translation_matches_nearest_sampling_and_clipping() {
+        let mut source = Pixmap::new(17, 13).unwrap();
+        for (i, p) in source.data_mut().chunks_exact_mut(4).enumerate() {
+            let a = [0, 1, 63, 127, 196, 254, 255][i % 7];
+            p.copy_from_slice(&[a, a / 2, (i as u8).min(a), a]);
+        }
+        let src = [0., 0., 17., 13.];
+        let sampler = Sampler::new(&source, src, Filter::Nearest, false);
+        for (dx, dy) in [(-19, -20), (-10, 0), (0, 0), (3, 5), (11, -7), (24, 22)] {
+            let mut target = Pixmap::new(24, 22).unwrap();
+            for p in target.data_mut().chunks_exact_mut(4) {
+                p.copy_from_slice(&[49, 30, 96, 153]);
+            }
+            let mut expected = target.clone();
+            for y in 0..22 {
+                for x in 0..24 {
+                    if (0..17).contains(&(x - dx)) && (0..13).contains(&(y - dy)) {
+                        let s = sampler.sample(f64::from(x - dx) + 0.5, f64::from(y - dy) + 0.5);
+                        let index = ((y * 24 + x) * 4) as usize;
+                        for (d, v) in expected.data_mut()[index..index + 4].iter_mut().zip(s) {
+                            *d = v + ((u32::from(*d) * (255 - u32::from(s[3])) + 127) / 255) as u8;
+                        }
+                    }
+                }
+            }
+            draw(
+                &mut target,
+                &source,
+                src,
+                [f64::from(dx), f64::from(dy), 17., 13.],
+                Filter::Nearest,
+                None,
+            );
+            assert_eq!(target.data(), expected.data());
+        }
     }
 
     #[test]

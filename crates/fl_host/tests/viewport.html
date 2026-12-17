@@ -1,0 +1,18 @@
+<!doctype html><meta charset=utf-8><style>
+@font-face{font-family:A;src:url(a.woff)}
+body{margin:0;font:8px/12px A}
+#box{width:50%;height:10px}
+</style><body><div id="box"></div><div id="log">start</div><script>
+const output = document.getElementById('log');
+const wide = matchMedia('(min-width: 350px)');
+const dense = matchMedia('(min-resolution: 2dppx)');
+const box = document.getElementById('box');
+function record(s) { output.textContent += '|' + s; }
+onresize = () => record('r' + innerWidth + ',' + innerHeight + ',' + box.offsetWidth + ',' + Number(wide.matches));
+dense.addListener(e => record('d' + Number(e.matches) + ',' + devicePixelRatio));
+wide.onchange = e => record('w' + Number(e.matches) + ',' + Number(e.target === wide) + ',' + Number(e.media === wide.media));
+wide.addEventListener('change', () => record('once'), {once:true});
+function removed(){record('removed')}
+wide.addListener(removed);
+wide.removeListener(removed);
+</script>

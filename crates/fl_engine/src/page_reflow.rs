@@ -213,7 +213,7 @@ pub(super) struct SlotKey {
     node: NodeId,
     viewport: [u64; 2],
     width: u64,
-    annotation: u64,
+    annotation: [u64; 2],
     /// 条目的最后一个节点（匿名块的末个行内节点；兄弟块即自身）。
     last: NodeId,
     /// 匿名块之前已有流内兄弟（`anonymous_after_sibling`），决定首行能借用的注解空白。
@@ -384,7 +384,7 @@ impl LayoutContext<'_> {
                 self.viewport_height.to_bits(),
             ],
             width: width.to_bits(),
-            annotation: self.horizontal_annotation_space.to_bits(),
+            annotation: self.horizontal_annotation_space.key(),
             after_sibling: self.anonymous_after_sibling,
         })
     }
@@ -442,13 +442,13 @@ impl LayoutContext<'_> {
                         self.viewport_height.to_bits(),
                     ],
                     width: 0,
-                    annotation: 0,
+                    annotation: [0; 2],
                     last: 0,
                     after_sibling: false,
                 };
                 let hi = SlotKey {
                     width: u64::MAX,
-                    annotation: u64::MAX,
+                    annotation: [u64::MAX; 2],
                     last: usize::MAX,
                     after_sibling: true,
                     ..lo

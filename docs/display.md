@@ -184,3 +184,29 @@ Issue #58 的三个开放问题按最小且完整的方案定下，理由如下�
 1. **标记**（本阶段）：命令行用法不再列出该参数，使用时向标准错误输出一次警告，输出内容不变；本文、[引擎说明](../crates/fl_engine/README.md)与[确定性检查](conformance.md#跨平台确定性)同步改写。
 2. **迁移**：仓库内调用方改用帧。跨平台确定性检查（`determinism.mjs`）已不再生成和比较 `.dl.json`，只比较 L1 转储、帧与 PNG。仓库外调用方在下一次 fl-display 协议升版前完成迁移。
 3. **移除**：下一次 fl-display 协议升版时删除命令行参数与 JSON 输出。`LayoutOutput::display_list` 仍作为引擎内部的测试数据保留，不属于对外协议。
+
+## H0 离屏上屏方案试验
+
+2026-12-15 在 Windows 的 Flutter 测试进程，用同一份横排日文冒烟页（含 ruby，81 个字形实例、64 个字形与尺寸组合），视口 360 × 640 CSS px、DPR 3，输出 1080 × 1920。先由引擎生成帧和 CPU 位图，按帧中锁定字体的 SHA-256 核对轮廓。每种方案先画一帧，再向上平移 30 次，每次 2 物理像素。计时覆盖录制到 `Picture.toImage` 返回。下表是一次本机运行，分位数按排序后的第 15、29 项取值。
+
+| 已备好资源后的绘制 | 首帧 ms | 滚动 P50 / P95 ms | 同 CPU 位图不同的灰度像素数 |
+|---|---:|---:|---:|
+| 贴 CPU 位图 | 5.670 | 1.617 / 1.790 | 0 |
+| drawAtlas | 6.632 | 6.029 / 8.028 | 26,762 |
+| drawPath | 2.812 | 2.973 / 4.328 | 23,390 |
+
+图集构造另用 14.805 ms，RGBA 存储 1,638,400 字节，整帧位图 8,294,400 字节。这些是资源字节数，未测进程峰值。位图以自身为参考，零差异只能证明贴图保真。像素数不代表阅读清晰度或 Q3。未包含 HTML 排版、跨端传输、解码、路径提取、屏幕合成及呈现等待。
+
+下一轮优先验证按可视范围缓存 CPU 分块位图，保留路径与图集作为对照。当前原型只支持这张横排单色页，遇到未支持的命令直接失败。移动端 Impeller、竖排、长文、冷启动、内存峰值、真机清晰度仍需实测，尚未选定生产方案。
+
+从仓库根运行，需 Flutter SDK、Python 和 fontTools（本次 4.67.0）。生成物只在本机 build 目录。
+
+```powershell
+node conformance/fonts/fetch_fonts.mjs
+cargo build -p fl_engine --bin fl-engine
+python bindings/flutter/spike/prepare.py target/debug/fl-engine.exe
+Set-Location bindings/flutter/spike
+flutter pub get
+flutter test
+Get-Content build/probe/report.json
+```

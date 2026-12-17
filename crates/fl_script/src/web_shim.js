@@ -1085,6 +1085,7 @@ function installWebApis(api) {
   }
   // 设备像素比取宿主给出的渲染设备像素比（Chromium：deviceScaleFactor × 页面缩放，参考端不缩放）。
   defineGlobal('devicePixelRatio', devicePixelRatio);
+  /* HOST_VIEWPORT */
   function windowScrollTo(x, y) {
     const a = scrollArgs(x, y, arguments.length);
     if (a.left === undefined && a.top === undefined) return;
@@ -1119,6 +1120,7 @@ function installWebApis(api) {
       if (token !== recordToken) throw new NativeTypeError('Illegal constructor');
       defineMethod(this, '_media', media);
       this.onchange = null;
+      /* HOST_QUERY */
     }
     get media() {
       return this._media;
@@ -4439,6 +4441,7 @@ function installWebApis(api) {
 
   return {
     __proto__: null,
+    /* HOST_VIEWPORT_HOOK */
     preActivation,
     postActivation,
     clickElement,

@@ -2583,3 +2583,211 @@ fn percent_translate_scale_and_transform_origin() {
     assert_eq!(rect("1/6"), (0.0, 186.0, 180.0, 45.0));
     assert_eq!(rect("1/6/0"), (30.0, 186.0, 60.0, 30.0));
 }
+
+/// 跨过禁用自动间距的文本和无机会的中间项，空隙随右侧数字进入新盒。
+#[test]
+fn autospace_tracks_the_owning_text_item_across_disabled_runs() {
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/fonts");
+    let html = r#"<!doctype html><html lang="ja"><link rel="stylesheet" href="fonts.css"><style>body{font-family:var(--fl-font-japanese);text-autospace:normal}p{margin:0}.off{text-autospace:no-autospace}</style><body><p>山<span class="off">abc</span>林<b>123</b>海</p><p>林<b>123</b>海</p>"#;
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    for backend in [
+        GlyphMetricsBackend::FreeType,
+        GlyphMetricsBackend::DirectWrite,
+    ] {
+        let d = with_backend(backend, || {
+            render_html(html, &fonts, &unit_opts("unit/spacing.html"))
+        })
+        .unwrap()
+        .layout_dump;
+        let after_disabled = node(&d, "1/0");
+        let direct = node(&d, "1/1");
+        let left = after_disabled.texts[1].clusters[0].rects[0].width;
+        let first = direct.texts[0].clusters[0].rects[0].width;
+        // 两种平台的标称前进量经 LayoutUnit 吸附后不同，间距归属转移恰好 1/8 em。
+        assert_eq!(first - left, 2.);
+        assert_eq!(
+            after_disabled.children[1].rect.width - direct.children[0].rect.width,
+            2.
+        );
+    }
+}
+
+#[test]
+fn vertical_justification_expands_the_wrapper_not_the_digits() {
+    let corpus =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/japanese");
+    let html = std::fs::read_to_string(corpus.join("text-justify.html")).unwrap();
+    let mut opts = unit_opts("features/japanese/text-justify.html");
+    opts.font_size_px = 20.;
+    opts.viewport_width = 390.;
+    opts.viewport_height = 844.;
+    opts.line_height = "1.5".into();
+    let d = render_html(&html, &corpus, &opts).unwrap().layout_dump;
+    assert_eq!(node(&d, "1/16/0").children.len(), 2);
+    for child in &node(&d, "1/16/0").children {
+        let digit = &child.texts[0].clusters[0].rects[0];
+        assert_eq!(digit.height, 20.);
+        assert_eq!(child.rect.height, 20.171875);
+        assert_eq!(child.rect.y, digit.y);
+    }
+}
+
+#[test]
+fn column_flex_reflows_vertical_children_to_the_final_main_size() {
+    let corpus =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/japanese");
+    let html = std::fs::read_to_string(corpus.join("orthogonal-max-inline-size.html")).unwrap();
+    let d = render_html(
+        &html,
+        &corpus,
+        &unit_opts("features/japanese/orthogonal-max-inline-size.html"),
+    )
+    .unwrap()
+    .layout_dump;
+    let root = node(&d, "1/4");
+    let children = &root.children;
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].rect.height, 74.);
+    assert_eq!(children[1].rect.height, 106.);
+    for child in children {
+        for c in &child.texts[0].clusters {
+            assert_eq!(c.rects.len(), 1);
+            let r = &c.rects[0];
+            assert!(r.y >= child.rect.y && r.y + r.height <= child.rect.y + child.rect.height);
+        }
+    }
+}
+
+/// Chrome 158，360 × 640，16px。检查断点本身，避免只比较行数而漏掉移词。
+#[test]
+fn balance_respects_nowrap_trailing_space_and_float_line_slots() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    let corpus =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/latin");
+    let html = std::fs::read_to_string(corpus.join("text-wrap-balance.html")).unwrap();
+    let d = with_backend(GlyphMetricsBackend::DirectWrite, || {
+        render_html(
+            &html,
+            &corpus,
+            &unit_opts("features/latin/text-wrap-balance.html"),
+        )
+    })
+    .unwrap()
+    .layout_dump;
+    let starts = |path: &str, index: u32| -> Vec<u32> {
+        let mut prev = None;
+        node(&d, path)
+            .texts
+            .iter()
+            .find(|t| t.node_index == index)
+            .unwrap()
+            .clusters
+            .iter()
+            .filter_map(|c| {
+                let y = c.rects.first()?.y;
+                (prev.replace(y) != Some(y)).then_some(c.offset)
+            })
+            .collect()
+    };
+    assert_eq!(starts("1/9", 2), [0, 7, 32]);
+    assert_eq!(starts("1/11/1", 0), [0, 21, 40, 63]);
+}
+
+/// 段内字偶距会改变候选位置；真正断开后，行尾应独立重整形。
+#[test]
+fn balance_preserves_kerning_for_unbroken_offsets() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    let corpus =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/japanese");
+    let html = std::fs::read_to_string(corpus.join("text-wrap-balance.html")).unwrap();
+    let d = with_backend(GlyphMetricsBackend::DirectWrite, || {
+        render_html(
+            &html,
+            &corpus,
+            &unit_opts("features/japanese/text-wrap-balance.html"),
+        )
+    })
+    .unwrap()
+    .layout_dump;
+    let clusters = &node(&d, "1/3").texts[0].clusters;
+    let mut y = None;
+    let starts: Vec<_> = clusters
+        .iter()
+        .filter_map(|c| {
+            let next = c.rects.first()?.y;
+            (y.replace(next) != Some(next)).then_some(c.offset)
+        })
+        .collect();
+    assert_eq!(starts, [0, 11, 21]);
+}
+
+/// 不安全断点处按 Blink `LineBreaker::AppendCandidates` 回退到最近安全点并叠加未取整的
+/// `ShapeResult::Width()`（`f32`），跨元素边界按 `SnappedPosition()` 对齐到 LayoutUnit。
+#[test]
+fn balance_unsafe_tail_keeps_unsnapped_width_and_snaps_span_boundaries() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    let line_starts = |d: &fl_tree::LayoutDump, path: &str, index: u32| -> Vec<u32> {
+        let mut y = None;
+        node(d, path)
+            .texts
+            .iter()
+            .find(|t| t.node_index == index)
+            .unwrap()
+            .clusters
+            .iter()
+            .filter_map(|c| {
+                let next = c.rects.first()?.y;
+                (y.replace(next) != Some(next)).then_some(c.offset)
+            })
+            .collect()
+    };
+    let mut w1920 = unit_opts("features/japanese/text-wrap-balance.html");
+    w1920.viewport_width = 1920.0;
+    w1920.viewport_height = 1080.0;
+    w1920.device_pixel_ratio = 1.0;
+    w1920.font_size_px = 17.5;
+    w1920.line_height = "2.0".into();
+
+    let jp_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/japanese");
+    let jp_html = std::fs::read_to_string(jp_dir.join("text-wrap-balance.html")).unwrap();
+    let ft_1920 = with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(&jp_html, &jp_dir, &w1920)
+    })
+    .unwrap()
+    .layout_dump;
+    assert_eq!(line_starts(&ft_1920, "1/3", 0), [0, 9, 21]);
+
+    let dw_1920 = with_backend(GlyphMetricsBackend::DirectWrite, || {
+        render_html(&jp_html, &jp_dir, &w1920)
+    })
+    .unwrap()
+    .layout_dump;
+    assert_eq!(line_starts(&dw_1920, "1/3", 0), [0, 11, 21]);
+
+    let mut w390 = unit_opts("features/japanese/text-wrap-balance.html");
+    w390.viewport_width = 390.0;
+    w390.viewport_height = 844.0;
+    w390.device_pixel_ratio = 3.0;
+    w390.font_size_px = 20.0;
+    w390.line_height = "1.5".into();
+    let ft_390 = with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(&jp_html, &jp_dir, &w390)
+    })
+    .unwrap()
+    .layout_dump;
+    assert_eq!(line_starts(&ft_390, "1/3", 0), [0, 11, 21]);
+
+    // 跨多个 <span> 时，元素边界须按 SnappedPosition() 对齐，避免过早折行。
+    let lat_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/latin");
+    let lat_html = std::fs::read_to_string(lat_dir.join("text-wrap-balance.html")).unwrap();
+    let mut lat_1920 = w1920;
+    lat_1920.case_id = "features/latin/text-wrap-balance.html".into();
+    let lat_ft = with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(&lat_html, &lat_dir, &lat_1920)
+    })
+    .unwrap()
+    .layout_dump;
+    assert_eq!(line_starts(&lat_ft, "1/13", 5), [0, 14]);
+}

@@ -1,0 +1,24 @@
+[package]
+name = "fl_host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+icu_properties.workspace = true
+unicode-segmentation.workspace = true
+fl_tree = { path = "../fl_tree" }
+fl_engine = { path = "../fl_engine" }
+serde_json.workspace = true
+serde.workspace = true
+
+fl_script = { path = "../fl_script" }
+
+[dev-dependencies]
+base64 = "0.22"
+
+[lints]
+workspace = true

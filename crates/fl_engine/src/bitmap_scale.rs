@@ -31,7 +31,7 @@
 //! https://skia.googlesource.com/skia/+/3279352fdf1fbbd01a6dd024a52d3f178a6d5f07/src/opts/SkRasterPipeline_opts.h
 
 use crate::bitmap_glyph::{BitmapGlyph, Metrics, Pixels};
-use fl_engine::images::skia_bitmap::{ceil2int, draw_image, floor2int, Mat, Raster};
+use crate::images::skia_bitmap::{ceil2int, draw_image, floor2int, Mat, Raster};
 
 /// 缩放好的字形图。`left` / `top` 相对字形原点（设备像素）。
 pub(crate) struct GlyphImage {
@@ -131,7 +131,7 @@ fn decode(pixels: &Pixels<'_>) -> Option<Raster> {
 /// `SkImages::DeferredFromEncodedData` 只读 PNG 头就得到尺寸（IHDR 的宽高）。
 /// 不要求 IHDR 声明长度为 13：Chrome 的 Rust PNG 解码器（png crate `parse_ihdr`）只按需读 13 字节。
 fn png_size(data: &[u8]) -> Option<(usize, usize)> {
-    let h = fl_engine::images::png_ihdr(data)?;
+    let h = crate::images::png_ihdr(data)?;
     (h.width > 0 && h.height > 0).then_some((h.width as usize, h.height as usize))
 }
 

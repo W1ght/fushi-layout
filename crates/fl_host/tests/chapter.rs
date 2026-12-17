@@ -1,0 +1,838 @@
+use fl_host::{
+    endpoint::{Endpoint, Reply, PROTOCOL},
+    Error, ResourceKind, ResourceProvider,
+};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+struct Pack;
+impl ResourceProvider for Pack {
+    fn read(&self, kind: ResourceKind, key: &str, _: u64) -> Option<Vec<u8>> {
+        match (kind, key) {
+            (ResourceKind::Font, "fonts/a.woff") => {
+                Some(include_bytes!("../../fl_engine/tests/corpus/assets/ahem.woff").to_vec())
+            }
+            _ => None,
+        }
+    }
+}
+
+fn call(host: &mut Endpoint, r: Value) -> Result<Reply, Error> {
+    host.dispatch(PROTOCOL, &serde_json::to_vec(&r).unwrap())
+}
+fn version(p: &Reply) -> Value {
+    json!({"document":p.metadata["document"],"revision":p.metadata["revision"]})
+}
+fn settings(mode: &str, size: u32) -> Value {
+    json!({"width":240,"height":150,"dpr":1,"font_size":size,"writing_mode":mode,"theme":"light"})
+}
+fn chapter(body: &str, count: usize) -> Value {
+    let html = format!(
+        r#"<!doctype html><html data-fl-flow="neutral"><style>@font-face{{font-family:A;src:url(../fonts/a.woff)}}body{{font-family:A;margin:0}}p{{margin:0;line-height:2}}</style><body>{body}"#
+    );
+    json!({"op":"load_chapter","entry":"book/ch.html","chapter":"v1/3","units":count,"html":html,"view":settings("horizontal-tb",16)})
+}
+fn locate(host: &mut Endpoint, page: &Reply, unit: usize) -> Value {
+    call(
+        host,
+        json!({"op":"chapter_points","version":version(page),"offsets":[unit]}),
+    )
+    .unwrap()
+    .metadata["points"][0]
+        .clone()
+}
+fn restore(host: &mut Endpoint, p: &Reply, anchor: &Value) -> Result<Reply, Error> {
+    call(
+        host,
+        json!({"op":"restore_anchor","version":version(p),"anchor":anchor}),
+    )
+}
+
+#[test]
+fn repeat_restore_after_reopen_and_axis_change() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let req = chapter(&"<p>word word</p>".repeat(64), 128);
+    let page = call(&mut host, req.clone()).unwrap();
+    let anchor = json!({"chapter":"v1/3","unit":95,"cp":119});
+    let point = locate(&mut host, &page, 95);
+    assert!(point["rect"]["y"].as_f64().unwrap() > 150.);
+    assert_eq!(point["offset"], 5);
+    let moved = restore(&mut host, &page, &anchor).unwrap();
+    assert!(matches!(
+        restore(&mut host, &page, &anchor),
+        Err(Error::Stale)
+    ));
+    let again = restore(&mut host, &moved, &anchor).unwrap();
+    assert_eq!(version(&again), version(&moved));
+    assert_eq!(again.png, moved.png);
+    let p = &moved.metadata["point"];
+    assert_eq!(p["path"], point["path"]);
+    let r = &p["rect"];
+    let hit=call(&mut host,json!({"op":"hit","version":version(&again),"x":r["x"].as_f64().unwrap()+22.,"y":r["y"].as_f64().unwrap()+5.})).unwrap();
+    assert_eq!(hit.metadata["anchor"], anchor);
+    let wide = call(
+        &mut host,
+        json!({"op":"reflow","version":version(&again),"view":settings("vertical-rl",20)}),
+    )
+    .unwrap();
+    let turned = restore(&mut host, &wide, &anchor).unwrap();
+    assert!(turned.metadata["scroll"][0].as_f64().unwrap() < 0.);
+    assert_eq!(turned.metadata["point"]["path"], point["path"]);
+    let reopened = call(&mut host, req).unwrap();
+    assert_ne!(version(&reopened), version(&page));
+    assert_eq!(
+        restore(&mut host, &reopened, &anchor).unwrap().png,
+        moved.png
+    );
+}
+
+#[test]
+fn reject_mismatched_invisible_or_foreign_anchors_without_replacing_document() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(
+        &mut host,
+        chapter("<p>safe <span hidden>hidden</span> end</p>", 3),
+    )
+    .unwrap();
+    assert_eq!(locate(&mut host, &page, 2)["cp"], 101);
+    for (key, unit, cp) in [
+        ("v1/3", 1, 104),
+        ("v1/3", 3, 101),
+        ("other", 0, 115),
+        ("v1/3", 0, 100),
+    ] {
+        let anchor = json!({"chapter":key,"unit":unit,"cp":cp});
+        assert!(matches!(
+            restore(&mut host, &page, &anchor),
+            Err(Error::InvalidRange)
+        ));
+    }
+    let mut req = chapter("<p>wrong count</p>", 1);
+    assert!(matches!(
+        call(&mut host, req.clone()),
+        Err(Error::InvalidRange)
+    ));
+    req["entry"] = json!("../forbidden");
+    assert!(matches!(call(&mut host, req), Err(Error::InvalidRequest)));
+    for offsets in [json!([]), json!([0, 99]), json!(vec![0; 65])] {
+        assert!(matches!(
+            call(
+                &mut host,
+                json!({"op":"chapter_points","version":version(&page),"offsets":offsets})
+            ),
+            Err(Error::InvalidRequest | Error::InvalidRange)
+        ));
+    }
+    assert_eq!(
+        call(&mut host, json!({"op":"frame","version":version(&page)}))
+            .unwrap()
+            .png,
+        page.png
+    );
+}
+
+#[test]
+fn study_units_skip_annotations_and_chrome_use_utf16_and_preserve_words() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let body="<p>。Don't Cafe\u{301} 2026 <ruby>X<rp>(</rp><rt>read</rt><rp>)</rp></ruby><span data-fushi-chrome>UI</span> Z</p><script>throw Error()</script>";
+    let page = call(&mut host, chapter(body, 5)).unwrap();
+    assert_eq!(locate(&mut host, &page, 0)["offset"], 1);
+    assert_eq!(locate(&mut host, &page, 1)["offset"], 7);
+    assert_eq!(locate(&mut host, &page, 2)["offset"], 13);
+    assert_eq!(locate(&mut host, &page, 3)["cp"], 88);
+    assert_eq!(locate(&mut host, &page, 4)["cp"], 90);
+    let page = call(&mut host, chapter("<p>𠀀水あア한〇กກកကཀ</p>", 11)).unwrap();
+    assert_eq!(page.metadata["units"], 11);
+}
+
+#[test]
+fn hidden_units_keep_their_index_and_author_display_can_reveal_them() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(
+        &mut host,
+        chapter(
+            "<div hidden>skip</div><p hidden style='display:block'>shown</p>",
+            2,
+        ),
+    )
+    .unwrap();
+    assert_eq!(page.metadata["semantics"].as_array().unwrap().len(), 1);
+    assert_eq!(page.metadata["semantics"][0]["label"], "shown");
+    assert_eq!(locate(&mut host, &page, 1)["unit"], 1);
+}
+
+fn progress(host: &mut Endpoint, page: &Reply, norm: u16) -> Result<Reply, Error> {
+    call(
+        host,
+        json!({"op":"restore_progress","chapter":"v1/3","version":version(page),"norm":norm}),
+    )
+}
+
+#[test]
+fn progress_uses_parent_start_and_skips_hidden_text_only_for_estimates() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let body = "<p>one</p><p hidden>two three</p><p style='padding-top:16px'>four five</p><p hidden>six seven</p><aside style='height:500px'></aside>";
+    let page = call(&mut host, chapter(body, 7)).unwrap();
+    for n in [0, 9900, 10000] {
+        assert!(matches!(
+            progress(&mut host, &page, n),
+            Err(Error::InvalidRange)
+        ));
+    }
+    let p = progress(&mut host, &page, 1000).unwrap();
+    assert_eq!(p.metadata["point"]["unit"], 3);
+    assert_eq!(p.metadata["scroll"], json!([0., 32.]));
+    assert!(matches!(
+        progress(&mut host, &page, 5000),
+        Err(Error::Stale)
+    ));
+    for norm in [5000, 7000, 8000] {
+        let next = progress(&mut host, &p, norm).unwrap();
+        assert_eq!(next.metadata["point"]["unit"], 3);
+        assert_eq!(version(&p), version(&next));
+    }
+    let end = progress(&mut host, &p, 9899).unwrap();
+    assert!(end.metadata["point"].is_null());
+    assert_eq!(end.png, p.png);
+    assert!(matches!(
+        restore(&mut host, &p, &json!({"chapter":"v1/3","unit":1,"cp":116})),
+        Err(Error::InvalidRange)
+    ));
+}
+
+#[test]
+fn exit_probe_uses_current_view_and_never_invents_a_position() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(
+        &mut host,
+        chapter(
+            &format!(
+                "<aside style='height:300px'></aside><p hidden>skip</p>{}",
+                "<p>word</p>".repeat(20)
+            ),
+            21,
+        ),
+    )
+    .unwrap();
+    let probe = |h: &mut Endpoint, p: &Reply| {
+        call(h, json!({"op":"first_visible_unit","version":version(p)}))
+    };
+    let empty = probe(&mut host, &page).unwrap();
+    assert!(empty.metadata.get("point").unwrap().is_null());
+    assert!(empty.png.is_empty());
+    let moved = progress(&mut host, &page, 5000).unwrap();
+    assert!(matches!(probe(&mut host, &page), Err(Error::Stale)));
+    let current = probe(&mut host, &moved).unwrap();
+    assert_eq!(version(&current), version(&moved));
+    assert_eq!(current.metadata["point"], locate(&mut host, &moved, 11));
+}
+
+fn window(host: &mut Endpoint, page: &Reply) -> Result<Value, Error> {
+    let reply = call(host, json!({"op":"reading_window","version":version(page)}))?;
+    assert_eq!(version(&reply), version(page));
+    assert!(reply.png.is_empty());
+    Ok(reply.metadata)
+}
+
+fn scroll(host: &mut Endpoint, page: &Reply, y: f64) -> Reply {
+    call(
+        host,
+        json!({"op":"scroll","version":version(page),"x":0.,"y":y}),
+    )
+    .unwrap()
+}
+
+#[test]
+fn window_probe_separates_caret_line_and_glyph_and_terminal_progress() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(&mut host, chapter(&"<p>word</p>".repeat(20), 20)).unwrap();
+    let first = window(&mut host, &page).unwrap();
+    assert_eq!(first["read"], 0);
+    assert_eq!(first["end"], 4);
+    assert_eq!(first["point"]["unit"], 0);
+    let moved = scroll(&mut host, &page, 22.);
+    assert!(matches!(window(&mut host, &page), Err(Error::Stale)));
+    let partial = window(&mut host, &moved).unwrap();
+    assert_eq!(partial["point"]["unit"], 0);
+    assert_eq!(partial["read"], 0);
+    assert_eq!(partial["end"], 5);
+    let end = scroll(&mut host, &moved, 5000.);
+    let terminal = window(&mut host, &end).unwrap();
+    assert_eq!(terminal["at_end"], true);
+    assert_eq!(terminal["read"], 20);
+    assert_eq!(terminal["end"], 20);
+    assert_eq!(terminal["point"]["unit"], 15);
+    let back = scroll(&mut host, &end, 0.);
+    let reflow = call(
+        &mut host,
+        json!({"op":"reflow","version":version(&back),"view":settings("horizontal-tb",20)}),
+    )
+    .unwrap();
+    assert_eq!(window(&mut host, &reflow).unwrap()["end"], 4);
+    let resized = scroll(&mut host, &reflow, 40.);
+    assert_eq!(window(&mut host, &resized).unwrap()["read"], 1);
+}
+
+#[test]
+fn wrapped_word_is_read_at_its_last_letter_and_media_never_fabricates_text() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page=call(&mut host,chapter("<p style='word-break:break-all;width:64px'>abcdefgh</p><p>stop</p><div style='height:600px'></div>",2)).unwrap();
+    let middle = scroll(&mut host, &page, 32.);
+    assert_eq!(window(&mut host, &middle).unwrap()["read"], 0);
+    let next = scroll(&mut host, &middle, 64.);
+    assert_eq!(window(&mut host, &next).unwrap()["read"], 1);
+    let mut blank = call(&mut host, chapter("<div style='height:600px'></div>", 0)).unwrap();
+    for (y, done) in [(0., false), (150., false), (450., true)] {
+        blank = scroll(&mut host, &blank, y);
+        let probe = window(&mut host, &blank).unwrap();
+        assert_eq!(probe["at_end"], done);
+        assert_eq!(probe["total"], 0);
+        assert!(probe["point"].is_null());
+    }
+}
+
+fn native(host: &mut Endpoint, page: &Reply, target: Value) -> Result<Reply, Error> {
+    call(
+        host,
+        json!({"op":"native_page","version":version(page),"target":target}),
+    )
+}
+fn by_page(n: usize) -> Value {
+    json!({"kind":"page","index":n})
+}
+fn by_unit(n: usize, cp: u32) -> Value {
+    json!({"kind":"anchor","anchor":{"chapter":"v1/3","unit":n,"cp":cp}})
+}
+
+#[test]
+fn native_forced_break_blank_page_and_byte_exact_repeated_paint() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page=call(&mut host,chapter("<style>body{background:#efefef}p{background:green}</style><p>one</p><div style='break-before:right;height:2px'></div><p style='break-before:page'>one</p>",2)).unwrap();
+    let first = native(&mut host, &page, by_page(0)).unwrap();
+    // 仓库按 Blink 的断页规则，right 只换页。中间页由空块显式占用。
+    assert_eq!(first.metadata["pages"], 3);
+    assert_eq!(first.metadata["count"], 1);
+    assert_eq!(first.metadata["side"], "right");
+    let blank = native(&mut host, &page, by_page(1)).unwrap();
+    assert_eq!(blank.metadata["side"], "left");
+    assert!(blank.metadata["first"].is_null() && blank.metadata["last"].is_null());
+    assert_eq!(blank.metadata["count"], 0);
+    assert_ne!(first.png, blank.png);
+    let last = native(&mut host, &page, by_unit(1, 111)).unwrap();
+    assert_eq!(last.metadata["page"], 2);
+    assert_eq!(last.metadata["first"], last.metadata["selected"]);
+    assert_eq!(last.png, first.png);
+    assert_eq!(native(&mut host, &page, by_page(0)).unwrap().png, first.png);
+    assert!(matches!(
+        native(&mut host, &page, by_unit(1, 112)),
+        Err(Error::InvalidRange)
+    ));
+    assert!(matches!(
+        native(&mut host, &page, by_page(3)),
+        Err(Error::InvalidRange)
+    ));
+    assert_eq!(window(&mut host, &page).unwrap()["point"]["unit"], 0);
+}
+
+#[test]
+fn native_reflow_preserves_exact_unit_across_axes_and_rejects_stale_pages() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(&mut host, chapter(&"<p>one two</p>".repeat(40), 80)).unwrap();
+    let anchor = by_unit(55, 116);
+    let before = native(&mut host, &page, anchor.clone()).unwrap();
+    let wide = call(
+        &mut host,
+        json!({"op":"reflow","version":version(&page),"view":settings("vertical-rl",20)}),
+    )
+    .unwrap();
+    assert!(matches!(
+        native(&mut host, &page, by_page(0)),
+        Err(Error::Stale)
+    ));
+    let after = native(&mut host, &wide, anchor).unwrap();
+    assert_eq!(after.metadata["reverse"], true);
+    assert_ne!(after.metadata["page"], before.metadata["page"]);
+    for k in ["path", "node_index", "unit", "offset", "cp"] {
+        assert_eq!(
+            after.metadata["selected"][k],
+            before.metadata["selected"][k]
+        );
+    }
+    let mut unit = 0;
+    let pages = after.metadata["pages"].as_u64().unwrap() as usize;
+    for n in 0..pages {
+        let p = native(&mut host, &wide, by_page(n)).unwrap();
+        assert_eq!(p.metadata["ordered"], true);
+        assert_eq!(p.metadata["unplaced"], 0);
+        assert_eq!(p.metadata["first"]["unit"], unit);
+        unit += p.metadata["count"].as_u64().unwrap();
+        assert_eq!(p.metadata["last"]["unit"], unit - 1);
+        let r = &p.metadata["first"]["rect"];
+        assert!((0. ..240.).contains(&r["x"].as_f64().unwrap()));
+    }
+    assert_eq!(unit, 80);
+    for (offset, norm, landing, n) in [
+        (0, 10000, "start", 0),
+        (-1, 9900, "end", pages - 1),
+        (80, 2000, "invalid_start", 0),
+        (
+            55,
+            0,
+            "exact",
+            after.metadata["page"].as_u64().unwrap() as usize,
+        ),
+    ] {
+        let p = native(
+            &mut host,
+            &wide,
+            json!({"kind":"bookmark","chapter":"v1/3","char_offset":offset,"norm":norm}),
+        )
+        .unwrap();
+        assert_eq!(p.metadata["page"], n);
+        assert_eq!(p.metadata["landing"], landing);
+    }
+    let approx = native(
+        &mut host,
+        &wide,
+        json!({"kind":"bookmark","chapter":"v1/3","char_offset":-1,"norm":5000}),
+    )
+    .unwrap();
+    assert_eq!(approx.metadata["landing"], "approximate");
+    assert_eq!(approx.metadata["selected"]["unit"], 40);
+}
+
+#[test]
+fn native_vertical_page_paint_keeps_shifted_text_visible() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    for css in [
+        "",
+        "html{overflow-y:hidden}",
+        "body{overflow-y:clip}",
+        "body{clip-path:inset(0)}",
+        "body{isolation:isolate;position:relative}",
+        "html{overflow-y:hidden}body{overflow-y:clip;clip-path:inset(0);isolation:isolate;position:relative}",
+    ]{
+        let mut req=chapter(&format!("<style>html,body{{writing-mode:vertical-rl;background:white}}{css}</style><p>one</p><p style='break-before:page'>one</p>"),2);
+        req["view"]=settings("vertical-rl",16);
+        let page=call(&mut host,req).unwrap();
+        let a=native(&mut host,&page,by_page(0)).unwrap();
+        let b=native(&mut host,&page,by_page(1)).unwrap();
+        assert_eq!(a.metadata["first"]["rect"],b.metadata["first"]["rect"]);
+        assert!(a.png==b.png,"竖排后续页与首页不一致 {css} {} {}",a.png.len(),b.png.len());
+    }
+}
+
+#[test]
+fn native_insets_do_not_map_hidden_units_to_another_page() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page=call(&mut host,chapter("<style>@page{size:200px 100px;margin:10px 20px}</style><p>first</p><p hidden>secret</p><p style='break-before:page'>last</p>",3)).unwrap();
+    let last = native(&mut host, &page, by_unit(2, 108)).unwrap();
+    assert_eq!(last.metadata["viewport"], json!([200., 100.]));
+    assert_eq!(
+        last.metadata["area"],
+        json!({"x":20.,"y":10.,"width":160.,"height":80.})
+    );
+    assert_eq!(last.metadata["unplaced"], 1);
+    assert_eq!(last.metadata["selected"]["rect"]["x"], 20.);
+    for bad in [
+        by_unit(1, 115),
+        json!({"kind":"bookmark","chapter":"other","char_offset":0,"norm":0}),
+        json!({"kind":"bookmark","chapter":"v1/3","char_offset":1,"norm":5000}),
+    ] {
+        assert!(matches!(
+            native(&mut host, &page, bad),
+            Err(Error::InvalidRange)
+        ));
+    }
+    let estimate = native(
+        &mut host,
+        &page,
+        json!({"kind":"bookmark","chapter":"v1/3","char_offset":-1,"norm":2500}),
+    )
+    .unwrap();
+    assert_eq!(estimate.metadata["selected"], last.metadata["selected"]);
+    assert_eq!(estimate.png, last.png);
+}
+
+fn center(p: &Reply, which: &str) -> Value {
+    let rect = &p.metadata[which]["rect"];
+    json!({"page":p.metadata["page"],"x":rect["x"].as_f64().unwrap()+rect["width"].as_f64().unwrap()/2.,
+        "y":rect["y"].as_f64().unwrap()+rect["height"].as_f64().unwrap()/2.})
+}
+fn pick(
+    host: &mut Endpoint,
+    p: &Reply,
+    n: usize,
+    origin: &Value,
+    focus: Option<&Value>,
+) -> Result<Reply, Error> {
+    call(
+        host,
+        json!({"op":"page_pick","version":version(p),"page":n,"origin":origin,"focus":focus}),
+    )
+}
+
+#[test]
+fn native_selection_is_bidirectional_and_page_local() {
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let mut req=chapter("<p><a href='#end'>abc</a><span style='user-select:none'>skip</span></p><p id=end style='break-before:page'>def</p>",3);
+        req["view"] = settings(mode, 16);
+        let page = call(&mut host, req).unwrap();
+        let first = native(&mut host, &page, by_page(0)).unwrap();
+        let last = native(&mut host, &page, by_page(1)).unwrap();
+        let a = center(&first, "first");
+        let b = center(&last, "first");
+        let h = pick(&mut host, &page, 0, &a, None).unwrap();
+        assert_eq!(h.metadata["href"], "#end");
+        assert_eq!(h.metadata["selection"]["text"], "abc");
+        assert_eq!(h.metadata["anchor"]["unit"], 0);
+        assert!(h.png.is_empty());
+        let skip = center(&first, "last");
+        let none = pick(&mut host, &page, 0, &skip, None).unwrap();
+        assert!(none.metadata["selection"].is_null());
+        assert!(none.metadata["anchor"].is_null());
+        for (from, to, backward) in [(&a, &b, false), (&b, &a, true)] {
+            for (n, num) in [(0, 3), (1, 1)] {
+                let reply = pick(&mut host, &page, n, from, Some(to)).unwrap();
+                let s = &reply.metadata["selection"];
+                assert_eq!(s["backward"], backward);
+                assert_eq!(s["text"], "abcd");
+                assert_eq!(s["ranges"], json!([[0, 3], [7, 8]]));
+                assert_eq!(s["rects"].as_array().unwrap().len(), num);
+                for r in s["rects"].as_array().unwrap() {
+                    assert!((0. ..240.).contains(&r["x"].as_f64().unwrap()));
+                    assert!((0. ..150.).contains(&r["y"].as_f64().unwrap()));
+                }
+            }
+        }
+        assert!(matches!(
+            pick(&mut host, &page, 1, &a, Some(&skip)),
+            Err(Error::InvalidRange)
+        ));
+        assert!(matches!(
+            pick(&mut host, &page, 0, &json!({"page":0,"x":240,"y":0}), None),
+            Err(Error::InvalidPoint)
+        ));
+        let replaced = call(&mut host, chapter("new", 1)).unwrap();
+        assert!(matches!(
+            pick(&mut host, &page, 0, &a, None),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            pick(&mut host, &replaced, 0, &a, None),
+            Err(Error::InvalidRequest)
+        ));
+    }
+}
+
+#[test]
+fn native_wrapped_word_hit_uses_original_unit_and_clips_on_each_page() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let doc = call(
+        &mut host,
+        chapter(
+            "<style>@page{size:64px 32px}</style><p style='word-break:break-all'>abcdefgh</p>",
+            1,
+        ),
+    )
+    .unwrap();
+    let p = native(&mut host, &doc, by_page(0)).unwrap();
+    assert_eq!(p.metadata["pages"], 2);
+    let next = native(&mut host, &doc, by_page(1)).unwrap();
+    assert_eq!(next.metadata["count"], 0);
+    let a = center(&p, "first");
+    let edge = pick(&mut host, &doc, 1, &json!({"page":1,"x":0,"y":16}), None).unwrap();
+    assert_eq!(edge.metadata["position"]["offset"], 4);
+    let b = json!({"page":1,"x":55,"y":16});
+    let h = pick(&mut host, &doc, 1, &b, None).unwrap();
+    assert_eq!(h.metadata["anchor"]["unit"], 0);
+    assert_eq!(h.metadata["position"]["offset"], 7);
+    assert_eq!(h.metadata["selection"]["text"], "abcdefgh");
+    for n in 0..2 {
+        let drag = pick(&mut host, &doc, n, &a, Some(&b)).unwrap();
+        let selection = &drag.metadata["selection"];
+        assert_eq!(selection["text"], "abcdefgh");
+        assert_eq!(
+            selection["rects"].as_array().unwrap().len(),
+            4,
+            "页 {n} 选区 {selection}"
+        );
+        assert_eq!(selection["ranges"], json!([[0, 8]]));
+    }
+}
+
+#[test]
+fn native_ruby_and_body_keep_distinct_tracks_and_select_all_expands() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let doc = call(
+        &mut host,
+        chapter(
+            "<p><ruby>X<rt>r</rt></ruby></p><p style='user-select:all'>a b</p>",
+            3,
+        ),
+    )
+    .unwrap();
+    let page = native(&mut host, &doc, by_page(0)).unwrap();
+    let x = center(&page, "first");
+    let all = center(&page, "last");
+    let whole = pick(&mut host, &doc, 0, &all, Some(&all)).unwrap();
+    assert_eq!(whole.metadata["selection"]["text"], "a b");
+    let annotation = (0..32)
+        .find_map(|y| {
+            let q = json!({"page":0,"x":x["x"],"y":y});
+            let h = pick(&mut host, &doc, 0, &q, None).unwrap();
+            if h.metadata["selection"]["ruby"] != true {
+                return None;
+            }
+            assert!(h.metadata["anchor"].is_null());
+            assert_eq!(h.metadata["selection"]["text"], "r");
+            Some(q)
+        })
+        .expect("应可单独点中注音");
+    assert!(matches!(
+        pick(&mut host, &doc, 0, &x, Some(&annotation)),
+        Err(Error::InvalidRange)
+    ));
+    assert_eq!(
+        pick(&mut host, &doc, 0, &x, None).unwrap().metadata["selection"]["text"],
+        "X"
+    );
+}
+
+#[test]
+fn native_fragment_uses_first_fragment_and_id_before_named_anchor() {
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let body="<p><a name='end'>first</a><a name='legacy'>old</a></p><div style='break-before:page' id='end'><p>second</p><p style='break-before:page' id='中文'>third</p></div><p hidden id='hidden'>hidden</p>";
+        let mut req = chapter(body, 5);
+        req["view"] = settings(mode, 16);
+        let page = call(&mut host, req).unwrap();
+        let fragment = |name: &str| json!({"kind":"fragment","chapter":"v1/3","fragment":name});
+        for (id, n) in [("legacy", 0), ("end", 1), ("中文", 2)] {
+            let p = native(&mut host, &page, fragment(id)).unwrap();
+            assert_eq!(p.metadata["page"], n, "{id} {mode}");
+            assert_eq!(p.metadata["landing"], "fragment");
+            assert_eq!(p.png, native(&mut host, &page, by_page(n)).unwrap().png);
+        }
+        for missing in ["", "hidden", "absent"] {
+            assert!(matches!(
+                native(&mut host, &page, fragment(missing)),
+                Err(Error::InvalidRange)
+            ));
+        }
+    }
+}
+
+#[test]
+fn native_split_paragraph_does_not_cover_another_page_fragment() {
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let mut host = Endpoint::package(Arc::new(Pack));
+        let mut request=chapter("<style>@page{size:96px 96px}p{orphans:1;widows:1}</style><p>aa<br>bb<br>cc<br>dd</p><p>ee<br>ff<br>gg<br>hh</p>",8);
+        request["view"] = settings(mode, 16);
+        let doc = call(&mut host, request).unwrap();
+        let middle = native(&mut host, &doc, by_page(1)).unwrap();
+        assert_eq!(middle.metadata["pages"], 3);
+        assert_eq!(middle.metadata["first"]["unit"], 3);
+        let hit = pick(&mut host, &doc, 1, &center(&middle, "first"), None).unwrap();
+        assert_eq!(
+            hit.metadata["anchor"]["unit"], 3,
+            "{mode} {:?}",
+            hit.metadata["path"]
+        );
+        assert_eq!(
+            hit.metadata["position"]["path"],
+            middle.metadata["first"]["path"]
+        );
+    }
+}
+
+#[test]
+fn clipped_reading_window_counts_only_visible_chapter_slice() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(&mut host, chapter(&"<p>word</p>".repeat(10), 10)).unwrap();
+    let extent = call(
+        &mut host,
+        json!({"op":"chapter_extent","version":version(&page)}),
+    )
+    .unwrap();
+    assert_eq!(extent.metadata["extent"], 320.);
+    let read = |host: &mut Endpoint, p: &Reply, a: f64, b: f64| {
+        call(
+            host,
+            json!({"op":"reading_window","version":version(p),"visible":[a,b]}),
+        )
+    };
+    let slice = read(&mut host, &page, 32., 96.).unwrap();
+    assert_eq!(slice.metadata["read"], 1);
+    assert_eq!(slice.metadata["point"]["unit"], 1);
+    assert_eq!(slice.metadata["end"], 3);
+    assert_eq!(slice.metadata["at_end"], false);
+    for (a, b) in [(-1., 10.), (2., 2.), (12., 3.), (0., 151.)] {
+        assert!(matches!(
+            read(&mut host, &page, a, b),
+            Err(Error::InvalidRange)
+        ));
+    }
+    let tail = scroll(&mut host, &page, 170.);
+    let cut = read(&mut host, &tail, 0., 54.).unwrap();
+    assert_eq!(cut.metadata["at_end"], false);
+    assert_eq!(cut.metadata["end"], 7);
+    let short = call(&mut host, chapter("<p>one</p><p>two</p>", 2)).unwrap();
+    let extent = call(
+        &mut host,
+        json!({"op":"chapter_extent","version":version(&short)}),
+    )
+    .unwrap();
+    assert_eq!(extent.metadata["extent"], 64.);
+    assert_eq!(
+        read(&mut host, &short, 0., 64.).unwrap().metadata["at_end"],
+        true
+    );
+    assert_eq!(
+        read(&mut host, &short, 0., 32.).unwrap().metadata["read"],
+        0
+    );
+}
+
+fn drag(host: &mut Endpoint, page: &Reply, origin: &Value, focus: &Value) -> Result<Reply, Error> {
+    call(
+        host,
+        json!({"op":"flow_select","version":version(page),"origin":origin,"focus":focus}),
+    )
+}
+
+#[test]
+fn continuous_selection_keeps_dom_boundaries_and_user_select() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page=call(&mut host,chapter("<p><span style='user-select:all'>a b</span><span style='user-select:none'>no</span>cd</p>",4)).unwrap();
+    let point = |x: i32| json!({"kind":"point","x":x,"y":16});
+    let head = json!({"kind":"head"});
+    let tail = json!({"kind":"tail"});
+    let whole = drag(&mut host, &page, &head, &tail).unwrap();
+    assert_eq!(whole.metadata["selection"]["text"], "a bcd");
+    assert_eq!(
+        whole.metadata["selection"]["ranges"],
+        json!([[0, 3], [5, 7]])
+    );
+    assert!(whole.png.is_empty());
+    let end = drag(&mut host, &page, &point(40), &tail).unwrap();
+    assert_eq!(end.metadata["selection"], whole.metadata["selection"]);
+    let first = drag(&mut host, &page, &head, &point(8)).unwrap();
+    assert_eq!(first.metadata["selection"]["text"], "a b");
+    let back = drag(&mut host, &page, &point(104), &point(40)).unwrap();
+    assert_eq!(back.metadata["selection"]["backward"], true);
+    assert_eq!(back.metadata["selection"]["text"], "a bcd");
+    assert!(matches!(
+        drag(&mut host, &page, &point(56), &tail),
+        Err(Error::InvalidRange)
+    ));
+    assert!(matches!(
+        drag(&mut host, &page, &tail, &head),
+        Err(Error::InvalidRequest)
+    ));
+    assert!(matches!(
+        drag(&mut host, &page, &point(-1), &tail),
+        Err(Error::InvalidPoint)
+    ));
+    let empty = call(&mut host, chapter("<p style='user-select:none'>no</p>", 1)).unwrap();
+    assert!(matches!(
+        drag(&mut host, &page, &head, &tail),
+        Err(Error::Stale)
+    ));
+    assert!(drag(&mut host, &empty, &head, &tail).unwrap().metadata["selection"].is_null());
+}
+
+#[test]
+fn continuous_selection_keeps_annotations_separate() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(&mut host, chapter("<p><ruby>X<rt>r</rt></ruby></p>", 1)).unwrap();
+    let head = json!({"kind":"head"});
+    let tail = json!({"kind":"tail"});
+    let value = drag(&mut host, &page, &head, &tail).unwrap();
+    assert_eq!(value.metadata["selection"]["text"], "X");
+    let annotation = (0..32)
+        .find_map(|y| {
+            let p = json!({"kind":"point","x":8,"y":y});
+            let r = drag(&mut host, &page, &p, &p).ok()?;
+            (r.metadata["selection"]["ruby"] == true).then_some(p)
+        })
+        .unwrap();
+    assert!(matches!(
+        drag(&mut host, &page, &annotation, &tail),
+        Err(Error::InvalidRange)
+    ));
+    assert!(matches!(
+        drag(&mut host, &page, &head, &annotation),
+        Err(Error::InvalidRange)
+    ));
+}
+
+fn nodes(host: &mut Endpoint, doc: &Reply, a: f64, b: f64) -> Result<Value, Error> {
+    let r = call(
+        host,
+        json!({"op":"reading_nodes","version":version(doc),"visible":[a,b]}),
+    )?;
+    assert!(r.png.is_empty());
+    Ok(r.metadata["semantics"].clone())
+}
+
+#[test]
+fn spoken_text_is_split_by_actual_page_and_link_activation_is_scoped() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let mut req=chapter("<style>@page{size:64px 64px}p{orphans:1;widows:1}</style><p>ab<br>cd<br>ef<br>gh</p><p style='break-before:page'><a href='other.xhtml#part' aria-label='next'>x</a><span aria-hidden='true'>h</span></p>",6);
+        req["view"] = settings(mode, 16);
+        let doc = call(&mut host, req.clone()).unwrap();
+        let mut path = Value::Null;
+        for (i, label) in ["ab\ncd\n", "ef\ngh", "next"].iter().enumerate() {
+            let page = native(&mut host, &doc, by_page(i)).unwrap();
+            let entries = page.metadata["semantics"].as_array().unwrap();
+            assert_eq!(entries.len(), 1, "{mode} {i} {entries:?}");
+            assert_eq!(entries[0]["label"], *label);
+            assert_eq!(entries[0]["role"], if i == 2 { "link" } else { "text" });
+            assert!(entries[0].get("href").is_none());
+            let r = &entries[0]["rect"];
+            for (a, len) in [("x", "width"), ("y", "height")] {
+                assert!(r[a].as_f64().unwrap() >= 0.);
+                assert!(r[a].as_f64().unwrap() + r[len].as_f64().unwrap() <= 64.);
+            }
+            path = entries[0]["path"].clone();
+        }
+        let link = |n| json!({"op":"reading_link","version":version(&doc),"page":n,"path":path});
+        assert!(matches!(call(&mut host, link(0)), Err(Error::InvalidRange)));
+        assert_eq!(
+            call(&mut host, link(2)).unwrap().metadata["href"],
+            "other.xhtml#part"
+        );
+        call(&mut host, req).unwrap();
+        assert!(matches!(call(&mut host, link(2)), Err(Error::Stale)));
+    }
+}
+
+#[test]
+fn spoken_segments_follow_projected_scroll_and_actual_slice() {
+    let mut host = Endpoint::package(Arc::new(Pack));
+    let page = call(
+        &mut host,
+        chapter("<p>aa<br>bb<br>cc<br>dd<br>ee<br>ff<br>gg</p>", 7),
+    )
+    .unwrap();
+    assert_eq!(
+        nodes(&mut host, &page, 32., 96.).unwrap()[0]["label"],
+        "bb\ncc\n"
+    );
+    let moved = scroll(&mut host, &page, 64.);
+    assert_eq!(
+        nodes(&mut host, &moved, 32., 96.).unwrap()[0]["label"],
+        "dd\nee\n"
+    );
+    assert!(matches!(
+        nodes(&mut host, &page, 32., 96.),
+        Err(Error::Stale)
+    ));
+    assert!(matches!(
+        nodes(&mut host, &moved, 32., 32.),
+        Err(Error::InvalidRange)
+    ));
+}

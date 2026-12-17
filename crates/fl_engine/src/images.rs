@@ -4,6 +4,18 @@
 
 #[path = "image_decode.rs"]
 mod decode;
+
+pub(crate) fn mime(bytes: &[u8], path: &std::path::Path) -> Option<&'static str> {
+    use decode::Kind;
+    match decode::sniff(bytes) {
+        Some(Kind::Png) => Some("png"),
+        Some(Kind::Gif) => Some("gif"),
+        Some(Kind::Jpeg) => Some("jpeg"),
+        Some(Kind::WebP) => Some("webp"),
+        None if path.extension()?.eq_ignore_ascii_case("svg") => Some("svg+xml"),
+        None => None,
+    }
+}
 #[path = "image_jpeg_progressive.rs"]
 mod jpeg_progressive;
 #[path = "image_sampling.rs"]
@@ -355,6 +367,20 @@ impl Image {
                 let raster = self.rasterize(pw as u32, ph as u32)?;
                 Ok((std::borrow::Cow::Owned(raster), [pw / w, ph / h]))
             }
+        }
+    }
+
+    pub(crate) fn into_bitmap(
+        self,
+        width: u32,
+        height: u32,
+    ) -> Result<crate::raster_cache::Bitmap, String> {
+        use crate::raster_cache::Bitmap;
+        match self.0 {
+            Source::Png(bitmap) if bitmap.width() == width && bitmap.height() == height => {
+                Ok(Bitmap::Native(bitmap))
+            }
+            _ => self.rasterize(width, height).map(Bitmap::Rendered),
         }
     }
 

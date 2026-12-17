@@ -12,20 +12,20 @@
 //
 // 用法（仓库根目录）：
 //   node conformance/hosts/reader/host.mjs prepare --codehibiki <codehibiki 检出> [--out <目录>]
-//        [--fushi-compute-lib <fushi_compute 动态库>] [--samples 5] [--profiles id,id] <a.epub | 目录> ...
+//        [--fushi-compute-lib <fushi_compute 动态库>] [--samples 5] [--study-samples 64] [--profiles id,id] <a.epub | 目录> ...
 //   node conformance/hosts/reader/host.mjs render  [--out <目录>] --chrome <chrome-headless-shell>
 //        [--concurrency 4] [--timeout 30000] [--only <caseId 子串>]
 //   node conformance/hosts/reader/host.mjs baseline [--out <目录>] --engine <fl-engine> --differ <fl-conformance>
 //        [--hyphen-data <chrome 目录>/hyphen-data] [--glyph-metrics directwrite|freetype（默认按本机即参考端平台）]
 //   node conformance/hosts/reader/host.mjs classify [--out <目录>]   # 不重跑引擎，按已存 diff 重新归类
 //   node conformance/hosts/reader/host.mjs summary [--out <目录>]
+//   node conformance/hosts/reader/host.mjs anchors [--out <目录>] --chrome <chrome-headless-shell>
+//   node conformance/hosts/reader/host.mjs roundtrip --codehibiki <Fushi 检出> --out <原创书目录> --chrome <chrome-headless-shell>
 //   node conformance/hosts/reader/host.mjs verify [--out <目录>]  # 六种主对照组合均须实测通过
 //
 // prepare 的前置条件：
 // - codehibiki 检出已 `flutter pub get`（含 ci/apply-patches.sh、gen_i18n）；
-// - fushi_compute 原生库已按该检出构建（`cargo build --release`，在 native/fushi_compute 下），
-//   并经 --fushi-compute-lib 或环境变量 FUSHI_COMPUTE_LIB 指给 Fushi。库与 Dart 侧 ABI 版本必须一致
-//   （旧库会报 ABI 不匹配，例如 3 对 4），换 codehibiki 提交后要重建；
+// - 优先由 Fushi 的 heavy.dart 选择与源码匹配的 fushi_compute，也可指定已确认 ABI 匹配的动态库；
 // - 锁定字体已下载（node conformance/fonts/fetch_fonts.mjs）。
 // prepare 以 <codehibiki>/fushi 为工作目录，用 flutter test --no-pub 运行本仓库的 Dart 文件
 // （调用 Fushi 自己的 EPUB 解析、原生 sanitize、ReaderContentStyles.css、引擎源码与 boot），
@@ -40,7 +40,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
@@ -63,6 +63,7 @@ import {
   stripEngineUnloadableFontFaces,
 } from './fontlock.mjs';
 import { commandLine, resolveExecutable } from '../../reference/proc.mjs';
+import { anchorExpression, compareStudy, validBookmarks, validWindows, resumeBoot, restoredFromDisk } from './anchors.mjs';
 import { expandProfiles, variantId } from './profiles.mjs';
 import { htmlDocumentMode, toStandardsMode } from './static_page.mjs';
 import { resolveGlyphMetrics } from '../../../crates/fl_engine/scripts/glyph_metrics.mjs';
@@ -329,6 +330,7 @@ function prepare(argv) {
     out: /** @type {string | undefined} */ (undefined),
     lib: process.env.FUSHI_COMPUTE_LIB ?? '',
     samples: 5,
+    studySamples: 0,
     profiles: '',
     inputs: /** @type {string[]} */ ([]),
   };
@@ -344,6 +346,10 @@ function prepare(argv) {
     },
     '--samples': (v) => {
       o.samples = Number(v);
+    },
+    '--study-samples': (v) => {
+      o.studySamples = Number(v);
+      if (!Number.isInteger(o.studySamples) || o.studySamples < 1 || o.studySamples > 64) usage('--study-samples 需要 1 至 64 的整数');
     },
     '--profiles': (v) => {
       o.profiles = v;
@@ -375,6 +381,7 @@ function prepare(argv) {
   });
   const job = {
     samples: o.samples,
+    studySamples: o.studySamples,
     out: join(runRoot, 'host'),
     profiles: profiles.map((p) => ({
       id: p.id,
@@ -404,9 +411,13 @@ function prepare(argv) {
   const testFile = join(here, 'dart', 'fushi_reader_host_dump_test.dart');
   const env = { ...process.env, FL_READER_JOB: jobPath };
   if (o.lib) env.FUSHI_COMPUTE_LIB = o.lib;
-  // flutter 先解析成绝对路径；Windows 上是 flutter.bat，commandLine 经 %ComSpec% 起它，不开通用 shell。
-  const flutter = commandLine('flutter', ['test', '--no-pub', testFile]);
-  const r = run(flutter.cmd, flutter.args, { cwd: fushiDir, env, ...flutter.options });
+  // 章节与动态库均留在本机。导出会产生新文件，批次号区分不同作业的缓存键。
+  const scheduler = join(fushiDir, 'tool', 'heavy.dart');
+  const test = ['test', '--no-pub', `--dart-define=FL_READER_BATCH=${basename(runRoot)}`, testFile];
+  const runner = existsSync(scheduler)
+    ? commandLine('dart', [scheduler, '--here', '--', resolveExecutable('flutter'), ...test])
+    : commandLine('flutter', test);
+  const r = run(runner.cmd, runner.args, { cwd: fushiDir, env, ...runner.options });
   writeFileSync(join(out, 'flutter-test.log'), `${r.stdout}\n${r.stderr}`);
   if (r.status !== 0) {
     console.error(`flutter test 失败（退出码 ${r.status}），见 ${join(out, 'flutter-test.log')}`);
@@ -442,6 +453,7 @@ function prepare(argv) {
   }
   manifest.codehibiki = { commit, dirty: dirty.length > 0 };
   manifest.samples = o.samples;
+  manifest.studySamples = o.studySamples;
   manifest.run = relative(out, runRoot);
   manifest.profiles = profiles;
   writeJson(join(out, 'manifest.json'), manifest);
@@ -573,8 +585,8 @@ export function referenceProblems(s) {
 /**
  * 打开一个页面并完成一次渲染；返回 L1 根节点与附加信息。
  * @param {any} cdp
- * @param {{ url: string, profile: import('./profiles.mjs').Profile, inject: { engine: string, boot: string } | null, timeout: number, freeze: boolean, features: boolean }} job
- * @returns {Promise<{ root: object, features: Record<string, string[]> | null, frozen: { html: string, notes: string[], compatMode: string } | null, problems: string[], restored: boolean, compatMode: string, errors: string[] }>}
+ * @param {{ url: string, profile: import('./profiles.mjs').Profile, inject: { engine: string, boot: string } | null, timeout: number, freeze: boolean, features: boolean, offsets?: number[], initialOnly?: boolean }} job
+ * @returns {Promise<{ root: object, features: Record<string, string[]> | null, frozen: { html: string, notes: string[], compatMode: string } | null, problems: string[], restored: boolean, compatMode: string, errors: string[], study?: any }>}
  */
 async function renderPage(cdp, job) {
   const p = job.profile;
@@ -648,13 +660,22 @@ async function renderPage(cdp, job) {
     const fontErrors = await cdp.send('Runtime.evaluate', { expression: FONT_ERRORS_JS, awaitPromise: true, returnByValue: true }, sid);
     if (fontErrors.exceptionDetails || !Array.isArray(fontErrors.result?.value)) throw new Error('无法确认字体状态');
     const unlocked = await unlockedFonts(cdp, sid);
-    const tree = await evaluateString(cdp, sid, EXTRACT_JS);
+    let study;
+    if (job.offsets) {
+      const reply = await cdp.send('Runtime.evaluate', {
+        expression: anchorExpression(job.offsets, job.profile.staticPage, job.initialOnly), returnByValue: true, awaitPromise: true,
+      }, sid, job.timeout);
+      if (reply.exceptionDetails || !reply.result?.value) throw new Error('无法读取阅读器学习单位');
+      study = reply.result.value;
+    }
+    const tree = job.offsets ? '{}' : await evaluateString(cdp, sid, EXTRACT_JS);
     const compat = await cdp.send('Runtime.evaluate', { expression: 'document.compatMode', returnByValue: true }, sid);
     const features = job.features ? JSON.parse(await evaluateString(cdp, sid, FEATURES_JS)) : null;
     const frozen = job.freeze ? JSON.parse(await evaluateString(cdp, sid, FREEZE_JS)) : null;
     const errs = await cdp.send('Runtime.evaluate', { expression: 'window.__flErrors || []', returnByValue: true }, sid);
     return {
       root: JSON.parse(tree),
+      study,
       features,
       frozen,
       problems: referenceProblems({ unlocked, fontErrors: fontErrors.result?.value ?? [], blocked }),
@@ -1392,6 +1413,155 @@ function summary(argv, check) {
   console.log(`summary → ${join(out, 'summary.json')}`);
 }
 
+/** @param {string[]} argv */
+async function roundtrip(argv) {
+  const o = { out: /** @type {string|undefined} */ (undefined), chrome: process.env.CHROME ?? '', codehibiki: '', inputs: [] };
+  parseArgs(argv, o, {
+    '--out': v => { o.out = v; }, '--chrome': v => { o.chrome = v; }, '--codehibiki': v => { o.codehibiki = v; },
+  });
+  if (!o.codehibiki || !o.chrome || !existsSync(o.chrome)) usage('需要 --codehibiki 和 --chrome');
+  const out = outDir(o.out);
+  const manifest = loadPrepared(out);
+  const reference = readJson(join(out, 'anchors.json'));
+  if (reference.run !== manifest.run || !reference.complete || !reference.pass)
+    throw new Error('请先完成同一批次的 anchors 回归');
+  const fushi = resolve(o.codehibiki, 'fushi');
+  const scheduler = join(fushi, 'tool', 'heavy.dart');
+  const exe = join(repo, 'target', 'release', 'examples', process.platform === 'win32' ? 'fl_view_host.exe' : 'fl_view_host');
+  if (!existsSync(scheduler) || !existsSync(exe)) throw new Error('需要 Fushi 调度器与 release 宿主');
+  const receipt = crypto.randomUUID().replaceAll('-', '');
+  const file = join(out, `reopen-${receipt}.json`);
+  const env = { ...process.env, FL_READER_ROOT: repo, FL_READER_CASES: out, FL_READER_RESULT: file };
+  const test = join(here, 'dart', 'reader_roundtrip_test.dart');
+  const runner = commandLine('dart', [scheduler, '--here', '--', resolveExecutable('flutter'),
+    'test', '--no-pub', '-r', 'expanded', `--dart-define=FL_READER_BATCH=${receipt}`, test]);
+  const result = run(runner.cmd, runner.args, { cwd: fushi, env, ...runner.options });
+  const log = `reopen-${receipt}.log`;
+  writeFileSync(join(out, log), result.stdout + '\n' + result.stderr);
+  if (result.status !== 0 || !existsSync(file)) throw new Error(`数据库与宿主往返失败，见 ${log}`);
+  await anchors(['--out', out, '--chrome', o.chrome, '--reopen', receipt]);
+}
+
+/** @param {any} cdp @param {string} out @param {any} manifest @param {string} receipt */
+async function reopen(cdp, out, manifest, receipt) {
+  if (!/^[a-f0-9]{32}$/.test(receipt)) throw new Error('重开批次号无效');
+  const source = readJson(join(out, `reopen-${receipt}.json`));
+  if (source.run !== manifest.run || !Array.isArray(source.records) || source.records.length !== 8)
+    throw new Error('重开批次不完整');
+  const file = join(out, `reopen-${receipt}-check.json`);
+  const report = { run: manifest.run, complete: false, passed: 0 };
+  writeJson(file, report);
+  const book = manifest.books.find(/** @param {any} b */ b => b.id === 'b02');
+  for (const section of [0, 1]) for (const id of ['desktop-horizontal', 'desktop-vertical', 'phone-horizontal', 'phone-vertical']) {
+    const chapter = book.chapters[section];
+    const profile = manifest.profiles.find(/** @param {any} p */ p => p.id === id);
+    const caseId = `b02/${chapterDir(section)}/${id}`;
+    const record = source.records.find(/** @param {any} r */ r => r.caseId === caseId);
+    const dir = caseDir(join(out, manifest.run), 'b02', section, id);
+    const render = readJson(join(dir, 'render.json'));
+    const base = readJson(join(dir, 'baseline.json'));
+    assertSameRender(render, base);
+    if (!record || !profile?.staticPage || chapter.index !== section || !render.ok ||
+        render.caseId !== caseId || base.caseId !== caseId || record.version !== render.version)
+      throw new Error('重开记录与参考版本不一致');
+    const served = chapter.served[id];
+    const boot = resumeBoot(served.boot, record.unit, chapter.study.total);
+    const live = await renderPage(cdp, {
+      url: pathToFileURL(served.file).href, profile, inject: { engine: served.engine, boot },
+      timeout: 30000, freeze: false, features: false, offsets: [record.unit], initialOnly: true,
+    });
+    if (!live.restored || live.errors.length || live.problems.length ||
+        !restoredFromDisk(record, live.study, chapter.study.total)) throw new Error(`旧阅读器重开未命中 ${caseId}`);
+    report.passed++;
+  }
+  report.complete = true;
+  writeJson(file, report);
+  console.log(`旧阅读器冷启动命中 ${report.passed}/8`);
+}
+
+// 与静态参考分开启动真实阅读器。只输出聚合计数，拒绝跨渲染批次拼接。
+/** @param {string[]} argv */
+async function anchors(argv) {
+  const o = { receipt: /** @type {string|undefined} */ (undefined), out: /** @type {string|undefined} */ (undefined), chrome: process.env.CHROME ?? '', inputs: [] };
+  parseArgs(argv, o, { '--out': v => { o.out = v; }, '--chrome': v => { o.chrome = v; }, '--reopen': v => { o.receipt = v; } });
+  if (!o.chrome || !existsSync(o.chrome)) usage('需要 --chrome');
+  const out = outDir(o.out);
+  const manifest = loadPrepared(out);
+  const report = { version: 1, complete: false, pass: false, run: manifest.run,
+    byProfile: /** @type {Record<string,unknown>} */ ({}) };
+  const file = join(out, 'anchors.json');
+  if (o.receipt === undefined) writeJson(file, report);
+  const { proc, transport, profile } = await launch(o.chrome, 30000);
+  const off = onInterrupt(() => proc.kill());
+  let ok = true;
+  try {
+    const cdp = await Cdp.connect(transport, 30000);
+    const { product } = await cdp.send('Browser.getVersion');
+    if (manifest.chromium !== 'chromium/' + product.split('/')[1]) throw new Error('参考端版本与渲染批次不同');
+    if (o.receipt !== undefined) {
+      try { await reopen(cdp, out, manifest, o.receipt); } finally { cdp.ws.close(); }
+      return;
+    }
+    for (const p of manifest.profiles) {
+      const row = { cases: 0, restored: 0, valid: 0, samples: 0, js: 0, engine: 0, visits: 0, passed: 0 };
+      report.byProfile[p.id] = row;
+      for (const book of manifest.books) for (const chapter of book.chapters) {
+        const served = chapter.served[p.id];
+        const dir = caseDir(join(out, manifest.run), book.id, chapter.index, p.id);
+        const info = readJson(join(dir, 'render.json'));
+        const base = readJson(join(dir, 'baseline.json'));
+        assertSameRender(info, base);
+        const id = `${book.id}/${chapterDir(chapter.index)}/${p.id}`;
+        if (!chapter.study || !info.ok || info.reference !== 'ok' || !base.strict ||
+            isEngineError(base.strict) || info.caseId !== id || base.caseId !== id) {
+          throw new Error('缺少学习单位或可信参考，请重跑 prepare、render、baseline');
+        }
+        const dump = readJson(join(dir, 'engine.frozen.json'));
+        if (dump.meta.case_id !== id || dump.meta.variant !== variantId(p)) throw new Error('引擎转储与组合不对应');
+        const live = await renderPage(cdp, {
+          url: pathToFileURL(served.file).href, profile: p,
+          inject: { engine: served.engine, boot: served.boot }, timeout: 30000,
+          freeze: false, features: false, offsets: chapter.study.anchors.map(/** @param {number[]} pair */ pair => pair[0]),
+        });
+        const result = compareStudy(chapter.study, live.study, dump.root, manifest.studySamples);
+        row.cases++;
+        row.samples += result.samples;
+        row.js += result.js;
+        row.engine += result.engine;
+        row.visits += result.visits;
+        if (live.restored) row.restored++;
+        if (result.valid) row.valid++;
+        const pass = live.restored && !live.problems.length && !live.errors.length && result.pass &&
+          validBookmarks(live.study.bookmarks, chapter.study.total, p.staticPage) &&
+          validWindows(live.study.windows, chapter.study.total, p.staticPage);
+        // 为静态章节宿主保留同批次的 DOM 坐标，不保存脚本原文、字符值或截图。
+        writeJson(join(dir, 'anchor-map.json'), {
+          caseId: id, version: info.version, pass,
+          bookmarks: pass ? live.study.bookmarks : [],
+          windows: pass ? live.study.windows : [],
+          positions: pass ? live.study.points.map(/** @param {any} p */ p => [p.index, p.path, p.node, p.offset]) : [],
+        });
+        if (pass) row.passed++;
+        else ok = false;
+      }
+      if (!row.cases) ok = false;
+    }
+    cdp.ws.close();
+    report.complete = true;
+    const required = expandProfiles([]);
+    report.pass = ok && required.length === manifest.profiles.length &&
+      required.every(p => Object.hasOwn(report.byProfile, p.id));
+    writeJson(file, report);
+    console.log(JSON.stringify(report.byProfile));
+    if (!report.pass) process.exitCode = 1;
+  } finally {
+    off();
+    proc.kill();
+    await new Promise(resolve => proc.exitCode !== null ? resolve() : proc.once('exit', resolve));
+    try { rmSync(profile, { recursive: true, force: true }); } catch { /* Windows 可能仍持有浏览器缓存。 */ }
+  }
+}
+
 /**
  * 子命令分发。
  * @param {string[]} args
@@ -1402,9 +1572,11 @@ async function main(args) {
   if (cmd === 'prepare') prepare(rest);
   else if (cmd === 'render') await render(rest);
   else if (cmd === 'baseline') baseline(rest);
+  else if (cmd === 'anchors') await anchors(rest);
+  else if (cmd === 'roundtrip') await roundtrip(rest);
   else if (cmd === 'classify') classify(rest);
   else if (cmd === 'summary' || cmd === 'verify') summary(rest, cmd === 'verify');
-  else usage('用法：host.mjs prepare|render|baseline|classify|summary|verify …（见文件头）');
+  else usage('用法：host.mjs prepare|render|baseline|anchors|roundtrip|classify|summary|verify …（见文件头）');
 }
 
 if (isEntryPoint(import.meta.url)) {

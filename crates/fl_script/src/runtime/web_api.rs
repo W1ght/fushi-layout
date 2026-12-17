@@ -33,12 +33,15 @@ pub(super) fn extend_bridge<'js>(
     shared: &Rc<Shared>,
     bridge: &Object<'js>,
 ) -> JsResult<()> {
-    let cache = Rc::new(RefCell::new(LayoutCache::default()));
     let functions: &[(&str, WebFn)] = &[
         ("layoutGeometryJson", native_layout_geometry_json),
         ("getComputedStyleJson", native_computed_style_json),
         ("getRectJson", native_rect_json),
         ("viewportJson", native_viewport_json),
+        ("pixelRatio", |ctx, sh, _, _| {
+            let dpr = with_inner(ctx, sh, |inner| inner.config.device_pixel_ratio)?;
+            Ok(Value::new_number(ctx.clone(), dpr))
+        }),
         ("parseHtmlDocument", native_parse_html_document),
         ("templateContent", native_template_content),
         ("setScrollOffset", native_set_scroll_offset),
@@ -48,10 +51,12 @@ pub(super) fn extend_bridge<'js>(
         ("matchMedia", native_match_media),
     ];
     for &(name, f) in functions {
+        if name == "pixelRatio" && !shared.state.borrow().config.live_viewport {
+            continue;
+        }
         let sh = Rc::clone(shared);
-        let cache = Rc::clone(&cache);
         let func = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-            f(&ctx, &sh, &cache, &args.0)
+            f(&ctx, &sh, &sh.layout_cache, &args.0)
         })?
         .with_name(name)?;
         bridge.set(name, func)?;
@@ -216,12 +221,13 @@ fn native_viewport_json<'js>(
     let epoch = arg_epoch(ctx, args, 0)?;
     let animations = arg_animations(args, 1);
     let viewport = with_inner(ctx, sh, |inner| {
+        let size = inner.viewport_size;
         with_layout(
             inner,
             &sh.guard,
             cache,
             (epoch, &animations),
-            |snapshot, _| snapshot.map_or([360.0, 640.0], |s| s.viewport),
+            |snapshot, _| snapshot.map_or(size, |s| s.viewport),
         )
     })?;
     json_value(ctx, &viewport, "[360,640]")
@@ -328,12 +334,13 @@ fn native_viewport_scroll_json<'js>(
     let epoch = arg_epoch(ctx, args, 0)?;
     let animations = arg_animations(args, 1);
     let reply = with_inner(ctx, sh, |inner| {
+        let range = inner.viewport_range;
         with_layout(
             inner,
             &sh.guard,
             cache,
             (epoch, &animations),
-            viewport_scroll_reply,
+            |snapshot, dom| viewport_scroll_reply(snapshot, dom, range),
         )
     })?;
     json_value(ctx, &reply, "{\"scroll\":[0,0],\"range\":[[0,0],[0,0]]}")

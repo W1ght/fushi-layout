@@ -1,0 +1,9 @@
+/build/
+/.dart_tool/
+/pubspec.lock
+/example/build/
+/example/.dart_tool/
+/test/failures/
+/build-view.log
+/live.log
+/example/pubspec.lock

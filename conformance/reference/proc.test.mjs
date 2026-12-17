@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join, relative } from 'node:path';
+import { delimiter, isAbsolute, join, relative, resolve } from 'node:path';
 import { after, test } from 'node:test';
 
 import { resolveExecutable } from './proc.mjs';
@@ -39,9 +39,13 @@ test('cargo 认 CARGO 与 CARGO_HOME，根目录变量拒绝相对路径', () =>
 
 test('PATH 只取绝对目录，相对项与空项不会落到当前目录', () => {
   // 用本机平台与分隔符：相对项要能真正指到一个存在的目录，才说明它是被规则跳过的。
-  const dir = join(root, 'rel');
+  // Windows 的系统临时目录和工作树可能不在同一盘，跨盘 relative 会返回绝对路径。
+  const dir = mkdtempSync(join(process.cwd(), '.fl-proc-rel-'));
+  after(() => rmSync(dir, { recursive: true, force: true }));
   const tool = touch(dir, process.platform === 'win32' ? 'fl-tool.exe' : 'fl-tool');
   const rel = relative(process.cwd(), dir);
+  assert.equal(isAbsolute(rel), false);
+  assert.equal(resolve(rel), dir);
   assert.throws(() => resolveExecutable('fl-tool', { PATH: ['', '.', rel].join(delimiter) }), /找不到 fl-tool/);
   assert.equal(resolveExecutable('fl-tool', { PATH: ['', rel, dir].join(delimiter) }), tool);
 });

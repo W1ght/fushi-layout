@@ -81,6 +81,20 @@ CSS Fragmentation 3 §4 的三类断点，引擎都在块流里实现：
 
 行盒的几何与字形在断开时整行平移，不重新整形（分栏的栏宽不随碎片容器变化）。分页时行内尺寸不同的页按该页的宽度重排，见「逐页重排」。
 
+### 栏首和页首的注音留白
+
+同一块流内，上置注音可借用上一行行尾留白和折叠外边距。起始边能折叠的嵌套块可以把这部分空间传给首个流内子块。独立格式化上下文会隔断传递。平衡分栏先按独立块测量，再按碎片容器容量规划断点。
+
+`Tracks::record_leads` 记录注音超出行盒块起始侧的尺寸。行间已经为本行注音补出的间隙随本行走，不挤占上一行的容量。下一栏或下一页没有上一栏的兄弟留白，试排与实际放置时都按当前碎片内的可用空间补差。强制换栏保留的外边距、起始内边距和 clone 重复的盒边只扣一次。首段盒起点保持在原位，行盒和绘制项一起移动。固定块尺寸不因未跨段的行内避让而扩大。
+
+横排和竖排沿逻辑块轴使用同一规则。显式换行与普通行共用换行项定位，隐藏子树没有可平移的盒。`display:contents` 只移动后代。复跑 [ruby 专项](../crates/fl_engine/tests/ruby.rs) 可核对整段换栏、段内续行、嵌套、竖排和宽度交替的原生页。
+
+[分栏差分工具](../conformance/hosts/reader/ruby_columns.py)在 target 下新建独立目录，生成 70 组输入并提取一次 Chrome 参考。每组用两个版本分别计算严格 L1，输出 counts.json，任何一组差异项增加都会返回非零。请先保存基线二进制，准备锁定字体和新版本工具，在仓库根目录运行。下例假定基线另存为 target/fl-engine-before.exe。
+
+```powershell
+python conformance/hosts/reader/ruby_columns.py --node (Get-Command node).Source --chrome $env:CHROME --before target/fl-engine-before.exe --after target/release/fl-engine.exe --differ target/release/fl-conformance.exe --metrics directwrite
+```
+
 ## 列平衡
 
 `column-fill: balance`（初始值），以及块向尺寸不受限（`height: auto`）的多栏容器，按 Blink `ColumnBalancer` 求栏高（CSS Multi-column Layout 1 §7.1）：

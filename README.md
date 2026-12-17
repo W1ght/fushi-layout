@@ -19,6 +19,21 @@ It takes HTML and CSS and lays them out: line breaking, shaping, bidi, vertical 
 
 主线列取自 [`c83a6c9`](https://github.com/hajisensai/fushi-layout/commit/c83a6c9688f6eab07db4c834cff7c7738f32ed41) 提交说明中的全量对照：Chrome for Testing 158、Linux、tiny-skia、核心矩阵 3 组，与 CI 必需检查同口径。右两列是 [#85](https://github.com/hajisensai/fushi-layout/pull/85) 在 Windows 上跑的 [30 组矩阵](https://github.com/hajisensai/fushi-layout/blob/abb9f71815f6d3f20e5aa44eb95b16fc7d4a097f/crates/fl_engine/README.md)（2026-12-12），已随 [#130](https://github.com/hajisensai/fushi-layout/pull/130) 合入主线，合入后未重跑。合计按检查次数计算，L2 用 CPU 绘制，不能代替 Flutter 验收。主线核心矩阵 L1 还差 **94 次**，L2 还差 **964 帧**，L3 还差 **7 项**。30 组矩阵两个绘制端的 L3 都还差 **32 项**，其中可用尺寸 14 项、字体分段 14 项、着重号 4 项。tiny-skia 另有 **2959 帧** L2 未通过。
 
+### 路线图试验进度
+
+[路线图](docs/roadmap.md)和[治理草案](docs/roadmap-governance.md)待评审。[Windows 核心矩阵同条件对比](docs/roadmap-validation.md)记录了 21 项新增通过及未解决的差异。下表是 Windows Chrome 159、DirectWrite、480 × 480、DPR 1 下 3 份本机弹窗静态快照的诊断，尚未覆盖抽样要求和混排。可见文本一致仅指布局树中有矩形的文本序列，Q1 仍需独立断行与断栏证据。破折号表示未验证。现行交付口径见上方，另有[旧宿主测试记录](docs/host-inventory/baseline.md)和[设备验收缺口](docs/performance.md)。
+
+<!-- fl-corpus:start -->
+| 内容 | 文档 | 可见文本一致 | Q1 几何候选 | Q1 含断点 | Q2 | 证据缺口 |
+|---|---:|---:|---:|---:|---:|---|
+| 查词与混排弹窗 | 3 | 3/3 | 3/3 | — | 3/3 | 运行时、Q3、交互、性能待测，3 份 Q1 未验证 |
+| 歌词与有声书 | — | — | — | — | — | 未验证 |
+| 阅读器 | — | — | — | — | — | 未验证 |
+| Anki / SRS | — | — | — | — | — | 未验证 |
+| 漫画叠加层 | — | — | — | — | — | 未验证 |
+| 小工具 | — | — | — | — | — | 未验证 |
+<!-- fl-corpus:end -->
+
 ### 认领与主线目标
 
 **23 个格子有认领记录，均已有相关 PR 合入**。[参与认领 →](CONTRIBUTING.md)

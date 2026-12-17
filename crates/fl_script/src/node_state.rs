@@ -31,18 +31,22 @@ pub const SCROLL_OFFSET_ATTR: &str = "data-fl-scroll-offset";
 /// `scroll_offset::VIEWPORT_SCROLL_ATTR` 一致。
 pub const VIEWPORT_SCROLL_ATTR: &str = "data-fl-viewport-scroll";
 
-/// 排版快照里由 fl_script 写出的保留名（滚动偏移属性、动画快照标记）的实际名字：`base` 加进程级随机
+/// 脚本构造的相邻文本及空文本节点的边界，仅供同进程的布局快照传递。
+pub const TEXT_RUNS_ATTR: &str = "data-fl-text-runs";
+
+/// 排版快照里由 fl_script 写出的保留名（滚动偏移属性、动画快照标记和文本边界）的实际名字：`base` 加进程级随机
 /// 后缀 `-<32 位十六进制>`。后缀只在本进程内的快照字符串里出现，页面脚本读不到（`innerHTML` 等不带
 /// 保留属性，标记不在脚本 DOM 里），所以页面写不出能被引擎当真的保留属性或标记；没有脚本的静态页
 /// 同样无法注入。`fl_engine` 用同一个函数识别它们。
 pub fn reserved_name(base: &str) -> &'static str {
-    static NAMES: OnceLock<[String; 3]> = OnceLock::new();
+    static NAMES: OnceLock<[String; 4]> = OnceLock::new();
     let names = NAMES.get_or_init(|| {
         let nonce = snapshot_nonce();
         [
             SCROLL_OFFSET_ATTR,
             VIEWPORT_SCROLL_ATTR,
             ANIMATION_MARKER_NAME,
+            TEXT_RUNS_ATTR,
         ]
         .map(|b| format!("{b}-{nonce}"))
     });
@@ -50,6 +54,7 @@ pub fn reserved_name(base: &str) -> &'static str {
         SCROLL_OFFSET_ATTR => &names[0],
         VIEWPORT_SCROLL_ATTR => &names[1],
         ANIMATION_MARKER_NAME => &names[2],
+        TEXT_RUNS_ATTR => &names[3],
         _ => "",
     }
 }

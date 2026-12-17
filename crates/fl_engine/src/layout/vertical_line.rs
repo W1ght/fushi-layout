@@ -1,0 +1,1005 @@
+//! 竖排字形、纵中横与注音定位。
+use super::*;
+
+impl<'a> LayoutContext<'a> {
+    /// 竖排 central 主基线下原子盒外边距盒在 over 侧（右侧）的伸展：行内表格取自身首行的
+    /// central 基线（Blink 行内表格以首个行组的首行基线参与行内对齐，书写模式相同时可用），
+    /// 其余原子盒合成外边距盒中线（伸展为宽度一半）。
+    pub(super) fn vertical_atomic_over(
+        &self,
+        elem: NodeId,
+        margin_width: f64,
+        wm: WritingMode,
+    ) -> f64 {
+        let s = self.style(elem);
+        if s.table.inline && s.table.role == crate::style::TableRole::Table {
+            if let Some(b) = self.vertical_first_baseline(elem, wm) {
+                return if wm == WritingMode::VerticalLr {
+                    margin_width - (s.margin[3] + b)
+                } else {
+                    s.margin[1] + b
+                };
+            }
+        }
+        margin_width / 2.0
+    }
+
+    /// 排布 `vertical-rl` 中的单列（支持直立 CJK、侧转拉丁、纵中横 `tcy` 与竖排 `<ruby>`）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn place_single_vertical_column(
+        &mut self,
+        col_items: &[InlineItem],
+        para: ParagraphContext<'_>,
+        container_style: &ComputedStyle,
+        col_x: f64,
+        origin_y: f64,
+        font_box_width: f64,
+        half_leading: f64,
+        trim_start: bool,
+        compress_end: bool,
+        justify_space: &[(f64, f64)],
+        visual: &LineVisualOrder,
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+    ) -> f64 {
+        let text_x = snap_layout_unit(col_x + half_leading);
+        let justify_at = |i: usize| justify_space.get(i).copied().unwrap_or((0.0, 0.0));
+        let box_w = snap_layout_unit(font_box_width);
+        let mut cursor_y = origin_y;
+        let line_height = self.resolve_line_height(container_style);
+        let over_is_right = crate::writing_modes::sideways_over_is_right(container_style);
+        let alphabetic_baseline = (crate::writing_modes::font_baseline(container_style)
+            == crate::writing_modes::FontBaseline::Alphabetic)
+            .then(|| {
+                let m = self.resolve_font_metrics(container_style);
+                crate::writing_modes::alphabetic_baseline_x(
+                    col_x,
+                    line_height,
+                    m.ascent,
+                    m.descent,
+                    over_is_right,
+                )
+            });
+        let saved_baseline =
+            std::mem::replace(&mut self.vertical_alphabetic_baseline, alphabetic_baseline);
+
+        let pass_sides = vertical_pass_sides(container_style);
+        // 按 UAX #9 重排后的视觉顺序沿列方向（排版时自上而下，即行左到行右）摆放：
+        // 视觉段依次排列，RTL 段内的项倒序（Blink `BidiReorder` 后的 `LogicalLineItems`）。
+        let order = visual.visual_items();
+        let mut k: usize = 0;
+        while k < order.len() {
+            let (i, run_idx) = order[k];
+            let rtl = visual.runs[run_idx].rtl;
+            let single = (!col_items[i].is_plain_text()).then_some(i);
+            if let Some(si) = single {
+                cursor_y = self.vertical_inline_edges(
+                    &col_items[si],
+                    [pass_sides[0], 1],
+                    cursor_y,
+                    (text_x, box_w),
+                    inline_elem_bounds,
+                );
+            }
+            match &col_items[i].payload {
+                InlinePayload::Text { .. } => {
+                    // 同一视觉段内连续的文字项一起整形；RTL 段的整形输入仍按逻辑顺序。
+                    let start = k;
+                    while k < order.len()
+                        && order[k].1 == run_idx
+                        && col_items[order[k].0].is_plain_text()
+                    {
+                        k += 1;
+                    }
+                    let mut group: Vec<usize> = order[start..k].iter().map(|&(li, _)| li).collect();
+                    if rtl {
+                        group.reverse();
+                    }
+                    cursor_y = self.place_vertical_text_slice(
+                        col_items,
+                        para,
+                        container_style,
+                        &group,
+                        rtl,
+                        text_x,
+                        box_w,
+                        cursor_y,
+                        trim_start,
+                        compress_end,
+                        justify_space,
+                        inline_elem_bounds,
+                    );
+                }
+                InlinePayload::TextCombine { .. } => {
+                    // 纵中横按 U+3042 参与两端对齐（Blink `kTextCombineItemMarker`）。
+                    let (before, after) = justify_at(i);
+                    // 前一个文本片段的宽度向上吸附，原子项的扩展量则从
+                    // 16.16 截断到 LayoutUnit。外盒包含扩展，内部字形仍在 1em 内排版。
+                    let origin = ceil_layout_unit(cursor_y);
+                    let extra = floor_layout_unit(before + after);
+                    let h = self.place_vertical_text_combine(
+                        &col_items[i],
+                        text_x,
+                        box_w,
+                        origin,
+                        [floor_layout_unit(before), extra],
+                        inline_elem_bounds,
+                    );
+                    cursor_y = origin + h + extra;
+                    k += 1;
+                }
+                InlinePayload::RubyColumn { .. } => {
+                    let m = self.measure_ruby_column(col_items, i, true, para.after);
+                    self.place_ruby_column_vertical(
+                        &col_items[i],
+                        &m,
+                        container_style.font_size,
+                        text_x,
+                        box_w,
+                        cursor_y,
+                        inline_elem_bounds,
+                    );
+                    cursor_y += m.advance;
+                    k += 1;
+                }
+                InlinePayload::ForcedBreak { elem_id, cluster } => {
+                    let rect = Rect {
+                        x: text_x,
+                        y: snap_layout_unit(cursor_y),
+                        width: box_w,
+                        height: 0.,
+                    };
+                    if let Some(idx) = cluster {
+                        if let Some(tc) = self.text_clusters.get_mut(elem_id) {
+                            tc.rects[*idx].push(rect);
+                        }
+                    } else {
+                        self.box_rects.insert(*elem_id, rect);
+                    }
+                    k += 1;
+                }
+                InlinePayload::Atomic { elem_id } => {
+                    let a = self.atomic_boxes[elem_id];
+                    let r = self.box_rects[elem_id];
+                    let margin = self.style(*elem_id).margin;
+                    // central 主基线：原子盒以合成的中央基线（外边距盒中线）对齐，背景覆盖整个行盒。
+                    // 行的 central 基线距 over 侧（右）为 over 半行距 + 整数字体高的 central 升部
+                    // （`FontMetrics::IntAscentInternal`：`Height() - Height() / 2`），换算到左侧即
+                    // under 半行距 + `Height() / 2`（整数除法）。
+                    // alphabetic 主基线：合成基线是外边距盒的 under 边（CSS Inline 3 §4.1），
+                    // 侧转文字的 under 侧在 over 的对侧。
+                    let desired_x = match alphabetic_baseline {
+                        None => {
+                            // 原子盒的 over 侧伸展对齐中央基线：一般取外边距盒中线，行内表格取自身首行
+                            // 基线（见 `vertical_atomic_over`）。
+                            let over = self.vertical_atomic_over(
+                                *elem_id,
+                                a.margin_width,
+                                container_style.writing_mode,
+                            );
+                            col_x + half_leading + (font_box_width / 2.0).floor() + over
+                                - a.margin_width
+                                + margin[3]
+                        }
+                        Some(baseline) if over_is_right => baseline + margin[3],
+                        Some(baseline) => baseline - a.margin_width + margin[3],
+                    };
+                    let (before, after) = justify_at(i);
+                    cursor_y += before;
+                    self.shift_subtree_x(*elem_id, desired_x - r.x);
+                    self.shift_subtree_y(*elem_id, cursor_y + margin[0] - r.y);
+                    cursor_y += a.margin_height + after;
+                    k += 1;
+                }
+                InlinePayload::ListMarker { .. } => k += 1,
+            }
+            if let Some(si) = single {
+                cursor_y = self.vertical_inline_edges(
+                    &col_items[si],
+                    [pass_sides[1], 0],
+                    cursor_y,
+                    (text_x, box_w),
+                    inline_elem_bounds,
+                );
+            }
+        }
+        self.vertical_alphabetic_baseline = saved_baseline;
+        // 列内容在行内轴（y）上的结束位置，供 text-overflow 判断溢出。
+        cursor_y
+    }
+
+    /// `sideways-lr`：行内轴自下而上。整个行内格式化上下文按自上而下排完后，把本次产生的
+    /// 文字与装饰线、字素矩形和原子盒沿 y 轴镜像（`y' = sum − y`），等价于从底边起排；
+    /// 字形的侧转方向随之变为逆时针（见 [`crate::writing_modes::sideways_linear`]）。
+    pub(super) fn mirror_inline_axis(
+        &mut self,
+        paint_start: usize,
+        sum: f64,
+        before: &[(NodeId, Vec<usize>)],
+        items: &[InlineItem],
+    ) {
+        self.display_items.mirror_y_from(paint_start, sum);
+        for (node, lens) in before {
+            if let Some(tc) = self.text_clusters.get_mut(node) {
+                for (rects, &keep) in tc.rects.iter_mut().zip(lens.iter()) {
+                    for r in rects.iter_mut().skip(keep) {
+                        r.y = snap_layout_unit(sum - (r.y + r.height));
+                    }
+                }
+            }
+        }
+        for it in items {
+            if let InlinePayload::Atomic { elem_id } = it.payload {
+                let Some(r) = self.box_rects.get(&elem_id).copied() else {
+                    continue;
+                };
+                let [mt, _, mb, _] = self.style(elem_id).margin;
+                // 镜像外边距盒所占的槽位，物理外边距保持原侧。
+                let new_y = sum - (r.y - mt) - r.height - mb;
+                self.shift_subtree_y(elem_id, new_y - r.y);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn place_vertical_text_slice(
+        &mut self,
+        col_items: &[InlineItem],
+        para: ParagraphContext<'_>,
+        root_style: &ComputedStyle,
+        indices: &[usize],
+        rtl: bool,
+        text_x: f64,
+        box_w: f64,
+        start_y: f64,
+        trim_line_start: bool,
+        compress_line_end: bool,
+        justify_space: &[(f64, f64)],
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+    ) -> f64 {
+        let justify_at = |i: usize| justify_space.get(i).copied().unwrap_or((0.0, 0.0));
+        let mut subruns = self.split_indexed_style_font_runs(col_items, indices, true);
+        // RTL 视觉段：子段与段内字素簇都按视觉顺序（逻辑倒序）沿列摆放。
+        if rtl {
+            subruns.reverse();
+        }
+        let mut local_y = start_y;
+        let mut prev_owner: Option<NodeId> = None;
+        let pass_sides = vertical_pass_sides(root_style);
+
+        for sub in subruns {
+            let style = self.style(sub.owner_elem).clone();
+            let Some(font) = self.fonts.get(&sub.font_family) else {
+                continue;
+            };
+            // 字号不同的行内盒：文字矩形按自身字体度量落在列主基线上。
+            let (text_x, box_w) = self.vertical_text_box(&style, root_style, text_x, box_w);
+            let lang = self.dom.effective_lang(sub.owner_elem);
+            let first_li = sub.item_indices[0];
+            let last_li = *sub.item_indices.last().expect("非空");
+            // 视觉上先摆的项：跨元素取整与 `prev_owner` 按摆放顺序判断。
+            let lead_li = if rtl { last_li } else { first_li };
+            let shape_vert = sub.upright;
+            let mut start_feature: Vec<rustybuzz::Feature> = Vec::new();
+            if trim_line_start && first_li == 0 {
+                start_feature.extend(cjk_spacing_layout::line_start_trim_feature(
+                    &sub.text, shape_vert,
+                ));
+            }
+            if compress_line_end && last_li + 1 == col_items.len() {
+                start_feature.push(rustybuzz::Feature::new(
+                    rustybuzz::ttf_parser::Tag::from_bytes(if shape_vert {
+                        b"vhal"
+                    } else {
+                        b"halt"
+                    }),
+                    1,
+                    sub.local_ranges.last().expect("非空").0..,
+                ));
+            }
+            // 子段只是整形单位；不能合并的边界两侧和行首尾仍靠段外前后文维持连写。
+            let (before, after) = line_shape_context(col_items, first_li, last_li + 1, para);
+            let mut shaped = crate::text::shape_context_run_within(
+                &sub.text,
+                font,
+                ShapeOptions {
+                    font_size: style.font_size,
+                    font_weight: style.font_weight,
+                    // 侧转文字按横排整形，RTL 段由 HarfBuzz 输出视觉顺序（Blink 按双向层级
+                    // 决定整形方向）；直立文字恒自上而下整形，下面再倒成视觉顺序。
+                    rtl: rtl && !shape_vert,
+                    vertical: shape_vert,
+                    lang: lang.as_deref(),
+                    letter_spacing: style.letter_spacing,
+                    word_spacing: style.word_spacing,
+                    han_kerning: sub.upright && should_trim_adjacent(style.text_spacing_trim),
+                    prev_char: prev_line_char(col_items, first_li),
+                    next_char: next_line_char(col_items, last_li + 1),
+                    extra_features: start_feature.as_slice(),
+                    font: crate::font_features::FontContext::new(&style, self.fonts),
+                },
+                None,
+                &before,
+                &after,
+            );
+            self.apply_text_autospace(
+                &mut shaped,
+                &sub,
+                col_items,
+                last_li + 1,
+                shape_vert,
+                rtl && !shape_vert,
+            );
+            if rtl && shape_vert {
+                shaped.glyphs.reverse();
+            }
+            // 每项的前进量按逻辑顺序；RTL 段的字形是视觉顺序。
+            let advs = distribute_glyph_advances(
+                |pos| col_items[sub.item_indices[pos]].paint_owner(),
+                &shaped.glyphs,
+                &sub.local_ranges,
+                rtl,
+                shape_vert,
+            );
+            // 摆放顺序：RTL 段逻辑倒序。
+            let placed: Vec<(usize, f64)> = if rtl {
+                sub.item_indices.iter().copied().zip(advs).rev().collect()
+            } else {
+                sub.item_indices.iter().copied().zip(advs).collect()
+            };
+            // 不同 DOM 元素片段边界按 LayoutUnit 向上对齐，同一元素内保持浮点累计（对齐 Blink
+            // NGTextFragment）。子段可以跨元素合并整形，所以边界可能落在子段内部：子段起点在此
+            // 取整，内部边界由簇矩形循环与 `paint_vertical_run` 按同一规则取整。
+            if prev_owner.is_some_and(|p| p != col_items[lead_li].owner_elem) {
+                local_y = ceil_layout_unit(local_y);
+            }
+            // 两端对齐时每个字素簇按（前置，后置）扩展重设笔位置；没有扩展时沿用连续累进。
+            // 逐簇原点与下面的簇矩形循环同一累进：跨元素边界先按 LayoutUnit 向上取整，再加前置扩展。
+            // 行内盒的行内轴边缘（外边距、边框、内边距）同样打断连续累进。
+            let justified = sub
+                .item_indices
+                .iter()
+                .any(|&li| justify_at(li) != (0.0, 0.0) || !col_items[li].edges.is_empty());
+            let origins: Option<Vec<f64>> = justified.then(|| {
+                let mut origins = vec![0.0; col_items.len()];
+                let mut y = local_y;
+                let mut owner = prev_owner;
+                for &(li, adv) in &placed {
+                    let elem = col_items[li].owner_elem;
+                    if owner.is_some_and(|p| p != elem) {
+                        y = ceil_layout_unit(y);
+                    }
+                    owner = Some(elem);
+                    let (before, after) = justify_at(li);
+                    y += col_items[li].edge_width(pass_sides[0]);
+                    origins[li] = y + before;
+                    y += before + adv + after + col_items[li].edge_width(pass_sides[1]);
+                }
+                origins
+            });
+            self.paint_vertical_run(
+                col_items,
+                &sub,
+                &shaped,
+                text_x + box_w / 2.0,
+                local_y,
+                origins.as_deref(),
+            );
+            for (li, adv) in placed {
+                let it = &col_items[li];
+                if prev_owner.is_some_and(|p| p != it.owner_elem) {
+                    local_y = ceil_layout_unit(local_y);
+                }
+                prev_owner = Some(it.owner_elem);
+                let (before, after) = justify_at(li);
+                let adv = before + adv + after;
+                if let InlinePayload::Text {
+                    text_node_id,
+                    cluster_idx,
+                    ..
+                } = it.payload
+                {
+                    local_y = self.vertical_inline_edges(
+                        it,
+                        [pass_sides[0], 1],
+                        local_y,
+                        (text_x, box_w),
+                        inline_elem_bounds,
+                    );
+                    let y0 = floor_layout_unit(local_y);
+                    let y1 = ceil_layout_unit(local_y + adv);
+                    let rect = Rect {
+                        x: text_x,
+                        y: y0,
+                        width: box_w,
+                        height: snap_layout_unit((y1 - y0).max(0.0)),
+                    };
+                    self.paint_emphasis(it, rect, true);
+                    if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+                        tc.rects[cluster_idx].push(rect);
+                    }
+                    // 光标的逻辑起止端：RTL 段的字素簇从行右（排版时的下边）开始、在行左结束。
+                    let (caret_start, caret_end) = if rtl {
+                        (local_y + adv, local_y)
+                    } else {
+                        (local_y, local_y + adv)
+                    };
+                    self.vertical_caret_start
+                        .insert((text_node_id, cluster_idx), caret_start);
+                    self.cluster_caret_end
+                        .insert((text_node_id, cluster_idx), caret_end);
+                    record_inline_bound(inline_elem_bounds, it.owner_elem, rect);
+                    local_y += adv;
+                    local_y = self.vertical_inline_edges(
+                        it,
+                        [pass_sides[1], 0],
+                        local_y,
+                        (text_x, box_w),
+                        inline_elem_bounds,
+                    );
+                }
+            }
+        }
+        local_y
+    }
+
+    /// 正文、基文和注音共享竖排字形原点。分散对齐的 ruby 在字素边界重设笔位置，
+    /// 字素内仍按整形结果累进；侧转拉丁文字的坐标与轮廓同向旋转。
+    ///
+    /// `sub` 可以跨无边距的行内元素合并整形（`items` 为其下标所指的项）。整形只做一次，
+    /// 绘制命令仍按各自文本节点拆开，颜色与变换取各自元素；没有 `origins` 时，跨进另一
+    /// 元素的笔位置按 LayoutUnit 向上取整，与簇矩形的片段边界一致。
+    pub(super) fn paint_vertical_run(
+        &mut self,
+        items: &[InlineItem],
+        sub: &StyledFontSubrun,
+        shaped: &crate::text::ShapedRun,
+        center_x: f64,
+        start: f64,
+        origins: Option<&[f64]>,
+    ) {
+        let style = self.style(sub.owner_elem).clone();
+        let Some(font) = self.fonts.get(&sub.font_family) else {
+            return;
+        };
+        let shape_vert = sub.upright;
+        let mut abs_glyphs: Vec<PositionedGlyph> = Vec::with_capacity(shaped.glyphs.len());
+        let mut abs_sizes: Vec<Option<f64>> = Vec::with_capacity(shaped.glyphs.len());
+        let mut gy = start;
+        let mut previous = None;
+        // 侧转字形上方朝右（顺时针）或朝左（sideways-lr 逆时针）。
+        let over_is_right = crate::writing_modes::sideways_over_is_right(&style);
+        let baseline_x = if shape_vert {
+            snap_layout_unit(center_x)
+        } else if let Some(x) = self.vertical_alphabetic_baseline {
+            // 列的主基线为 alphabetic：所有侧转文字坐落在 strut 的 alphabetic 基线上。
+            snap_layout_unit(x)
+        } else {
+            // central 主基线：侧转文字按自身字体的升降部居中。
+            let m = self.resolve_font_metrics(&style);
+            let half = (m.descent - m.ascent) / 2.0;
+            snap_layout_unit(if over_is_right {
+                center_x + half
+            } else {
+                center_x - half
+            })
+        };
+        // TrueType 无 VORG 时，竖排原点由墨迹顶端和 vmtx 顶边距合成。
+        // rustybuzz 使用默认字重的 glyf 边界，绘制时换成实例化字形的像素上界。
+        // 仅替换这段边界，保留整形产生的边距、标点定位和前进量。
+        let size = crate::fonts::cached_font_size(style.font_size);
+        let vertical_face = (shape_vert && size > 0.0)
+            .then(|| font.rustybuzz_face(style.font_weight))
+            .flatten()
+            .filter(|face| face.tables().vmtx.is_some() && face.tables().vorg.is_none());
+        // 生成的省略号（`overflow_layout`）没有行内项：归属容器本身，不画装饰线。
+        let owner_of = |idx: Option<usize>| match idx {
+            Some(i) => VerticalOwner {
+                owner_elem: items[i].owner_elem,
+                paint_owner: items[i].paint_owner(),
+                decorated: true,
+            },
+            None => VerticalOwner {
+                owner_elem: sub.owner_elem,
+                paint_owner: sub.owner_elem,
+                decorated: false,
+            },
+        };
+        // 首个片段归属首个摆放的项：RTL 段的字形是视觉顺序（簇字节递减），从逻辑末项开始。
+        let visual_reversed = shaped
+            .glyphs
+            .first()
+            .zip(shaped.glyphs.last())
+            .is_some_and(|(first, last)| first.cluster_byte > last.cluster_byte);
+        let mut fragment = if visual_reversed {
+            sub.item_indices.last().copied()
+        } else {
+            sub.item_indices.first().copied()
+        };
+        // 当前片段的装饰线覆盖的行内范围；分散对齐会重设笔位置，取片段内全部笔位的包络。
+        let (mut pen_min, mut pen_max) = (start, start);
+        // 与 `abs_glyphs` 平行：各字形所在字素簇的首字符，供墨迹避让按 skip-ink 取舍。
+        let mut ink_chars: Vec<char> = Vec::with_capacity(shaped.glyphs.len());
+        // 行内截断以 HarfBuzz 簇为单位：与 `abs_glyphs` 平行记录笔位、前进量与所属簇。
+        let mut units: Vec<(f64, f64, usize)> = Vec::with_capacity(shaped.glyphs.len());
+        for g in &shaped.glyphs {
+            if previous != Some(g.cluster_byte) {
+                let i = sub
+                    .local_ranges
+                    .partition_point(|&(_, end)| end <= g.cluster_byte);
+                if let Some(&idx) = sub.item_indices.get(i) {
+                    if let Some(cur) =
+                        fragment.filter(|&cur| items[idx].paint_owner() != items[cur].paint_owner())
+                    {
+                        self.emit_vertical_glyphs(
+                            owner_of(Some(cur)),
+                            &shaped.font_family,
+                            shape_vert,
+                            baseline_x,
+                            VerticalFragment {
+                                center_x,
+                                top: pen_min,
+                                bottom: vertical_fragment_end(pen_min, pen_max),
+                                glyphs: std::mem::take(&mut abs_glyphs),
+                                sizes: std::mem::take(&mut abs_sizes),
+                                chars: std::mem::take(&mut ink_chars),
+                                units: std::mem::take(&mut units),
+                            },
+                        );
+                        if origins.is_none() && items[idx].owner_elem != items[cur].owner_elem {
+                            gy = ceil_layout_unit(gy);
+                        }
+                        fragment = Some(idx);
+                        (pen_min, pen_max) = (gy, gy);
+                    }
+                    if let Some(offsets) = origins {
+                        gy = offsets[idx];
+                    }
+                }
+                previous = Some(g.cluster_byte);
+            }
+            let adv = g.inline_advance(shape_vert);
+            // 合成小型大写的字形按缩小后的字号计算竖排原点。
+            let glyph_size = g.synthetic_size.unwrap_or(size);
+            let vertical_origin = vertical_face
+                .as_ref()
+                .and_then(|face| {
+                    let id = rustybuzz::ttf_parser::GlyphId(g.glyph_id);
+                    let design = face.tables().glyf?.bbox(id)?;
+                    let instance = face.glyph_bounding_box(id)?;
+                    let scale = glyph_size / f64::from(face.units_per_em());
+                    // 在字体设计单位中先扣掉原始顶边，避免 16.16 的截断误差
+                    // 使恰好半个像素的上边距在最终绘制时落入相邻像素。
+                    let offset = (-g.y_offset / scale).round() - f64::from(design.y_max);
+                    Some((f64::from(instance.y_max) * scale).ceil() + offset * scale)
+                })
+                .unwrap_or(-g.y_offset);
+            abs_glyphs.push(PositionedGlyph {
+                glyph_id: g.glyph_id,
+                // 直立字形的横向偏移为半个水平 advance，可能紧邻设备像素相位边界。
+                // 和纵向偏移一样保留整形精度，避免先按盒坐标取整。
+                x: baseline_x
+                    + if shape_vert {
+                        g.x_offset
+                    } else if over_is_right {
+                        g.y_offset
+                    } else {
+                        -g.y_offset
+                    },
+                // 原点直到乘以 DPR 后才由绘制器落到像素；提前吸附到 1/64px
+                // 会把接近半个物理像素的 vmtx 边距推过舍入边界。
+                y: if shape_vert {
+                    gy + vertical_origin
+                } else {
+                    gy + g.x_offset
+                },
+                x_advance: g.x_advance,
+                y_advance: g.y_advance,
+            });
+            abs_sizes.push(g.synthetic_size);
+            ink_chars.push(
+                sub.text
+                    .get(g.cluster_byte..)
+                    .and_then(|rest| rest.chars().next())
+                    .unwrap_or(' '),
+            );
+            pen_min = pen_min.min(gy).min(gy + adv);
+            pen_max = pen_max.max(gy).max(gy + adv);
+            units.push((gy, adv, g.cluster_byte));
+            gy += adv;
+        }
+        self.emit_vertical_glyphs(
+            owner_of(fragment),
+            &shaped.font_family,
+            shape_vert,
+            baseline_x,
+            VerticalFragment {
+                center_x,
+                top: pen_min,
+                bottom: vertical_fragment_end(pen_min, pen_max),
+                glyphs: abs_glyphs,
+                sizes: abs_sizes,
+                chars: ink_chars,
+                units,
+            },
+        );
+    }
+
+    /// 竖排字形按实际文本节点归属绘制命令，颜色与变换取该节点所属元素的样式；
+    /// 装饰线（含墨迹避让）同样按该元素的装饰盒与字体逐片段求出，包在字形前后。
+    /// 合成小型大写的字形以缩小字号绘制，按字号拆成相邻的字形 run。
+    pub(super) fn emit_vertical_glyphs(
+        &mut self,
+        owner: VerticalOwner,
+        family: &str,
+        upright: bool,
+        baseline_x: f64,
+        fragment: VerticalFragment,
+    ) {
+        let VerticalFragment {
+            center_x,
+            top,
+            bottom,
+            glyphs,
+            sizes,
+            chars,
+            units,
+        } = fragment;
+        if glyphs.is_empty() {
+            return;
+        }
+        let style = self.style(owner.owner_elem).clone();
+        let ink: Vec<(PositionedGlyph, char)> = glyphs.iter().cloned().zip(chars).collect();
+        let decorations = if !owner.decorated {
+            vertical_decoration::VerticalLines {
+                below: Vec::new(),
+                above: Vec::new(),
+            }
+        } else {
+            self.vertical_decorations(&vertical_decoration::VerticalSpan {
+                owner: owner.owner_elem,
+                center_x,
+                top,
+                bottom,
+                glyphs: &ink,
+                sideways: !upright,
+                font_family: family,
+                size: style.font_size,
+                weight: style.font_weight,
+            })
+        };
+        let linear = self.glyph_transform(
+            &style,
+            family,
+            if upright {
+                IDENTITY
+            } else {
+                crate::writing_modes::sideways_linear(&style)
+            },
+        );
+        let runs: Vec<(crate::frame::Linear, DisplayItem)> =
+            crate::font_features::group_by_size(glyphs, &sizes, style.font_size)
+                .into_iter()
+                .map(|(run_size, run_glyphs)| {
+                    (
+                        linear,
+                        DisplayItem::GlyphRun {
+                            font_family: family.to_owned(),
+                            font_size: run_size,
+                            font_weight: style.font_weight,
+                            color: style.glyph_color(),
+                            baseline_y: baseline_x,
+                            glyphs: run_glyphs,
+                            source: style.glyph_paint().source,
+                        },
+                    )
+                })
+                .collect();
+        let run_lens: Vec<usize> = runs
+            .iter()
+            .map(|(_, run)| match run {
+                DisplayItem::GlyphRun { glyphs, .. } => glyphs.len(),
+                _ => 0,
+            })
+            .collect();
+        if let Some(first) = self.push_vertical_decorated(owner.paint_owner, decorations, runs) {
+            // 截断单元与字形 run 一一对应：按字号拆开的每个 run 各记自己那段。
+            let mut start = 0;
+            for (k, len) in run_lens.into_iter().enumerate() {
+                self.note_glyph_units(first + k, &units[start..start + len]);
+                start += len;
+            }
+        }
+    }
+
+    /// 视口固定层不参与文档初始滚动。文字命令可以挂在文本或元素节点上。
+    pub(super) fn adjust_vertical_scroll_origin(&mut self, id: NodeId, dx: f64) {
+        if self.dom.tag_name(id).is_some()
+            && self.style(id).position == crate::style::Position::Fixed
+        {
+            return;
+        }
+        self.display_items.transform(id, 1., 1., dx, 0.);
+        for &child in &self.dom.node(id).children {
+            self.adjust_vertical_scroll_origin(child, dx);
+        }
+    }
+
+    pub(super) fn place_vertical_text_combine(
+        &mut self,
+        item: &InlineItem,
+        text_x: f64,
+        box_w: f64,
+        cur_y: f64,
+        expansion: [f64; 2],
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+    ) -> f64 {
+        let InlinePayload::TextCombine {
+            elem_id,
+            root,
+            children,
+        } = &item.payload
+        else {
+            return 0.0;
+        };
+        let style = self.style(*elem_id).clone();
+        let em = style.font_size;
+        let [before, extra] = expansion;
+        let y0 = cur_y + before;
+        let tcy_rect = Rect {
+            x: text_x,
+            y: cur_y,
+            width: box_w,
+            height: snap_layout_unit(em) + extra,
+        };
+        // 从文本段的父元素到声明纵中横的元素，每层行内盒都包含这个组合盒。
+        let mut owner = *elem_id;
+        loop {
+            record_inline_bound(inline_elem_bounds, owner, tcy_rect);
+            if owner == *root {
+                break;
+            }
+            match self.dom.node(owner).parent {
+                Some(parent) => owner = parent,
+                None => break,
+            }
+        }
+
+        if children.is_empty() {
+            return em;
+        }
+        let mut combined_text = String::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(children.len());
+        for ch in children {
+            let s = combined_text.len();
+            combined_text.push_str(&ch.shaped_text);
+            let e = combined_text.len();
+            ranges.push((s, e));
+        }
+
+        let Some(font) = pick_font_for_cluster(self.fonts, &style.font_family, &combined_text)
+        else {
+            return em;
+        };
+        let lang = self.dom.effective_lang(*elem_id);
+        // 没有生效的上、下划线时 Blink 允许两侧各多用 0.05em。
+        let decorated = crate::style::has_text_combine_decoration(self.dom, self.styles, *elem_id);
+        let limit = if decorated { em } else { em * 1.1 };
+        let (comb, scale_x) = shape_combined_glyphs(
+            &combined_text,
+            &ranges,
+            font,
+            em,
+            style.font_weight,
+            lang.as_deref(),
+            limit,
+        );
+
+        // 被压缩后以组合盒左缘和缩放后的偏移求字素起点，向下落在 LayoutUnit 网格上；
+        // 宽度单独量化，避免左右边缘同时向外取整造成的重复误差。
+        let compressed = comb.total_width > em;
+        let mut gx = text_x + (box_w - comb.total_width) / 2.0;
+        // 纵中横在 1em 组合盒中居中横排字体盒，再取字体自身的字母基线。
+        let metrics = font.metrics(em);
+        // 行盒定位完成后，对横排文字原点吸附到 CSS 像素，再扣除组合盒内部半行距。
+        let baseline_y = y0.round() + (em + metrics.ascent - metrics.descent) / 2.0;
+        let mut abs_glyphs: Vec<PositionedGlyph> = Vec::with_capacity(comb.glyphs.len());
+        // 绘制时围绕组合盒起点缩放，内缩量先在未压缩的坐标系中落到布局网格，
+        // 再随笔位置一起缩放。避免对每个缩放后的字形再单独取整。
+        let inset = if scale_x < 1.0 {
+            floor_layout_unit((box_w - comb.total_width) / (2.0 * scale_x)) * scale_x
+        } else {
+            floor_layout_unit((box_w - ceil_layout_unit(comb.total_width)) / 2.0)
+        };
+        let mut ggx = text_x + inset;
+        for g in &comb.glyphs {
+            abs_glyphs.push(PositionedGlyph {
+                glyph_id: g.glyph_id,
+                x: ggx + g.x_offset,
+                y: snap_layout_unit(baseline_y - g.y_offset),
+                x_advance: g.x_advance,
+                y_advance: g.y_advance,
+            });
+            ggx += g.x_advance;
+        }
+        // 纵中横的装饰与着重号按竖排处理：线沿 1em 的组合盒延伸，
+        // 着重号只画一个，居中于组合盒（Blink `TextCombinePainter`）。
+        let decorations = self.vertical_decorations(&vertical_decoration::VerticalSpan {
+            owner: *elem_id,
+            center_x: text_x + box_w / 2.0,
+            top: y0,
+            bottom: y0 + em,
+            glyphs: &[],
+            sideways: false,
+            font_family: &font.family,
+            size: em,
+            weight: style.font_weight,
+        });
+        let run = (!abs_glyphs.is_empty()).then(|| {
+            (
+                self.glyph_transform(&style, &font.family, [scale_x, 0., 0., 1.]),
+                DisplayItem::GlyphRun {
+                    font_family: font.family.clone(),
+                    font_size: em,
+                    font_weight: style.font_weight,
+                    color: style.glyph_color(),
+                    baseline_y,
+                    glyphs: abs_glyphs,
+                    source: style.glyph_paint().source,
+                },
+            )
+        });
+        self.push_vertical_decorated(*elem_id, decorations, run.into_iter().collect());
+        if let Some(first) = children
+            .iter()
+            .find(|c| matches!(c.payload, InlinePayload::Text { .. }))
+        {
+            self.paint_emphasis(first, tcy_rect, true);
+        }
+        for (ch, w) in children.iter().zip(comb.cluster_widths) {
+            if let InlinePayload::Text {
+                text_node_id,
+                cluster_idx,
+                ..
+            } = ch.payload
+            {
+                let (x0, width) = if compressed {
+                    (floor_layout_unit(gx), snap_layout_unit(w))
+                } else {
+                    let left = floor_layout_unit(gx);
+                    (left, ceil_layout_unit(gx + w) - left)
+                };
+                let rect = Rect {
+                    x: x0,
+                    y: y0,
+                    width: width.max(0.0),
+                    height: snap_layout_unit(em),
+                };
+                if let Some(tc) = self.text_clusters.get_mut(&text_node_id) {
+                    tc.rects[cluster_idx].push(rect);
+                }
+                gx += w;
+            }
+        }
+        em
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn place_ruby_column_vertical(
+        &mut self,
+        item: &InlineItem,
+        m: &MeasuredRuby,
+        base_font_size: f64,
+        text_x: f64,
+        box_w: f64,
+        cursor_y: f64,
+        inline_elem_bounds: &mut BTreeMap<NodeId, Rect>,
+    ) {
+        let InlinePayload::RubyColumn {
+            ruby_elem,
+            base_items,
+            rt_elem,
+            rt_items,
+            ..
+        } = &item.payload
+        else {
+            return;
+        };
+
+        let col_start_y = cursor_y - m.start_overhang;
+        // 同一 ruby 在本列内的基文共享绘制起点。登记局部偏移，待父块最终定位后
+        // 只吸附一次，保留各段内部的探出和均分间距。rt 仍在独立的注音行。
+        let base_origin = inline_elem_bounds
+            .get(ruby_elem)
+            .filter(|rect| rect.x == text_x)
+            .map_or(cursor_y, |rect| rect.y);
+        let first_run = self.display_items.len();
+        self.place_ruby_run(
+            base_items,
+            &m.base,
+            col_start_y,
+            text_x + box_w / 2.0,
+            true,
+            inline_elem_bounds,
+        );
+        self.display_items
+            .record_vertical_column(first_run, base_origin);
+        let (ruby_start, ruby_size) = self.ruby_inline_span(*ruby_elem, cursor_y, m);
+        let ruby_rect = Rect {
+            x: text_x,
+            y: snap_layout_unit(ruby_start),
+            width: box_w,
+            height: snap_layout_unit(ruby_size),
+        };
+        record_inline_bound(inline_elem_bounds, *ruby_elem, ruby_rect);
+
+        let mut rt_rect = None;
+        if let Some(rt_id) = rt_elem {
+            let rt_style = self.style(*rt_id).clone();
+            let rt_metrics = self.resolve_font_metrics(&rt_style);
+            let under = self.style(*ruby_elem).ruby_position == RubyPosition::Under;
+            let (rt_x, rt_w) = vertical_rl_rt_horizontal_span(
+                text_x,
+                box_w,
+                base_font_size,
+                rt_style.font_size,
+                rt_metrics,
+                rt_items.is_empty(),
+                under,
+            );
+            let rt_x = snap_layout_unit(rt_x);
+            let rt_w = snap_layout_unit(rt_w);
+            let rt_y0 = snap_layout_unit(col_start_y);
+            let rt_y1 = snap_layout_unit(col_start_y + m.col_size);
+            // 与横排相同：在 ruby 柱内断开时，注音断点处的空格在前列列尾与后列列首各有一个
+            // 零高光标矩形。
+            for (boundary, y) in [(rt_items.first(), rt_y0), (rt_items.last(), rt_y1)] {
+                if let Some(InlineItem {
+                    payload:
+                        InlinePayload::Text {
+                            text_node_id,
+                            cluster_idx,
+                            is_space: true,
+                            ..
+                        },
+                    ..
+                }) = boundary
+                {
+                    if let Some(tc) = self.text_clusters.get_mut(text_node_id) {
+                        tc.rects[*cluster_idx].push(Rect {
+                            x: rt_x,
+                            y,
+                            width: rt_w,
+                            height: 0.0,
+                        });
+                    }
+                }
+            }
+            self.place_ruby_run(
+                visible_ruby_text(rt_items),
+                &m.rt,
+                col_start_y,
+                rt_x + rt_w / 2.0,
+                true,
+                inline_elem_bounds,
+            );
+            // 拆成多列的 `<rt>` 跨列合并包围盒（`getBoundingClientRect`），未拆分时即本列矩形。
+            let rect = Rect {
+                x: rt_x,
+                y: rt_y0,
+                width: rt_w,
+                height: snap_layout_unit(m.col_size),
+            };
+            record_inline_bound(inline_elem_bounds, *rt_id, rect);
+            rt_rect = Some(rect);
+        }
+        if let Some(parent) = self.dom.node(*ruby_elem).parent {
+            self.record_ruby_ancestors(
+                parent,
+                ruby_rect,
+                self.ruby_descendant_rect(*ruby_elem, ruby_rect, rt_rect),
+                None,
+                inline_elem_bounds,
+            );
+        }
+    }
+}

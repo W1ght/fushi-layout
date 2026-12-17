@@ -15,6 +15,7 @@
 //! 资源根的定义见 [`crate::RenderOptions::resource_root`]：缺省为顶层文档的基准目录，同一次渲染里的
 //! 子框架文档共用顶层的资源根。
 
+use crate::style::unsupported::{denied, resource_error};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -25,10 +26,124 @@ pub const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
 /// 单个本地字体文件的字节上限（CJK 字体集合可达上百 MB）。
 pub const MAX_FONT_BYTES: u64 = 256 * 1024 * 1024;
 
-/// 一次渲染的资源根（已规范化）。根目录本身不可用（不存在、不是普通本地路径）时拒绝一切本地资源。
-#[derive(Debug, Clone)]
+/// 资源用途。宿主可按类型进一步限制可访问的条目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceKind {
+    Stylesheet,
+    Font,
+    Image,
+    Frame,
+    Audio,
+    Script,
+}
+
+/// 仅接收相对包根的规范键。实现方须在解压或分配前限制大小，且同一文档内内容应稳定。
+pub trait ResourceProvider: Send + Sync {
+    /// 宿主预先验证并加载的后备字体。按顺序追加到作者族栈之后，不能通过资源路径读取。
+    fn fallback_fonts(&self) -> &[crate::fonts::LoadedFont] {
+        &[]
+    }
+
+    fn read(&self, kind: ResourceKind, key: &str, max_bytes: u64) -> Option<Vec<u8>>;
+}
+
+/// 同一次绘制的文档树共用字体原始字节。只有宿主明确返回的正向结果可以复用。
+#[derive(Default)]
+struct FontBytes {
+    entries: std::collections::BTreeMap<String, Vec<u8>>,
+    used: usize,
+}
+
+struct TreeProvider {
+    source: std::sync::Arc<dyn ResourceProvider>,
+    fonts: std::sync::Mutex<FontBytes>,
+    active: std::sync::Mutex<bool>,
+    fallback: Vec<crate::fonts::LoadedFont>,
+}
+
+impl TreeProvider {
+    fn new(source: std::sync::Arc<dyn ResourceProvider>) -> Self {
+        Self {
+            fallback: source.fallback_fonts().to_vec(),
+            source,
+            fonts: Default::default(),
+            active: std::sync::Mutex::new(true),
+        }
+    }
+}
+
+impl ResourceProvider for TreeProvider {
+    fn fallback_fonts(&self) -> &[crate::fonts::LoadedFont] {
+        &self.fallback
+    }
+
+    fn read(&self, kind: ResourceKind, key: &str, max: u64) -> Option<Vec<u8>> {
+        // 限时脚本可能在宿主放弃等待后才结束。关掉本次回调前先等已发出的读取返回。
+        let active = self.active.lock().ok()?;
+        if !*active {
+            return None;
+        }
+        if kind != ResourceKind::Font {
+            return self.source.read(kind, key, max);
+        }
+        if let Some(data) = self.fonts.lock().ok()?.entries.get(key) {
+            return (data.len() as u64 <= max).then(|| data.clone());
+        }
+        // 调用包提供方时不持有字体缓存锁。容量只限制缓存，超出时仍按原规则读取。
+        let data = self.source.read(kind, key, max)?;
+        let mut fonts = self.fonts.lock().ok()?;
+        if !data.is_empty()
+            && data.len() as u64 <= max
+            && fonts.entries.len() < 64
+            && data.len() <= 32 * 1024 * 1024 - fonts.used
+            && !fonts.entries.contains_key(key)
+        {
+            fonts.used += data.len();
+            fonts.entries.insert(key.to_owned(), data.clone());
+        }
+        Some(data)
+    }
+}
+
+/// 仅由发起脚本调用的宿主持有。释放后，超时退出中的脚本不能再读取包。
+#[must_use]
+pub struct ScriptReads {
+    provider: std::sync::Arc<TreeProvider>,
+    root: ResourceRoot,
+}
+impl ScriptReads {
+    /// 最终绘制沿用当前命令已加载的字体，不得把此根存入后续文档状态。
+    pub fn root(&self) -> &ResourceRoot {
+        &self.root
+    }
+}
+impl Drop for ScriptReads {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.provider.active.lock() {
+            *active = false;
+            if let Ok(mut cache) = self.provider.fonts.lock() {
+                *cache = FontBytes::default();
+            }
+        }
+    }
+}
+
+/// 文件根与宿主包互斥。包内资源不可交给文件系统。
+#[derive(Clone)]
 pub struct ResourceRoot {
     canonical: Option<PathBuf>,
+    provider: Option<std::sync::Arc<dyn ResourceProvider>>,
+    images: bool,
+    validate_images: bool,
+    tree_cache: bool,
+}
+
+impl std::fmt::Debug for ResourceRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResourceRoot")
+            .field("package", &self.is_package())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ResourceRoot {
@@ -38,7 +153,183 @@ impl ResourceRoot {
             .then(|| root.canonicalize().ok())
             .flatten()
             .filter(|c| c.is_dir());
-        Self { canonical }
+        Self {
+            canonical,
+            provider: None,
+            images: false,
+            validate_images: false,
+            tree_cache: false,
+        }
+    }
+
+    /// 显式启用宿主本地图片。返回经校验的基准目录和资源根。
+    pub fn directory(dir: &Path) -> Option<(PathBuf, Self)> {
+        let mut root = Self::new(dir);
+        root.images = true;
+        Some((root.canonical.clone()?, root))
+    }
+
+    pub fn package(provider: std::sync::Arc<dyn ResourceProvider>) -> Self {
+        Self {
+            canonical: None,
+            provider: Some(provider),
+            images: true,
+            validate_images: false,
+            tree_cache: false,
+        }
+    }
+
+    pub(crate) fn fallback_fonts(&self) -> &[crate::fonts::LoadedFont] {
+        self.provider
+            .as_deref()
+            .map_or(&[], ResourceProvider::fallback_fonts)
+    }
+
+    /// 容错文档在选图时排除解码失败的来源。后续重排继承这一策略。
+    pub fn with_image_validation(mut self) -> Self {
+        self.validate_images = true;
+        self
+    }
+
+    pub(crate) fn valid_image(&self, url: &str) -> bool {
+        if self.validate_images && crate::images::Image::from_data_url(url).is_err() {
+            resource_error();
+            return false;
+        }
+        true
+    }
+
+    /// 只在脚本调用期间提供当前包，不允许切换到目录读取。
+    pub(crate) fn script_resources(&self) -> Option<(Self, ScriptReads)> {
+        let source = self.provider.clone()?;
+        let provider = std::sync::Arc::new(TreeProvider::new(source));
+        let mut root = self.clone();
+        root.provider = Some(provider.clone());
+        root.tree_cache = true;
+        Some((root.clone(), ScriptReads { root, provider }))
+    }
+
+    pub(crate) fn share_tree_fonts(mut self) -> Self {
+        if self.tree_cache {
+            return self;
+        }
+        self.tree_cache = true;
+        self.provider = self.provider.map(|source| {
+            std::sync::Arc::new(TreeProvider::new(source)) as std::sync::Arc<dyn ResourceProvider>
+        });
+        self
+    }
+
+    pub(crate) fn host_images(&self) -> bool {
+        self.images
+    }
+
+    pub(crate) fn is_package(&self) -> bool {
+        self.provider.is_some()
+    }
+
+    pub(crate) fn key(&self, path: &Path, max: u64) -> Option<PathBuf> {
+        if !self.is_package() {
+            return self.check(path, max);
+        }
+        let mut key = PathBuf::new();
+        for c in path.components() {
+            match c {
+                Component::Normal(name) if !name.to_str()?.contains([':', '\\', '\0']) => {
+                    key.push(name)
+                }
+                Component::CurDir => (),
+                Component::ParentDir if key.pop() => (),
+                _ => {
+                    denied();
+                    return None;
+                }
+            }
+        }
+        (!key.as_os_str().is_empty()).then_some(key).or_else(|| {
+            denied();
+            None
+        })
+    }
+
+    pub(crate) fn bytes(&self, kind: ResourceKind, path: &Path, max: u64) -> Option<Vec<u8>> {
+        match &self.provider {
+            None => self.read(path, max).map(|(bytes, _)| bytes),
+            Some(provider) => {
+                let key = self.key(path, max)?;
+                let bytes = provider
+                    .read(kind, &key.to_str()?.replace('\\', "/"), max)
+                    .or_else(|| {
+                        resource_error();
+                        None
+                    })?;
+                (bytes.len() as u64 <= max).then_some(bytes).or_else(|| {
+                    resource_error();
+                    None
+                })
+            }
+        }
+    }
+
+    /// 交互子文档只允许从当前包取值。路径由 frame_source 解析，返回规范键供子资源定位。
+    pub fn package_frame(
+        &self,
+        path: &Path,
+        remaining: u64,
+        ancestors: &[PathBuf],
+    ) -> Option<(PathBuf, String)> {
+        self.provider.as_ref()?;
+        let limit = remaining.min(MAX_DOCUMENT_BYTES);
+        let key = self.key(path, limit)?;
+        if !crate::subframe::recursion_allowed(&key, ancestors) {
+            return None;
+        }
+        let bytes = self.bytes(ResourceKind::Frame, &key, limit)?;
+        let html = String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes))
+            .into_owned();
+        Some((key, html))
+    }
+
+    /// 静态会话仅提供脚本和音频原始字节，执行与播放由调用方控制。
+    pub fn media(&self, kind: ResourceKind, dir: &Path, href: &str) -> Option<Vec<u8>> {
+        if !matches!(kind, ResourceKind::Audio | ResourceKind::Script)
+            || crate::data_url::is_remote_or_unsupported_scheme(href)
+        {
+            denied();
+            return None;
+        }
+        self.bytes(
+            kind,
+            &crate::style::resolve_local_path(dir, href),
+            MAX_DOCUMENT_BYTES,
+        )
+    }
+
+    pub(crate) fn image(&self, dir: &Path, href: &str, remaining: &mut u64) -> Option<String> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        if !self.images || crate::data_url::is_remote_or_unsupported_scheme(href) {
+            denied();
+            return None;
+        }
+        let path = crate::style::resolve_local_path(dir, href);
+        if *remaining == 0 {
+            resource_error();
+            return None;
+        }
+        let bytes = self.bytes(
+            ResourceKind::Image,
+            &path,
+            (*remaining).min(crate::images::MAX_BYTES as u64),
+        )?;
+        *remaining -= bytes.len() as u64;
+        let mime = crate::images::mime(&bytes, &path).or_else(|| {
+            resource_error();
+            None
+        })?;
+        Some(format!(
+            "data:image/{mime};base64,{}",
+            STANDARD.encode(bytes)
+        ))
     }
 
     /// 把 `href`（相对 `base_dir` 的路径或 `file:///` URL）解析为资源根之下、不超过 `max_bytes` 的
@@ -49,16 +340,28 @@ impl ResourceRoot {
 
     /// 检查已解析的本地路径 `path`：返回其规范路径（见模块文档的约束）。
     pub fn check(&self, path: &Path, max_bytes: u64) -> Option<PathBuf> {
-        let root = self.canonical.as_ref()?;
+        let root = self.canonical.as_ref().or_else(|| {
+            denied();
+            None
+        })?;
         if !is_plain_local(path) {
+            denied();
             return None;
         }
-        let canonical = path.canonicalize().ok()?;
+        let canonical = path.canonicalize().map_err(record_io).ok()?;
         if !canonical.starts_with(root) {
+            denied();
             return None;
         }
-        let meta = canonical.metadata().ok()?;
-        (meta.is_file() && meta.len() <= max_bytes).then_some(canonical)
+        let meta = canonical.metadata().map_err(record_io).ok()?;
+        if !meta.is_file() {
+            denied();
+            return None;
+        }
+        (meta.len() <= max_bytes).then_some(canonical).or_else(|| {
+            resource_error();
+            None
+        })
     }
 
     /// 读取已解析的本地路径 `path`（约束同 [`Self::check`]），返回字节与规范路径。
@@ -66,11 +369,26 @@ impl ResourceRoot {
         let canonical = self.check(path, max_bytes)?;
         let mut bytes = Vec::new();
         File::open(&canonical)
+            .map_err(record_io)
             .ok()?
             .take(max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
+            .map_err(record_io)
             .ok()?;
-        (bytes.len() as u64 <= max_bytes).then_some((bytes, canonical))
+        (bytes.len() as u64 <= max_bytes)
+            .then_some((bytes, canonical))
+            .or_else(|| {
+                resource_error();
+                None
+            })
+    }
+}
+
+fn record_io(err: std::io::Error) {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        denied();
+    } else {
+        resource_error();
     }
 }
 
@@ -86,6 +404,38 @@ fn is_plain_local(path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn script_access_ends_with_the_host_call_even_for_cached_fonts() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        #[derive(Default)]
+        struct Pack(AtomicUsize);
+        impl ResourceProvider for Pack {
+            fn read(&self, _: ResourceKind, _: &str, _: u64) -> Option<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Some(vec![1, 2])
+            }
+        }
+        let pkg = Arc::new(Pack::default());
+        let root = ResourceRoot::package(pkg.clone());
+        let (worker, reads) = root.script_resources().unwrap();
+        let file = Path::new("a.ttf");
+        assert!(worker.bytes(ResourceKind::Font, file, 10).is_some());
+        assert!(worker.bytes(ResourceKind::Font, file, 1).is_none());
+        drop(reads);
+        assert!(worker.bytes(ResourceKind::Font, file, 10).is_none());
+        assert!(worker
+            .bytes(ResourceKind::Stylesheet, Path::new("b.css"), 10)
+            .is_none());
+        assert_eq!(pkg.0.load(Ordering::Relaxed), 1);
+        assert!(root.bytes(ResourceKind::Font, file, 10).is_some());
+        assert!(ResourceRoot::new(Path::new("."))
+            .script_resources()
+            .is_none());
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("fl_local_resource_{name}_{}", std::process::id()));
@@ -95,6 +445,22 @@ mod tests {
         std::fs::write(dir.join("root/sub/b.css"), "b{}").unwrap();
         std::fs::write(dir.join("outside.css"), "x{}").unwrap();
         dir
+    }
+
+    #[test]
+    fn package_enforces_limits_even_when_provider_ignores_them() {
+        struct Oversize;
+        impl ResourceProvider for Oversize {
+            fn read(&self, _: ResourceKind, _: &str, _: u64) -> Option<Vec<u8>> {
+                Some(vec![1, 2, 3])
+            }
+        }
+        let root = ResourceRoot::package(std::sync::Arc::new(Oversize));
+        assert!(root.bytes(ResourceKind::Font, Path::new("f"), 2).is_none());
+        assert!(root.read(Path::new("Cargo.toml"), u64::MAX).is_none());
+        assert!(root
+            .resolve(Path::new("."), "Cargo.toml", u64::MAX)
+            .is_none());
     }
 
     #[test]

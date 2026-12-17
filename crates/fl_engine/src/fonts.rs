@@ -84,11 +84,14 @@ struct ShapeCache {
 /// 这些结果都是字体字节与输入的纯函数，共享不改变任何排版结果。
 #[derive(Debug, Default)]
 struct FaceCaches {
+    // 跨字号、字重和滚动帧共享。弱引用校验字节对象，防止公开字段 data 被替换后复用旧摘要。
+    digest: OnceLock<(std::sync::Weak<Vec<u8>>, String)>,
     han_kerning: Mutex<BTreeMap<(bool, String), HanKerningFontData>>,
     /// 见 [`LoadedFont::advance_probe_face`]：`None` 表示字体没有 GPOS 连笔附着。
     /// 同一字节的字体在进程内共用一个 [`AdvanceProbe`]（见 [`AdvanceProbe::shared`]），
     /// 这里只记住取到的那一个，免得每次都按内容哈希查找。
     advance_probe: OnceLock<Option<Arc<AdvanceProbe>>>,
+    windows_color_metrics: OnceLock<bool>,
     /// cmap 是否含某字符。
     glyphs: Mutex<HashMap<char, bool>>,
     /// 预组字符能否由同一字体的基字与附加符号整形得到（见 [`can_shape_decomposition`]）。
@@ -341,6 +344,8 @@ impl EmojiPresentation {
 /// 文档级字体注册表（只加载 `@font-face` 声明的锁定字体，不做系统字体回退）。
 #[derive(Debug, Default, Clone)]
 pub struct FontRegistry {
+    /// 只在宿主提供字体时有值，各子文档独立注册，共享字体字节。
+    fallback: Vec<String>,
     /// 同一族可以按 Unicode 分片，重叠的范围按样式表逆序匹配。
     faces: BTreeMap<String, Vec<RegisteredFace>>,
     /// `@font-feature-values` 按小写字族名登记的命名值。
@@ -394,11 +399,20 @@ impl FontRegistry {
         Self::default()
     }
 
+    pub(crate) fn add_fallback_fonts(&mut self, fonts: &[LoadedFont]) {
+        for font in fonts {
+            let key = format!("\u{3}host-{}", self.fallback.len());
+            self.adopt(&key, font);
+            self.fallback.push(key);
+        }
+    }
+
     /// 子文档的注册表：字体族各自独立（CSS 作用域按文档）；字体文件经进程内的
     /// [`shared_font_file`] 与本注册表共用同一份解码数据与派生缓存。
     pub(crate) fn sharing_files(&self) -> Self {
         Self {
             faces: BTreeMap::new(),
+            fallback: Vec::new(),
             // `@font-feature-values` 与字体族一样按文档作用域，子文档从空表开始。
             feature_values: Default::default(),
             bindings: Default::default(),
@@ -642,6 +656,44 @@ impl FontRegistry {
 }
 
 impl LoadedFont {
+    pub(crate) fn windows_color_face(&self) -> Option<skrifa::FontRef<'_>> {
+        if !*self.caches.windows_color_metrics.get_or_init(|| {
+            self.has_color_table() && crate::glyph_metrics::fontations_routed(&self.data)
+        }) {
+            return None;
+        }
+        skrifa::FontRef::from_index(&self.data, self.face_index).ok()
+    }
+
+    /// 宿主显式选择的 SFNT 或字体集合字面。每个字面独享派生缓存，避免同一 TTC 的
+    /// 两种语言复用字形覆盖或整形结果。设备文件路径和用户字体名不进入文档。
+    pub fn device_face(data: Arc<Vec<u8>>, face_index: u32) -> Result<Self, String> {
+        if face_index >= ttf_parser::fonts_in_collection(&data).unwrap_or(1)
+            || Face::from_slice(&data, face_index).is_none()
+        {
+            return Err("设备字体或字面索引无效".to_owned());
+        }
+        Ok(Self {
+            family: String::new(),
+            data,
+            face_index,
+            caches: Arc::default(),
+            instance: None,
+        })
+    }
+
+    pub(crate) fn frame_digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = || format!("{:x}", Sha256::digest(self.data.as_slice()));
+        let bytes = Arc::downgrade(&self.data);
+        let (original, hash) = self.caches.digest.get_or_init(|| (bytes.clone(), digest()));
+        if original.ptr_eq(&bytes) {
+            hash.clone()
+        } else {
+            digest()
+        }
+    }
+
     /// 构建指定字重（可变字体 `wght` 轴）的 `rustybuzz::Face`。
     /// 匹配得到的实例自带完整的轴坐标，此时忽略 `weight`。
     pub fn rustybuzz_face(&self, weight: u16) -> Option<Face<'_>> {
@@ -1128,6 +1180,59 @@ fn can_shape_decomposition(face: ttf_parser::Face<'_>, ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_collection_uses_requested_face_and_isolates_caches() {
+        let sfnt =
+            decode_checked(include_bytes!("../tests/corpus/assets/ahem.woff").to_vec()).unwrap();
+        assert!(LoadedFont::device_face(Arc::new(sfnt.clone()), 1).is_err());
+        // 将两个 SFNT 放进独立的 TTC，表偏移以集合开头为基准。
+        let mut ttc = b"ttcf\x00\x01\x00\x00\x00\x00\x00\x02".to_vec();
+        let start = 20_u32;
+        let second = start + (sfnt.len() as u32).next_multiple_of(4);
+        ttc.extend(start.to_be_bytes());
+        ttc.extend(second.to_be_bytes());
+        for offset in [start, second] {
+            ttc.resize(offset as usize, 0);
+            let mut bytes = sfnt.clone();
+            let count = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+            for table in bytes[12..].chunks_exact_mut(16).take(count) {
+                let old = u32::from_be_bytes(table[8..12].try_into().unwrap());
+                table[8..12].copy_from_slice(&(old + offset).to_be_bytes());
+                if offset == start && &table[..4] == b"cmap" {
+                    table[..4].copy_from_slice(b"hide");
+                }
+            }
+            ttc.extend(bytes);
+        }
+        let bytes = Arc::new(ttc);
+        let a = LoadedFont::device_face(bytes.clone(), 0).unwrap();
+        let b = LoadedFont::device_face(bytes.clone(), 1).unwrap();
+        assert!(!a.has_glyph('A'));
+        assert!(b.has_glyph('A'));
+        assert!(Arc::ptr_eq(&a.data, &b.data));
+        assert!(!Arc::ptr_eq(&a.caches, &b.caches));
+        assert!(LoadedFont::device_face(bytes, 2).is_err());
+        assert!(LoadedFont::device_face(Arc::new(b"ttcf".to_vec()), 0).is_err());
+    }
+
+    #[test]
+    fn digest_is_bound_to_font_bytes_not_a_shared_family_or_cache() {
+        let mut registry = FontRegistry::new();
+        registry
+            .load_bytes(
+                "Square",
+                include_bytes!("../tests/corpus/assets/ahem.woff2").to_vec(),
+            )
+            .unwrap();
+        let original = registry.get("Square").unwrap();
+        let mut replaced = original.clone();
+        let hash = original.frame_digest();
+        assert_eq!(replaced.frame_digest(), hash);
+        Arc::make_mut(&mut replaced.data).push(0);
+        assert_ne!(replaced.frame_digest(), hash);
+        assert_eq!(original.frame_digest(), hash);
+    }
 
     #[test]
     fn font_cache_truncates_after_single_precision_scaling() {

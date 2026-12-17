@@ -46,6 +46,8 @@ pub use flex_style::AlignContent;
 mod font_size;
 #[path = "grid_style.rs"]
 pub(crate) mod grid_style;
+#[path = "host_images.rs"]
+mod host_images;
 #[path = "image_style.rs"]
 pub(crate) mod image_style;
 #[path = "list_ordinal.rs"]
@@ -64,7 +66,7 @@ mod quirks_sheet;
 pub(crate) mod quotes;
 #[path = "visibility.rs"]
 mod visibility;
-pub use visibility::Visibility;
+pub use visibility::{UserSelect, Visibility};
 #[path = "selector_match.rs"]
 mod selector_match;
 #[path = "shadow.rs"]
@@ -131,6 +133,8 @@ mod pseudo_style;
 pub(crate) use pseudo_style::InitialLetter;
 #[path = "supports.rs"]
 mod supports;
+#[path = "unsupported.rs"]
+pub mod unsupported;
 // 样式表结构与条件规则：嵌套、@media / @supports / @container / @layer / @import / @scope /
 // @property 与 var() 计算期语义。
 #[path = "cascade_fixup.rs"]
@@ -146,14 +150,17 @@ mod css_scope;
 mod custom_props;
 #[path = "query_cond.rs"]
 mod query_cond;
+#[path = "sheet_items.rs"]
+mod sheet_items;
 #[path = "stylesheet.rs"]
 mod stylesheet;
 pub(crate) use container_query::measure as measure_containers;
 use fl_selectors::tree::Tree;
 use fl_selectors::Complex;
 use generated::Pseudo;
-pub use media::MediaEnv;
+pub use media::{MediaEnv, Pointer, Pointers};
 use selector_match::{matches_selector, MatchEnv};
+use sheet_items::{find_top_level_byte, strip_important};
 pub use stylesheet::snapshot_at_rules;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -602,6 +609,9 @@ pub struct ComputedStyle {
     pub table: TableStyle,
     /// `visibility`（继承），见 visibility.rs。
     pub visibility: Visibility,
+    pub user_select: UserSelect,
+    /// HTML 盒的 pointer-events，继承后仍允许后代显式恢复 auto。
+    pub(crate) pointer_events: bool,
     pub box_sizing: BoxSizing,
     pub list_style_type: ListStyleType,
     pub list_style_position: ListStylePosition,
@@ -792,6 +802,8 @@ impl ComputedStyle {
             inset: [const { None }; 4],
             table: TableStyle::default(),
             visibility: Visibility::Visible,
+            user_select: UserSelect::Auto,
+            pointer_events: true,
             box_sizing: BoxSizing::ContentBox,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
@@ -931,9 +943,28 @@ impl ComputedStyle {
         }
     }
 
+    /// 视口移动时，固定定位、粘性定位和交叉观察结果需要重新求值。
+    pub(crate) fn follows_viewport_scroll(&self) -> bool {
+        !matches!(self.position, Position::Fixed | Position::Sticky)
+            && self.overflow_ext.content_visibility != overflow_style::ContentVisibility::Auto
+            && self.transforms.is_empty()
+            && self.transform3d.is_none()
+            && self
+                .generated
+                .iter()
+                .all(|(_, _, s)| s.follows_viewport_scroll())
+    }
+
     /// 伪元素（::before / ::after / ::marker 等）各自的计算样式，供字体匹配逐个改写族栈。
     pub(crate) fn pseudo_styles_mut(&mut self) -> impl Iterator<Item = &mut ComputedStyle> {
         self.generated.iter_mut().map(|(_, _, style)| style)
+    }
+
+    pub(crate) fn anonymous_flow_block(&self) -> Self {
+        let mut s = Self::inherit_from(self);
+        s.display = Display::Block;
+        s.original_display_inline = false;
+        s
     }
 
     fn inherit_from(parent: &ComputedStyle) -> Self {
@@ -948,6 +979,8 @@ impl ComputedStyle {
             inset: [const { None }; 4],
             table: parent.table.inherited(),
             visibility: parent.visibility,
+            user_select: parent.user_select,
+            pointer_events: parent.pointer_events,
             box_sizing: BoxSizing::ContentBox,
             list_style_type: parent.list_style_type.clone(),
             list_style_position: parent.list_style_position,
@@ -1271,8 +1304,10 @@ pub struct StyleEngine {
     container_dependent: std::cell::Cell<bool>,
     /// 媒体查询求值用的设备像素比（`resolution`），由调用方按渲染参数设置。
     pub(crate) device_pixel_ratio: f64,
+    pub(crate) pointers: Pointers,
     /// 本地资源根：`<link>`、`@import` 与 `@font-face` 本地文件都经它解析（[`crate::local_resource`]）。
     pub(crate) resource_root: crate::local_resource::ResourceRoot,
+    image_urls: Vec<(PathBuf, String)>,
     /// 本文档还能处理的 `@import` 规则数（全部样式表、全部嵌套层合计，见 [`stylesheet::MAX_IMPORTS`]）。
     pub(crate) imports_left: usize,
     /// 按规范路径缓存的外部样式表文本：同一文件被多处导入只读一次（Blink 按 URL 共享
@@ -1308,6 +1343,7 @@ pub fn load_document_styles_in(
 ) -> Result<StyleEngine, String> {
     let mut engine = StyleEngine {
         resource_root: root.clone(),
+        image_urls: Vec::new(),
         imports_left: stylesheet::MAX_IMPORTS,
         sheet_cache: HashMap::new(),
         quirks: false,
@@ -1324,6 +1360,7 @@ pub fn load_document_styles_in(
         registry: custom_props::PropertyRegistry::default(),
         container_dependent: std::cell::Cell::new(false),
         device_pixel_ratio: 1.0,
+        pointers: Pointers::NONE,
     };
 
     // 1. UA 默认样式表（对齐 Chromium html.css 核心块/行内/外边距/details/button 规则）。
@@ -1393,11 +1430,14 @@ impl StyleEngine {
     fn push_style_rule(
         &mut self,
         list: Vec<Complex>,
-        decls: Vec<Declaration>,
+        mut decls: Vec<Declaration>,
         ctx: &stylesheet::SheetCtx<'_>,
     ) {
         if decls.is_empty() {
             return;
+        }
+        if ctx.origin == Origin::Author && self.resource_root.host_images() {
+            self.record_image_urls(&mut decls, ctx.css_dir);
         }
         for sel in list {
             let pseudo = match &sel.pseudo_element {
@@ -1522,14 +1562,7 @@ impl StyleEngine {
                 containers: &cq,
                 first_line: FirstLinePass::Off,
             };
-            self.compute_node(
-                &tree,
-                root,
-                &root_style,
-                INITIAL_FONT_SIZE_PX,
-                &mut styles,
-                None,
-            );
+            self.compute_branch(&tree, root, &root_style, INITIAL_FONT_SIZE_PX, &mut styles);
             if self.scripting {
                 // 启用脚本的文档里 noscript 不生成盒（内容是原始文本），等同于计算值 display: none。
                 for node in &dom.nodes {
@@ -1590,6 +1623,7 @@ impl StyleEngine {
     /// 参考端环境下的媒体查询环境（见 [`MediaEnv::reference`]）。
     pub(crate) fn media_env(&self, viewport_w: f64, viewport_h: f64) -> MediaEnv {
         Self::document_media_env(viewport_w, viewport_h, self.device_pixel_ratio)
+            .with_pointers(self.pointers)
     }
 
     /// 文档的媒体查询环境：样式级联（[`Self::media_env`]）与脚本的 `matchMedia`
@@ -1631,7 +1665,7 @@ impl StyleEngine {
             if !matches!(dom.node(child).kind, NodeKind::Element { .. }) {
                 continue;
             }
-            self.compute_node(&child_tree, child, style, root_font_size, out, None);
+            self.compute_branch(&child_tree, child, style, root_font_size, out);
             if child_tree.first_line == FirstLinePass::Open
                 && out.get(&child).is_some_and(first_line_in_flow)
             {
@@ -1640,13 +1674,157 @@ impl StyleEngine {
         }
     }
 
-    fn compute_node(
+    /// DOM 深度不应乘上单个元素级联的栈帧大小。保存父样式与下一子节点，
+    /// 维持进入时压查询容器、退出时算伪元素与实际字号的深度优先顺序。
+    fn compute_branch(
+        &self,
+        tree: &CascadeTree<'_>,
+        root: NodeId,
+        parent: &ComputedStyle,
+        root_fs: f64,
+        out: &mut BTreeMap<NodeId, ComputedStyle>,
+    ) {
+        struct Pending {
+            id: NodeId,
+            style: ComputedStyle,
+            units: Option<FontUnits>,
+            root_fs: f64,
+            pushed: bool,
+            pass: FirstLinePass,
+            next: usize,
+        }
+        let enter =
+            |id: NodeId, parent: &ComputedStyle, root_fs: f64, pass: FirstLinePass| -> Pending {
+                let mut units = None;
+                let (_, style) = self
+                    .cascade_one(tree, id, parent, root_fs, &mut units, None)
+                    .expect("普通元素总有计算样式");
+                let is_root = tree.dom.document_element() == Some(id);
+                let root_fs = if is_root { style.font_size } else { root_fs };
+                let pushed = tree.containers.push(id, &style, is_root);
+                let next = if pass.descends(&style) {
+                    0
+                } else {
+                    tree.dom.node(id).children.len()
+                };
+                Pending {
+                    id,
+                    style,
+                    units,
+                    root_fs,
+                    pushed,
+                    pass,
+                    next,
+                }
+            };
+        let mut stack = vec![enter(root, parent, root_fs, tree.first_line)];
+        while let Some(top) = stack.last_mut() {
+            let children = &tree.dom.node(top.id).children;
+            if let Some(&child) = children.get(top.next) {
+                top.next += 1;
+                if tree.dom.tag_name(child).is_some() {
+                    let item = enter(child, &top.style, top.root_fs, top.pass);
+                    stack.push(item);
+                }
+                continue;
+            }
+            let Pending {
+                id,
+                mut style,
+                units,
+                root_fs: cur_root_fs,
+                pushed,
+                ..
+            } = stack.pop().expect("当前元素已入栈");
+            // 伪元素以宿主为继承来源，独立级联，不复制宿主的行内声明。
+            if style.display != Display::None
+                && !matches!(
+                    tree.dom.tag_name(id),
+                    Some("img" | "br" | "input" | "iframe" | "video")
+                )
+            {
+                // ::marker 样式和内容均在排版时解析，不向文档树添加节点。
+                for kind in [Pseudo::Before, Pseudo::After, Pseudo::Marker] {
+                    if kind == Pseudo::Marker && style.display != Display::ListItem {
+                        continue;
+                    }
+                    if self.rules.iter().any(|r| {
+                        r.pseudo == Some(kind)
+                            && self
+                                .rule_applies(tree, id, r, &style.custom_props)
+                                .is_some()
+                    }) {
+                        if let Some((text, computed)) =
+                            self.compute_pseudo(tree, id, &style, cur_root_fs, kind)
+                        {
+                            style.generated.push((kind, text, computed));
+                        }
+                    }
+                }
+            }
+            if style.display != Display::None
+                && forms::Kind::of(tree.dom, id) == Some(forms::Kind::File)
+            {
+                if let Some((text, computed)) =
+                    self.compute_pseudo(tree, id, &style, cur_root_fs, Pseudo::FileSelectorButton)
+                {
+                    style
+                        .generated
+                        .push((Pseudo::FileSelectorButton, text, computed));
+                }
+            }
+            // ::placeholder、::first-line（含首行派生样式）与 ::first-letter。
+            // 首行派生样式的重算里不再处理后代自己的行伪元素（见 `FirstLinePass`）。
+            if tree.first_line == FirstLinePass::Off {
+                self.compute_line_pseudos(tree, id, &mut style, cur_root_fs, out);
+            }
+
+            if pushed {
+                tree.containers.pop();
+            }
+            self.apply_used_values(&mut style, units);
+            if let Some(parent) = stack.last_mut() {
+                if parent.pass == FirstLinePass::Open && first_line_in_flow(&style) {
+                    parent.pass = FirstLinePass::Closed;
+                }
+            }
+            out.insert(id, style);
+        }
+    }
+
+    fn apply_used_values(&self, style: &mut ComputedStyle, units: Option<FontUnits>) {
+        // 实际字号与计算值分离，不能把校正后的尺寸再应用给后代或 em。
+        if style.font_size_adjust.is_some() {
+            style.font_size = units
+                .unwrap_or_else(|| FontUnits::new(style, &self.fonts))
+                .used_size;
+        }
+        if let Some(weight) = style.weight_axis {
+            style.font_weight = weight;
+        }
+        if style.legacy_break_word {
+            style.overflow_wrap = OverflowWrap::Anywhere;
+        }
+    }
+
+    fn compute_pseudo(
+        &self,
+        tree: &CascadeTree<'_>,
+        id: NodeId,
+        parent: &ComputedStyle,
+        root_fs: f64,
+        kind: Pseudo,
+    ) -> Option<(generated::Text, ComputedStyle)> {
+        self.cascade_one(tree, id, parent, root_fs, &mut None, Some(kind))
+    }
+
+    fn cascade_one(
         &self,
         tree: &CascadeTree<'_>,
         id: NodeId,
         parent_style: &ComputedStyle,
         root_font_size: f64,
-        out: &mut BTreeMap<NodeId, ComputedStyle>,
+        deferred_units: &mut Option<FontUnits>,
         pseudo: Option<Pseudo>,
     ) -> Option<(generated::Text, ComputedStyle)> {
         let CascadeTree {
@@ -1806,6 +1984,7 @@ impl StyleEngine {
                 ));
             }
         }
+        unsupported::matched(&decl_stream);
         decl_stream.sort_by_key(|&(key, _, _)| key);
         // Blink `ValidPropertyFilter`：::first-line / ::first-letter / ::marker / ::selection
         // 规则只保留各自可用的属性子集（pseudo_style.rs）。
@@ -2199,126 +2378,60 @@ impl StyleEngine {
         style.gap = quantize(style.gap);
         style.row_gap = quantize(style.row_gap);
 
+        // 子元素继承计算值，实际字号等校正推迟到该元素出栈时。
         if pseudo.is_none() {
-            // 本元素是容器时压栈：子孙与本元素的伪元素以它为查询容器。
-            let pushed_container = tree.containers.push(id, &style, is_root);
-            if tree.first_line.descends(&style) {
-                self.compute_children(tree, id, &style, cur_root_fs, out);
-            }
-            // 伪元素以宿主为继承来源，独立级联，不复制宿主的行内声明。
-            if style.display != Display::None
-                && !matches!(
-                    dom.tag_name(id),
-                    Some("img" | "br" | "input" | "iframe" | "video")
-                )
-            {
-                // ::marker 样式和内容均在排版时解析，不向文档树添加节点。
-                for kind in [Pseudo::Before, Pseudo::After, Pseudo::Marker] {
-                    if kind == Pseudo::Marker && style.display != Display::ListItem {
-                        continue;
-                    }
-                    if self.rules.iter().any(|r| {
-                        r.pseudo == Some(kind)
-                            && self
-                                .rule_applies(tree, id, r, &style.custom_props)
-                                .is_some()
-                    }) {
-                        if let Some((text, computed)) =
-                            self.compute_node(tree, id, &style, cur_root_fs, out, Some(kind))
-                        {
-                            style.generated.push((kind, text, computed));
-                        }
-                    }
-                }
-            }
-            if style.display != Display::None && forms::Kind::of(dom, id) == Some(forms::Kind::File)
-            {
-                if let Some((text, computed)) = self.compute_node(
-                    tree,
-                    id,
-                    &style,
-                    cur_root_fs,
-                    out,
-                    Some(Pseudo::FileSelectorButton),
-                ) {
-                    style
-                        .generated
-                        .push((Pseudo::FileSelectorButton, text, computed));
-                }
-            }
-            // ::placeholder、::first-line（含首行派生样式）与 ::first-letter。
-            // 首行派生样式的重算里不再处理后代自己的行伪元素（见 `FirstLinePass`）。
-            if tree.first_line == FirstLinePass::Off {
-                self.compute_line_pseudos(tree, id, &mut style, cur_root_fs, out);
-            }
-            if pushed_container {
-                tree.containers.pop();
-            }
+            *deferred_units = units;
+            return Some((generated::Text::default(), style));
         }
-        // 实际字号与计算值分离，不能把校正后的尺寸再应用给后代或 em。
-        if style.font_size_adjust.is_some() {
-            style.font_size = units
-                .unwrap_or_else(|| FontUnits::new(&style, &self.fonts))
-                .used_size;
-        }
-        if let Some(weight) = style.weight_axis {
-            style.font_weight = weight;
-        }
-        if style.legacy_break_word {
-            style.overflow_wrap = OverflowWrap::Anywhere;
-        }
+        self.apply_used_values(&mut style, units);
         if pseudo == Some(Pseudo::FileSelectorButton) {
             // 影子按钮没有生成内容，文字由 forms 影子展开写入。
             return Some((generated::Text::default(), style));
         }
-        if pseudo.is_some() {
-            let value = decl_stream
+        let value = decl_stream
+            .iter()
+            .rev()
+            .find(|(_, k, _)| *k == "content")
+            .map(|(_, _, v)| *v);
+        let raw = resolve_vars(value.unwrap_or("normal"), &style.custom_props);
+        if pseudo == Some(Pseudo::FirstLetter) {
+            if let Some(value) = decl_stream
                 .iter()
                 .rev()
-                .find(|(_, k, _)| *k == "content")
-                .map(|(_, _, v)| *v);
-            let raw = resolve_vars(value.unwrap_or("normal"), &style.custom_props);
-            if pseudo == Some(Pseudo::FirstLetter) {
-                if let Some(value) = decl_stream
-                    .iter()
-                    .rev()
-                    .find(|(_, k, _)| *k == "initial-letter")
-                    .and_then(|(_, _, v)| {
-                        pseudo_style::parse_initial_letter(&resolve_vars(v, &style.custom_props))
-                    })
-                {
-                    style.initial_letter = value;
-                }
+                .find(|(_, k, _)| *k == "initial-letter")
+                .and_then(|(_, _, v)| {
+                    pseudo_style::parse_initial_letter(&resolve_vars(v, &style.custom_props))
+                })
+            {
+                style.initial_letter = value;
             }
-            let text = if !matches!(
-                pseudo,
-                Some(Pseudo::Before | Pseudo::After | Pseudo::Marker)
-            ) {
-                // 只有 ::before / ::after / ::marker 带内容；其余伪元素的 content 不适用。
-                generated::Text::default()
-            } else if pseudo == Some(Pseudo::Marker) {
-                match raw.trim().to_ascii_lowercase().as_str() {
-                    "normal" | "initial" | "unset" => generated::Text::default(),
-                    "none" => {
-                        style.marker_override = true;
-                        generated::Text::default()
-                    }
-                    _ => {
-                        let content = generated::text(&raw, dom, id, &mut generated::Pending)?;
-                        style.marker_override = true;
-                        content
-                    }
-                }
-            } else {
-                generated::text(&raw, dom, id, &mut generated::Pending)?
-            };
-            if generated::needs_resolution(&raw) {
-                style.counter_content = Some(raw);
-            }
-            return Some((text, style));
         }
-        out.insert(id, style);
-        None
+        let text = if !matches!(
+            pseudo,
+            Some(Pseudo::Before | Pseudo::After | Pseudo::Marker)
+        ) {
+            // 只有 ::before / ::after / ::marker 带内容；其余伪元素的 content 不适用。
+            generated::Text::default()
+        } else if pseudo == Some(Pseudo::Marker) {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "normal" | "initial" | "unset" => generated::Text::default(),
+                "none" => {
+                    style.marker_override = true;
+                    generated::Text::default()
+                }
+                _ => {
+                    let content = generated::text(&raw, dom, id, &mut generated::Pending)?;
+                    style.marker_override = true;
+                    content
+                }
+            }
+        } else {
+            generated::text(&raw, dom, id, &mut generated::Pending)?
+        };
+        if generated::needs_resolution(&raw) {
+            style.counter_content = Some(raw);
+        }
+        Some((text, style))
     }
 }
 
@@ -2487,12 +2600,31 @@ fn load_font_face_rule(
                     return;
                 }
             }
+            unsupported::resource_error();
             continue;
         }
         if is_remote_or_unsupported_scheme(&url) {
+            unsupported::denied();
             continue;
         }
         // 本地字体同样限定在资源根之下（UNC、设备路径、根外的文件按加载失败跳过）。
+        if root.is_package() {
+            let path = resolve_local_path(css_dir, &url);
+            if let Some(bytes) = root.bytes(
+                crate::local_resource::ResourceKind::Font,
+                &path,
+                crate::local_resource::MAX_FONT_BYTES,
+            ) {
+                if fonts
+                    .load_bytes_with_capabilities(&fam, bytes, &ranges, caps)
+                    .is_ok()
+                {
+                    return;
+                }
+                unsupported::resource_error();
+            }
+            continue;
+        }
         let Some(font_path) = root.resolve(css_dir, &url, crate::local_resource::MAX_FONT_BYTES)
         else {
             continue;
@@ -2503,6 +2635,7 @@ fn load_font_face_rule(
         {
             return;
         }
+        unsupported::resource_error();
     }
 }
 
@@ -2541,6 +2674,8 @@ const INITIAL_FONT_SIZE_PX: f64 = 16.0;
 /// 158 的 `getComputedStyle` 与参考端排版结果。
 const UA_STYLESHEET: &str = r#"
 head, title, meta, link, style, script, template, rp { display: none; }
+/* HTML hidden 状态不生成盒。until-found 需要保留盒，不能按普通 hidden 折叠。 */
+[hidden]:not([hidden="until-found" i]) { display: none; }
 html, body, div, p, form, ul, ol, h1, h2, h3, h4, h5, h6, section, article, main, header, footer, blockquote, pre, details, summary, hr, figure, figcaption, dl, dt, dd, nav, aside { display: block; }
 ul, ol, menu, dir { display: block; margin-block-start: 1em; margin-block-end: 1em; padding-inline-start: 40px; }
 ul, menu, dir { list-style-type: disc; }
@@ -4808,18 +4943,6 @@ fn parse_declarations(body: &str) -> Vec<Declaration> {
     stylesheet::declarations(body)
 }
 
-fn strip_important(raw: &str) -> (&str, bool) {
-    let trimmed = raw.trim_end();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 9 && bytes[bytes.len() - 9..].eq_ignore_ascii_case(b"important") {
-        let before = trimmed[..bytes.len() - 9].trim_end();
-        if let Some(rest) = before.strip_suffix('!') {
-            return (rest.trim_end(), true);
-        }
-    }
-    (trimmed, false)
-}
-
 fn is_hyperlink(dom: &DomTree, id: NodeId) -> bool {
     // 离线布局没有浏览历史；仅判断 HTML 元素和属性，不请求链接目标。
     fl_selectors::tree::is_link(dom, id)
@@ -4845,42 +4968,6 @@ pub(crate) fn resolve_local_path(base_dir: &Path, href: &str) -> PathBuf {
 #[path = "css_comments.rs"]
 mod css_comments;
 use css_comments::strip_css_comments;
-
-/// 在引号、圆括号、方括号外部查找目标 ASCII 字节的首次出现位置。
-fn find_top_level_byte(s: &str, target: u8) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i: usize = 0;
-    let mut paren: usize = 0;
-    let mut bracket: usize = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if paren == 0 && bracket == 0 && b == target {
-            return Some(i);
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' => paren += 1,
-            b')' => paren = paren.saturating_sub(1),
-            b'[' => bracket += 1,
-            b']' => bracket = bracket.saturating_sub(1),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
 
 /// 在引号、圆括号、方括号外部按 `sep` 字节拆分字符串。
 fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
@@ -4966,40 +5053,6 @@ fn split_top_level_ws(s: &str) -> Vec<&str> {
         out.push(&s[start..i]);
     }
     out
-}
-
-fn find_matching_brace(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut depth: usize = 1;
-    let mut i: usize = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 fn find_matching_paren(s: &str) -> Option<usize> {
@@ -5406,5 +5459,34 @@ mod tests {
         );
         decoration::apply(&mut style, &parent, "-webkit-text-stroke", "initial", ctx);
         assert_eq!(style.decoration.stroke.resolve([0; 4]), None);
+    }
+}
+
+#[cfg(test)]
+mod traversal_tests {
+    use super::*;
+    /// 实际弹窗的嵌套结构会让递归级联保留数十个大型调试栈帧。
+    #[test]
+    fn deep_cascade_preserves_inheritance_and_sibling_boundaries() {
+        let html = format!(
+            r#"<!doctype html><style>body{{font-size:17px}}section{{font-size:23px}}b::before{{content:"ok"}}</style><section>{}<b id="deep"></b>{}</section><b id="sibling"></b>"#,
+            "<div>".repeat(128),
+            "</div>".repeat(128)
+        );
+        let dom = DomTree::parse(&html);
+        let mut fonts = FontRegistry::new();
+        let engine = load_document_styles(&dom, Path::new("."), None, &mut fonts).unwrap();
+        let styles = engine.compute_tree_with_viewport(&dom, 480., 480.);
+        for (id, size) in [("deep", 23.), ("sibling", 17.)] {
+            let node = dom
+                .nodes
+                .iter()
+                .find(|n| dom.attr(n.id, "id") == Some(id))
+                .unwrap();
+            let style = &styles[&node.id];
+            assert_eq!(style.font_size, size);
+            assert_eq!(style.generated.len(), 1);
+            assert_eq!(style.generated[0].2.font_size, size);
+        }
     }
 }
