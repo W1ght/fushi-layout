@@ -10872,8 +10872,13 @@ impl<'a> LayoutContext<'a> {
                     font: crate::font_features::FontContext::new(style, self.fonts),
                 },
             );
-            let advs =
-                distribute_glyph_advances(&shaped.glyphs, &sub.local_ranges, false, shape_vert);
+            let advs = distribute_glyph_advances(
+                &shaped.glyphs,
+                &sub.local_ranges,
+                &sub.text_owners(items),
+                false,
+                shape_vert,
+            );
             for (&li, adv) in sub.item_indices.iter().zip(advs) {
                 out.advances[li] = adv;
             }
@@ -11427,6 +11432,7 @@ impl<'a> LayoutContext<'a> {
                         let item_advs = distribute_glyph_advances(
                             &shaped.glyphs,
                             &sub.local_ranges,
+                            &sub.text_owners(line_items),
                             bidi_run.rtl,
                             false,
                         );
@@ -13141,8 +13147,13 @@ impl<'a> LayoutContext<'a> {
                 shaped.glyphs.reverse();
             }
             // 每项的前进量按逻辑顺序；RTL 段的字形是视觉顺序。
-            let advs =
-                distribute_glyph_advances(&shaped.glyphs, &sub.local_ranges, rtl, shape_vert);
+            let advs = distribute_glyph_advances(
+                &shaped.glyphs,
+                &sub.local_ranges,
+                &sub.text_owners(col_items),
+                rtl,
+                shape_vert,
+            );
             // 摆放顺序：RTL 段逻辑倒序。
             let placed: Vec<(usize, f64)> = if rtl {
                 sub.item_indices.iter().copied().zip(advs).rev().collect()
@@ -14051,6 +14062,16 @@ struct StyledFontSubrun {
     local_ranges: Vec<(usize, usize)>,
 }
 
+impl StyledFontSubrun {
+    /// 子段各项所属的文本节点，与 `local_ranges` 一一对应。
+    fn text_owners(&self, items: &[InlineItem]) -> Vec<NodeId> {
+        self.item_indices
+            .iter()
+            .map(|&i| items[i].paint_owner())
+            .collect()
+    }
+}
+
 fn visible_ruby_text(mut items: &[InlineItem]) -> &[InlineItem] {
     while items.first().is_some_and(InlineItem::is_space) {
         items = &items[1..];
@@ -14452,9 +14473,14 @@ fn line_shape_context(
 
 /// 将 HarfBuzz 整形字形的前进宽度按 cluster 映射到子段内的每个字素簇；
 /// 当单个连字字形覆盖多个连续字素簇（如 `ff`、`fi`）时，均分给所跨非空字素簇。
+///
+/// `owners` 是各项所属的文本节点，均分只在字形起始项所在的节点内进行。整形可以跨越行内元素边界，
+/// 但 Blink 随后按文本节点切开 `ShapeResult`（`SubRange`），字形整个归起始字符所在的一侧：
+/// `စ<span>ာ</span>` 的宽度全在 `စ` 上，`ာ` 为 0；同一节点内的 `စာ` 则两簇各半。
 fn distribute_glyph_advances(
     glyphs: &[crate::text::ShapedGlyph],
     ranges: &[(usize, usize)],
+    owners: &[NodeId],
     rtl: bool,
     vertical: bool,
 ) -> Vec<f64> {
@@ -14488,9 +14514,12 @@ fn distribute_glyph_advances(
     for (gi, &(start_pos, total_adv)) in groups.iter().enumerate() {
         let end_pos = groups.get(gi + 1).map_or(n, |&(next_pos, _)| next_pos);
         // 仅向真实含字节的非空字素簇（跳过零宽软连字符）均分连字宽度。
-        let spanned: Vec<usize> = (start_pos..end_pos.max(start_pos + 1).min(n))
+        let mut spanned: Vec<usize> = (start_pos..end_pos.max(start_pos + 1).min(n))
             .filter(|&p| ranges[p].0 < ranges[p].1)
             .collect();
+        if let Some(&first) = spanned.first() {
+            spanned.retain(|&p| owners[p] == owners[first]);
+        }
         if spanned.is_empty() {
             advs[start_pos] += total_adv;
         } else {
@@ -14633,5 +14662,90 @@ fn union_rect(a: Rect, b: Rect) -> Rect {
         y: y0,
         width: snap_layout_unit(x1 - x0),
         height: snap_layout_unit(y1 - y0),
+    }
+}
+
+#[cfg(test)]
+mod glyph_advance_tests {
+    use super::distribute_glyph_advances;
+    use crate::text::ShapedGlyph;
+
+    fn glyph(cluster_byte: usize, x_advance: f64) -> ShapedGlyph {
+        ShapedGlyph {
+            glyph_id: 1,
+            cluster_byte,
+            x_advance,
+            y_advance: 0.0,
+            x_offset: 0.0,
+            y_offset: 0.0,
+            synthetic_size: None,
+        }
+    }
+
+    /// `parts` 为（文本节点, 字素簇），返回每簇分到的前进宽度。
+    fn advances(parts: &[(usize, &str)], glyphs: &[ShapedGlyph], rtl: bool) -> Vec<f64> {
+        let mut end = 0;
+        let ranges: Vec<_> = parts
+            .iter()
+            .map(|(_, text)| {
+                let start = end;
+                end += text.len();
+                (start, end)
+            })
+            .collect();
+        let owners: Vec<_> = parts.iter().map(|&(owner, _)| owner).collect();
+        distribute_glyph_advances(glyphs, &ranges, &owners, rtl, false)
+    }
+
+    #[test]
+    fn ligature_within_a_text_node_is_shared_evenly() {
+        assert_eq!(
+            advances(&[(1, "f"), (1, "f"), (1, "i")], &[glyph(0, 30.0)], false),
+            [10.0, 10.0, 10.0]
+        );
+        // 零长的软连字符不占份额。
+        assert_eq!(
+            advances(&[(1, "f"), (1, ""), (1, "i")], &[glyph(0, 30.0)], false),
+            [15.0, 0.0, 15.0]
+        );
+        assert_eq!(
+            advances(&[(1, "စ"), (1, "ာ")], &[glyph(0, 18.0)], false),
+            [9.0, 9.0]
+        );
+    }
+
+    #[test]
+    fn advance_stays_in_the_text_node_where_the_glyph_starts() {
+        // 高棉文 coeng、缅文介音与独立字素簇的元音、藏文叠字、emoji ZWJ 序列与旗帜。
+        for parts in [
+            &[(1, "ស"), (2, "្"), (2, "ត្រី")][..],
+            &[(1, "က"), (2, "ျွ")],
+            &[(1, "စ"), (2, "ာ")],
+            &[(1, "ས"), (2, "ྐྱ"), (3, "ོ")],
+            &[(1, "👩"), (2, "\u{200d}"), (2, "💻")],
+            &[(1, "🇯"), (2, "🇵")],
+        ] {
+            let got = advances(parts, &[glyph(0, 24.0)], false);
+            assert_eq!(got[0], 24.0, "{parts:?}");
+            assert!(got[1..].iter().all(|&a| a == 0.0), "{parts:?}: {got:?}");
+        }
+        // 起始节点内有两簇时，两簇均分，后一节点仍为 0。
+        assert_eq!(
+            advances(&[(1, "f"), (1, "f"), (2, "i")], &[glyph(0, 30.0)], false),
+            [15.0, 15.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn rtl_glyphs_follow_logical_order() {
+        // 视觉顺序的字形：后一个字母在前；另一节点里的组合记号不分走底字的宽度。
+        assert_eq!(
+            advances(
+                &[(1, "ب"), (2, "\u{64e}"), (3, "ت")],
+                &[glyph(4, 9.0), glyph(0, 7.0)],
+                true
+            ),
+            [7.0, 0.0, 9.0]
+        );
     }
 }
