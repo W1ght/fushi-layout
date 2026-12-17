@@ -1906,6 +1906,7 @@ mod advance_tests {
                 x_offset: 0.,
                 y_offset: 0.,
                 synthetic_size: None,
+                unsafe_to_break: false,
             };
             for (rtl, vertical) in [(false, false), (true, false), (false, true)] {
                 assert_eq!(
@@ -1931,6 +1932,7 @@ mod advance_tests {
             x_offset: 0.0,
             y_offset: 0.0,
             synthetic_size: None,
+            unsafe_to_break: false,
         }
     }
 

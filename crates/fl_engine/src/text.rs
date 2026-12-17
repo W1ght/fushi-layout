@@ -2082,6 +2082,9 @@ pub struct ShapedGlyph {
     /// 合成小型大写的字形以缩小后的字号整形（Blink `SmallCapsFontData`），绘制时需用此字号；
     /// `None` 表示沿用元素字号。
     pub synthetic_size: Option<f64>,
+    /// HarfBuzz `HB_GLYPH_FLAG_UNSAFE_TO_BREAK`（含 `HanKerning` / `text-autospace` 跨边界依赖）：
+    /// 为真时不能在该字形前直接切分整形结果，需退回前一个安全点重整形行尾。
+    pub unsafe_to_break: bool,
 }
 
 impl ShapedGlyph {
@@ -2275,22 +2278,22 @@ pub(crate) fn can_trim_han_kerning_close(
 }
 
 /// 为行内 CJK 标点计算 Blink `HanKerning`（CSS Text 4 `text-spacing-trim: normal`）对应的
-/// OpenType `halt` / `vhal` 特性范围列表。
+/// OpenType `halt` / `vhal` 特性范围列表，同时返回因前后文依赖而不宜直接断开的字节边界。
 fn compute_han_kerning_features(
     text: &str,
     font: &LoadedFont,
     opts: ShapeOptions<'_>,
-) -> Vec<Feature> {
+) -> (Vec<Feature>, Vec<usize>) {
     let font_data = font.han_kerning_data(opts.vertical, opts.lang);
     if !font_data.has_alternate_spacing {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let chars: Vec<(usize, usize, HanPunctClass)> = text
         .char_indices()
         .map(|(s, ch)| (s, s + ch.len_utf8(), classify_han_punct(ch, &font_data)))
         .collect();
     if chars.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let tag = if opts.vertical {
@@ -2310,6 +2313,7 @@ fn compute_han_kerning_features(
     let contextual = font_data.has_contextual_spacing;
     let last = chars.len() - 1;
     let mut features: Vec<Feature> = Vec::new();
+    let mut unsafe_boundaries: Vec<usize> = Vec::new();
     for (i, &(bs, be, cur)) in chars.iter().enumerate() {
         let prev_t = if i > 0 { chars[i - 1].2 } else { prev_outer };
         let next_t = if i < last { chars[i + 1].2 } else { next_outer };
@@ -2318,8 +2322,14 @@ fn compute_han_kerning_features(
         if kern_open || kern_close {
             features.push(Feature::new(tag, 1, bs..be));
         }
+        if kern_open {
+            unsafe_boundaries.push(bs);
+        }
+        if kern_close {
+            unsafe_boundaries.push(be);
+        }
     }
-    features
+    (features, unsafe_boundaries)
 }
 
 /// 连写文字的整形段（Blink `shape_result.cc` 的 `IsCursiveScript`）：字母之间不容许间隙。
@@ -2767,9 +2777,13 @@ fn shape_script(
     let (mut features, han_allowed) =
         opts.font
             .features(font, caps, opts.letter_spacing, opts.vertical);
-    if opts.han_kerning && han_allowed {
-        features.extend(compute_han_kerning_features(text, font, opts));
-    }
+    let han_unsafe = if opts.han_kerning && han_allowed {
+        let (han_features, unsafe_boundaries) = compute_han_kerning_features(text, font, opts);
+        features.extend(han_features);
+        unsafe_boundaries
+    } else {
+        Vec::new()
+    };
     features.extend_from_slice(opts.extra_features);
     // HarfBuzz 只看前后各 `SHAPE_CONTEXT_CHARS` 个字符：截到同一上限再建键，缓存键不随整段
     // 前后文增长，前后文不同但可见部分相同的整形也能命中。
@@ -2814,7 +2828,14 @@ fn shape_script(
             return hit;
         }
     }
-    let run = shape_script_uncached(text, font, opts, previous, before, after, &features);
+    let mut run = shape_script_uncached(text, font, opts, previous, before, after, &features);
+    if !han_unsafe.is_empty() {
+        for g in &mut run.glyphs {
+            if han_unsafe.contains(&g.cluster_byte) {
+                g.unsafe_to_break = true;
+            }
+        }
+    }
     if shape_cache_enabled() {
         font.store_shape(key, &run);
     }
@@ -3118,6 +3139,7 @@ fn shape_script_uncached(
             x_offset: x_off,
             y_offset: y_off,
             synthetic_size: None,
+            unsafe_to_break: info.unsafe_to_break(),
         });
     }
 

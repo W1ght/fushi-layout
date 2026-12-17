@@ -67,6 +67,32 @@ struct Candidate {
     hyphen: Option<NodeId>,
 }
 
+/// 整段不折行时的候选定位表（对齐 Blink `ShapeResult::EnsurePositionData`）。
+struct UnbrokenText {
+    /// 不在此断开时到每一项边界的行内位置（Blink `ShapeResult::CachedPositionForOffset`，
+    /// 按 LayoutUnit 上取整）。长度 `items.len() + 1`。
+    positions: Vec<f32>,
+    /// 第 `i` 项前是否可安全断开（Blink `ShapeResultCharacterData::safe_to_break_before`）。
+    safe_before: Vec<bool>,
+}
+
+impl UnbrokenText {
+    /// Blink `ShapeResult::CachedPreviousSafeToBreakOffset`：不大于 `offset` 且不早于 `floor` 的
+    /// 最近安全断点。段尾始终视作安全。
+    fn previous_safe_to_break(&self, offset: usize, floor: usize) -> usize {
+        if offset >= self.safe_before.len() {
+            return offset;
+        }
+        let floor = floor.min(offset);
+        for i in (floor..=offset).rev() {
+            if self.safe_before[i] {
+                return i;
+            }
+        }
+        floor
+    }
+}
+
 /// Blink `ScoreLineBreaker::LineBreakScore`。
 struct Score {
     score: f32,
@@ -355,8 +381,8 @@ impl LayoutContext<'_> {
             && window[n - 3].hyphen_owner.is_some()
     }
 
-    /// 计算不在候选点断行时的整段位置，保留跨边界字偶距。
-    fn unbroken_positions(&self, items: &[InlineItem], vertical: bool) -> Option<Vec<f32>> {
+    /// 计算不在候选点断行时的整段位置与安全断点，保留跨边界字偶距。
+    fn unbroken_positions(&self, items: &[InlineItem], vertical: bool) -> Option<UnbrokenText> {
         if vertical
             || items.iter().any(|item| {
                 !item.is_plain_text()
@@ -366,11 +392,15 @@ impl LayoutContext<'_> {
         {
             return None;
         }
-        // 候选断开时需重整形行尾，不断开时则取整段整形的簇位置。
+        // 候选断开时按 Blink `LineBreaker::AppendCandidates` 只重整形不安全行尾，
+        // 不断开时取整段整形的簇位置（`ShapeResult::CachedPositionForOffset`）。
         // 对含原子项、非单调字形或未绘制项的段落沿用逐候选测量。
         let mut positions = Vec::with_capacity(items.len() + 1);
         positions.push(0.);
-        let mut total = 0.;
+        let mut safe_before = vec![true; items.len()];
+        let mut base = 0.;
+        let mut owner_total = 0.;
+        let mut current_owner: Option<NodeId> = None;
         let indices: Vec<_> = (0..items.len()).collect();
         for sub in self.split_indexed_style_font_runs(items, &indices, false) {
             let first = sub.item_indices[0];
@@ -390,13 +420,41 @@ impl LayoutContext<'_> {
                 (&before, &after),
                 false,
             );
+            let last_tail = shaped.glyphs.last().map(|g| g.x_advance - g.x_offset);
             self.apply_text_autospace(&mut shaped, &sub, items, end, false, false);
+            if end < items.len()
+                && (shaped.glyphs.last().map(|g| g.x_advance - g.x_offset) != last_tail
+                    || items[end - 1]
+                        .shaped_text
+                        .chars()
+                        .next_back()
+                        .is_some_and(crate::text::maybe_han_kerning_close))
+            {
+                safe_before[end] = false;
+            }
             if shaped
                 .glyphs
                 .windows(2)
                 .any(|p| p[0].cluster_byte > p[1].cluster_byte)
             {
                 return None;
+            }
+            let mut seen = vec![false; sub.item_indices.len()];
+            for g in &shaped.glyphs {
+                let local = sub
+                    .local_ranges
+                    .partition_point(|&(_, hi)| hi <= g.cluster_byte);
+                if let Some(&li) = sub.item_indices.get(local) {
+                    seen[local] = true;
+                    if g.unsafe_to_break {
+                        safe_before[li] = false;
+                    }
+                }
+            }
+            for (local, &has_glyph) in seen.iter().enumerate() {
+                if !has_glyph {
+                    safe_before[sub.item_indices[local]] = false;
+                }
             }
             let advances = super::distribute_glyph_advances(
                 |pos| items[sub.item_indices[pos]].paint_owner(),
@@ -406,14 +464,51 @@ impl LayoutContext<'_> {
                 false,
             );
             for (&li, adv) in sub.item_indices.iter().zip(advances) {
-                total += adv;
+                let item_owner = items[li].owner_elem;
+                if current_owner.is_some_and(|id| id != item_owner) {
+                    // 对齐 Blink `LineBreakCandidateContext::AppendLine`：元素开闭标签
+                    // （`kOpenTag` / `kCloseTag`）处按 `SnappedPosition()` 对齐到 LayoutUnit。
+                    base += super::ceil_layout_unit(owner_total);
+                    owner_total = 0.;
+                }
+                current_owner = Some(item_owner);
+                owner_total += adv;
                 if positions.len() != li + 1 {
                     return None;
                 }
-                positions.push(super::ceil_layout_unit(total) as f32);
+                positions.push((base + super::ceil_layout_unit(owner_total)) as f32);
             }
         }
-        (positions.len() == items.len() + 1).then_some(positions)
+        (positions.len() == items.len() + 1).then_some(UnbrokenText {
+            positions,
+            safe_before,
+        })
+    }
+
+    /// 测量行尾重整形切片的未取整宽度（Blink `ShapeResult::Width()`，单精度 `f32`）。
+    fn measure_unsnapped_text(&self, slice: &[InlineItem], para: ParagraphContext<'_>) -> f32 {
+        if slice.is_empty() {
+            return 0.0;
+        }
+        let indices: Vec<_> = (0..slice.len()).collect();
+        let mut total = 0.0;
+        for sub in self.split_indexed_style_font_runs(slice, &indices, false) {
+            let first = sub.item_indices[0];
+            let end = *sub.item_indices.last().expect("子段非空") + 1;
+            let (before, after) = super::line_shape_context(slice, first, end, para);
+            let mut shaped = self.measure_subrun(
+                &sub,
+                false,
+                super::prev_line_char(slice, first),
+                super::next_line_char(slice, end),
+                &slice[first],
+                (&before, &after),
+                false,
+            );
+            self.apply_text_autospace(&mut shaped, &sub, slice, end, false, false);
+            total += shaped.total_advance;
+        }
+        total as f32
     }
 
     /// Blink `ScoreLineBreaker::Optimize`：对 `window`（同一段落相连的几行，末行是段尾）求总分
@@ -479,12 +574,27 @@ impl LayoutContext<'_> {
             ) as f32
         };
         let unbroken = self.unbroken_positions(&items[s..e], vertical);
-        let candidate = |offset: usize, hyphen: Option<NodeId>| -> Candidate {
+        let candidate = |prev_offset: usize, offset: usize, hyphen: Option<NodeId>| -> Candidate {
             let pos_no_break = unbroken
                 .as_ref()
-                .map_or_else(|| measure(offset), |positions| positions[offset - s]);
+                .map_or_else(|| measure(offset), |u| u.positions[offset - s]);
             let trimmed = trim_trailing_spaces(items, s, offset);
-            let mut pos_if_break = if trimmed == offset && unbroken.is_none() {
+            let mut pos_if_break = if let Some(u) = unbroken.as_ref() {
+                let safe_rel = u.previous_safe_to_break(trimmed - s, prev_offset - s);
+                let safe = s + safe_rel;
+                if safe == trimmed {
+                    u.positions[trimmed - s]
+                } else {
+                    // 对齐 Blink `LineBreaker::AppendCandidates`：不安全断点回退到前一个
+                    // 安全点，重整形末尾切片并叠加未取整的 `ShapeResult::Width()`（`f32`）。
+                    let tail = ParagraphContext {
+                        before: &items[..safe],
+                        after: &[],
+                        tab_origin: 0.0,
+                    };
+                    u.positions[safe_rel] + self.measure_unsnapped_text(&items[safe..trimmed], tail)
+                }
+            } else if trimmed == offset {
                 pos_no_break
             } else {
                 measure(trimmed)
@@ -525,9 +635,15 @@ impl LayoutContext<'_> {
             {
                 continue;
             }
-            candidates.push(candidate(offset, hyphen));
+            let prev_offset = candidates.last().map_or(s, |c| c.offset);
+            candidates.push(candidate(prev_offset, offset, hyphen));
         }
-        candidates.push(candidate(e, window[window.len() - 1].hyphen_owner));
+        let prev_offset = candidates.last().map_or(s, |c| c.offset);
+        candidates.push(candidate(
+            prev_offset,
+            e,
+            window[window.len() - 1].hyphen_owner,
+        ));
         if candidates.len() < MIN_CANDIDATES + 2 {
             return None;
         }

@@ -2720,3 +2720,74 @@ fn balance_preserves_kerning_for_unbroken_offsets() {
         .collect();
     assert_eq!(starts, [0, 11, 21]);
 }
+
+/// 不安全断点处按 Blink `LineBreaker::AppendCandidates` 回退到最近安全点并叠加未取整的
+/// `ShapeResult::Width()`（`f32`），跨元素边界按 `SnappedPosition()` 对齐到 LayoutUnit。
+#[test]
+fn balance_unsafe_tail_keeps_unsnapped_width_and_snaps_span_boundaries() {
+    use fl_engine::glyph_metrics::{with_backend, GlyphMetricsBackend};
+    let line_starts = |d: &fl_tree::LayoutDump, path: &str, index: u32| -> Vec<u32> {
+        let mut y = None;
+        node(d, path)
+            .texts
+            .iter()
+            .find(|t| t.node_index == index)
+            .unwrap()
+            .clusters
+            .iter()
+            .filter_map(|c| {
+                let next = c.rects.first()?.y;
+                (y.replace(next) != Some(next)).then_some(c.offset)
+            })
+            .collect()
+    };
+    let mut w1920 = unit_opts("features/japanese/text-wrap-balance.html");
+    w1920.viewport_width = 1920.0;
+    w1920.viewport_height = 1080.0;
+    w1920.device_pixel_ratio = 1.0;
+    w1920.font_size_px = 17.5;
+    w1920.line_height = "2.0".into();
+
+    let jp_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/japanese");
+    let jp_html = std::fs::read_to_string(jp_dir.join("text-wrap-balance.html")).unwrap();
+    let ft_1920 = with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(&jp_html, &jp_dir, &w1920)
+    })
+    .unwrap()
+    .layout_dump;
+    assert_eq!(line_starts(&ft_1920, "1/3", 0), [0, 9, 21]);
+
+    let dw_1920 = with_backend(GlyphMetricsBackend::DirectWrite, || {
+        render_html(&jp_html, &jp_dir, &w1920)
+    })
+    .unwrap()
+    .layout_dump;
+    assert_eq!(line_starts(&dw_1920, "1/3", 0), [0, 11, 21]);
+
+    let mut w390 = unit_opts("features/japanese/text-wrap-balance.html");
+    w390.viewport_width = 390.0;
+    w390.viewport_height = 844.0;
+    w390.device_pixel_ratio = 3.0;
+    w390.font_size_px = 20.0;
+    w390.line_height = "1.5".into();
+    let ft_390 = with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(&jp_html, &jp_dir, &w390)
+    })
+    .unwrap()
+    .layout_dump;
+    assert_eq!(line_starts(&ft_390, "1/3", 0), [0, 11, 21]);
+
+    // 跨多个 <span> 时，元素边界须按 SnappedPosition() 对齐，避免过早折行。
+    let lat_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/corpus/features/latin");
+    let lat_html = std::fs::read_to_string(lat_dir.join("text-wrap-balance.html")).unwrap();
+    let mut lat_1920 = w1920;
+    lat_1920.case_id = "features/latin/text-wrap-balance.html".into();
+    let lat_ft = with_backend(GlyphMetricsBackend::FreeType, || {
+        render_html(&lat_html, &lat_dir, &lat_1920)
+    })
+    .unwrap()
+    .layout_dump;
+    assert_eq!(line_starts(&lat_ft, "1/13", 5), [0, 14]);
+}

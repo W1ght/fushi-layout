@@ -312,6 +312,7 @@ pub(crate) fn leading_autospace(
             g.x_offset += spacing;
             g.x_advance += spacing;
         }
+        g.unsafe_to_break = true;
         run.total_advance += spacing;
     }
 }
@@ -355,6 +356,11 @@ pub(crate) fn apply_autospace(
             glyph.x_advance += spacing;
         }
         run.total_advance += spacing;
+        for g in &mut run.glyphs {
+            if g.cluster_byte == offset {
+                g.unsafe_to_break = true;
+            }
+        }
     }
 }
 
