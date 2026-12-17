@@ -19,9 +19,10 @@ Script owner 由本人在 PR 里自荐、Maintainer 合并即生效；连续 90 
 
 ## 维护流程
 
-- **审批 fork PR 的 CI 前先看工作流 diff**。仓库设置要求所有外部贡献者的 fork PR 经 Maintainer 审批才运行 Actions。审批前必须先看这个 PR 是否改了 `.github/`（工作流、composite action、`dependabot.yml`、CODEOWNERS）：改了就逐行审完再批，看不懂或不必要的改动先请作者拆出去。`ci.yml` 里 `runs-on` 的自托管条件不是安全边界——fork 作者能改工作流，改后的版本在审批后就会运行；真正的边界是这条审批策略加上审批前的人工审查。
-- 只有有写权限的成员能在本仓库开分支；本仓库分支的 PR 与 main 的 push 会在本机自托管 runner 上运行（dependabot 的 PR 除外，走托管）。给新成员写权限等同于允许其代码在维护者机器上执行。
-- dependabot 升级 action 的 PR 合并前同样看 diff：确认新版本的提交 SHA 与发布说明对得上。
+- **不注册公开仓库 self-hosted Actions runner**。`.github/workflows/ci.yml` 的全部 job 均跑在 GitHub 托管 runner 上，避免 fork PR 的工作流修改威胁维护者机器，也避免本机离线拖停全仓 CI。需要本机算力分摊时，通过维护者本机主动运行的 `tools/local_gate.mjs` / `tools/auto_gate.mjs` 经工作单元状态 `fl-unit/*` 与托管 CI 协作（详见 [docs/conformance.md](docs/conformance.md)）。
+- **本机自动认领严禁触碰 fork PR**。`tools/auto_gate.mjs` 仅认领本仓库内非草稿且作者在 base 分支 `tools/gate_policy.mjs` 白名单（或由写权限成员打上 `merge-approved` 标签）的 PR；任何 fork PR 在解析、跳过、计划、启动四层均被拒绝（`tools/auto_gate.test.mjs` 守卫）。外部 fork PR 经 Maintainer 审查工作流与代码 diff 并打上 `merge-approved` 标签后，才可由 Maintainer 手动运行 `node tools/local_gate.mjs --pr=<编号>` 或直接等托管 CI 完成。
+- **审批 fork PR 的 CI 前先看工作流 diff**。仓库设置要求所有外部贡献者的 fork PR 经 Maintainer 审批才运行 Actions。审批前必须先看这个 PR 是否改了 `.github/`（工作流、composite action、`dependabot.yml`、CODEOWNERS）：改了就逐行审完再批，看不懂或不必要的改动先请作者拆出去。
+- dependabot 升级 action 的 PR 合并前同样看 diff：确认新版本的提交 SHA 与发布说明对得上；dependabot 的 PR 一律走托管只读模式，不进入本机门。
 
 ## 参考答案的仲裁顺序
 
